@@ -362,7 +362,7 @@ Upgrade the server with the new teams file as in step 5. Then install `tm` where
 }
 ```
 
-An agent sees what its teams see and is never an admin. Check it: ask the agent which changes came before the last alert. Its answer names the changes Replay ranks first, and an admin finds each call at `GET /v1/audit` as `agent:holmes`.
+An agent sees what its teams see and is never an admin. Check it: ask the agent which changes came before the last alert. Its answer names the changes Replay ranks first, and an admin sees the question, the reads it made and what each answered on the Ask an agent screen.
 
 ## Another cluster
 

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AgentScreen } from './AgentScreen.tsx';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
 import { type Me, useMe } from './me.ts';
@@ -77,9 +78,7 @@ export function App() {
           ) : screen === 'sources' ? (
             <SourcesScreen />
           ) : (
-            <div className="text-t3 flex h-full items-center justify-center p-6">
-              {current.label} is not built yet.
-            </div>
+            <AgentScreen />
           )}
         </main>
       )}

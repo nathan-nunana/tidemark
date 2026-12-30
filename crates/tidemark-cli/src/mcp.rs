@@ -106,7 +106,8 @@ impl Tools {
             ("actor", p.actor),
             ("limit", Some(limit.to_string())),
         ];
-        let body = self.api.get("/v1/changes", &present(query)).await?;
+        let api = self.api.for_call("list_changes");
+        let body = api.get("/v1/changes", &present(query)).await?;
         let changes = newest_first(list(&body, "changes").iter().map(brief).collect());
         Ok(pretty(&json!({ "changes": changes })))
     }
@@ -118,7 +119,8 @@ impl Tools {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err("id must be a change id from another tool's result".into());
         }
-        let mut change = self.api.get(&format!("/v1/changes/{id}"), &[]).await?;
+        let api = self.api.for_call("get_change");
+        let mut change = api.get(&format!("/v1/changes/{id}"), &[]).await?;
         if let Some(fields) = change.as_object_mut() {
             fields.remove("raw_ref");
         }
@@ -132,12 +134,13 @@ impl Tools {
         &self,
         Parameters(p): Parameters<ChangesBeforeAlert>,
     ) -> Result<String, String> {
+        let api = self.api.for_call("changes_before_alert");
         let alert = p.alert.as_deref().map(str::trim).filter(|a| !a.is_empty());
         let id = match alert {
             Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => id.to_owned(),
-            Some(name) => self.latest_alert(name).await?,
+            Some(name) => latest_alert(&api, name).await?,
             None => {
-                let body = self.api.get("/v1/alerts", &[("since", DAY.into())]).await?;
+                let body = api.get("/v1/alerts", &[("since", DAY.into())]).await?;
                 let alerts: Vec<Value> = list(&body, "alerts").iter().map(alert_brief).collect();
                 return Ok(pretty(&json!({
                     "alerts": alerts,
@@ -145,10 +148,7 @@ impl Tools {
                 })));
             }
         };
-        let body = self
-            .api
-            .get(&format!("/v1/alerts/{id}/causes"), &[])
-            .await?;
+        let body = api.get(&format!("/v1/alerts/{id}/causes"), &[]).await?;
         let causes: Vec<Value> = list(&body, "causes")
             .iter()
             .map(|cause| {
@@ -188,7 +188,8 @@ impl Tools {
             ("namespace", p.namespace),
             ("limit", Some(MAX_LIMIT.to_string())),
         ];
-        let body = self.api.get("/v1/changes", &present(query)).await?;
+        let api = self.api.for_call("who_changed");
+        let body = api.get("/v1/changes", &present(query)).await?;
         let changes = newest_first(
             list(&body, "changes")
                 .iter()
@@ -207,18 +208,16 @@ impl Tools {
     }
 }
 
-impl Tools {
-    /// The id of the latest alert with this name in the last 24 hours.
-    async fn latest_alert(&self, name: &str) -> Result<String, String> {
-        let body = self.api.get("/v1/alerts", &[("since", DAY.into())]).await?;
-        list(&body, "alerts")
-            .iter()
-            .filter(|a| a["name"] == name)
-            .max_by_key(|a| a["started_at"].as_str().unwrap_or_default().to_owned())
-            .and_then(|a| a["id"].as_i64())
-            .map(|id| id.to_string())
-            .ok_or_else(|| format!("no alert named {name} in the last 24 hours"))
-    }
+/// The id of the latest alert with this name in the last 24 hours.
+async fn latest_alert(api: &Api, name: &str) -> Result<String, String> {
+    let body = api.get("/v1/alerts", &[("since", DAY.into())]).await?;
+    list(&body, "alerts")
+        .iter()
+        .filter(|a| a["name"] == name)
+        .max_by_key(|a| a["started_at"].as_str().unwrap_or_default().to_owned())
+        .and_then(|a| a["id"].as_i64())
+        .map(|id| id.to_string())
+        .ok_or_else(|| format!("no alert named {name} in the last 24 hours"))
 }
 
 // The macro writes the tool calls as async methods that may not await.
@@ -320,6 +319,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct Fake {
         seen: Arc<Mutex<Vec<Seen>>>,
+        /// The tool and call each read was tagged with.
+        tags: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     async fn answer(
@@ -332,6 +333,17 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         fake.seen.lock().unwrap().push((uri.to_string(), token));
+        let tag = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        fake.tags
+            .lock()
+            .unwrap()
+            .push((tag("tidemark-tool"), tag("tidemark-call")));
         let change = |id: &str, at: &str, actor: &str| {
             json!({
                 "id": id, "occurred_at": at, "source": "kubernetes", "kind": "deploy",
@@ -448,12 +460,17 @@ mod tests {
 
     #[tokio::test]
     async fn changes_before_alert_finds_the_latest_alert_by_name() {
-        let (tools, _) = tools().await;
+        let (tools, fake) = tools().await;
         let args = ChangesBeforeAlert {
             alert: Some("CheckoutErrors".into()),
         };
         let out = parse(&tools.changes_before_alert(Parameters(args)).await.unwrap());
         assert_eq!(out["alert"]["id"], 7);
+        let tags = fake.tags.lock().unwrap().clone();
+        assert_eq!(tags.len(), 2, "the alert list, then its causes");
+        assert!(tags.iter().all(|(tool, _)| tool == "changes_before_alert"));
+        assert_eq!(tags[0].1, tags[1].1, "one call");
+        assert_eq!(tags[0].1.len(), 16);
         assert_eq!(out["causes"][0]["score"], 70);
         assert_eq!(
             out["causes"][0]["reasons"],
@@ -468,6 +485,8 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(listed["alerts"].as_array().unwrap().len(), 2);
+        let tags = fake.tags.lock().unwrap().clone();
+        assert_ne!(tags[2].1, tags[1].1, "each call has its own id");
 
         let err = tools
             .changes_before_alert(Parameters(ChangesBeforeAlert {

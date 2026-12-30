@@ -9,6 +9,9 @@ pub struct Api {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
+    /// The MCP tool these reads serve, and an id for one call of it, sent
+    /// so the server's audit log can show what an agent asked.
+    tags: Option<(&'static str, String)>,
 }
 
 /// The token stays out of debug output.
@@ -40,7 +43,30 @@ impl Api {
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { http, base, token })
+        Ok(Self {
+            http,
+            base,
+            token,
+            tags: None,
+        })
+    }
+
+    /// This API, with its reads tagged as one call of `tool`.
+    pub fn for_call(&self, tool: &'static str) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        // RandomState is seeded per instance, which is enough to tell calls
+        // apart; the id is not a secret.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        Self {
+            tags: Some((tool, format!("{:016x}", hasher.finish()))),
+            ..self.clone()
+        }
     }
 
     /// `GET <path>` with `query`, as JSON. An error says what the server
@@ -49,6 +75,11 @@ impl Api {
         let mut request = self.http.get(format!("{}{path}", self.base)).query(query);
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
+        }
+        if let Some((tool, call)) = &self.tags {
+            request = request
+                .header("tidemark-tool", *tool)
+                .header("tidemark-call", call);
         }
         let response = request
             .send()

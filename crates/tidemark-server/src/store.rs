@@ -209,6 +209,18 @@ pub struct Read {
     pub status: u16,
 }
 
+/// What the audit log keeps about an agent's read, besides the read itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRead {
+    /// The MCP tool the read served, as `tm` names it.
+    pub tool: Option<String>,
+    /// Groups the reads that one tool call made.
+    pub call: Option<String>,
+    /// The JSON answer, when it was small enough to keep.
+    pub answer: Option<String>,
+    pub answer_bytes: usize,
+}
+
 /// Who made a change, read from an audit log after the change was sent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -872,15 +884,68 @@ impl Store {
         Ok(())
     }
 
-    pub async fn record_read(&self, read: &Read) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO read_audit (at, reader, path, status) VALUES (?, ?, ?, ?)")
-            .bind(unix_millis(read.at))
-            .bind(&read.reader)
-            .bind(&read.path)
-            .bind(i64::from(read.status))
-            .execute(&self.pool)
-            .await?;
+    pub async fn record_read(&self, read: &Read, agent: Option<&AgentRead>) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO read_audit (at, reader, path, status, agent, tool, call, answer, answer_bytes) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(unix_millis(read.at))
+        .bind(&read.reader)
+        .bind(&read.path)
+        .bind(i64::from(read.status))
+        .bind(agent.is_some())
+        .bind(agent.and_then(|a| a.tool.as_deref()))
+        .bind(agent.and_then(|a| a.call.as_deref()))
+        .bind(agent.and_then(|a| a.answer.as_deref()))
+        .bind(agent.map(|a| i64::try_from(a.answer_bytes).unwrap_or(i64::MAX)))
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// Agents' reads in the window, newest first, with what they got back.
+    pub async fn agent_reads(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(Read, AgentRead)>> {
+        type Row = (
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT at, reader, path, status, tool, call, answer, COALESCE(answer_bytes, 0) \
+             FROM read_audit WHERE agent = 1 AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?",
+        )
+        .bind(unix_millis(since))
+        .bind(unix_millis(until))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(at, reader, path, status, tool, call, answer, bytes)| {
+                let read = Read {
+                    at: from_unix_millis(at)?,
+                    reader,
+                    path,
+                    status: u16::try_from(status).context("stored status is out of range")?,
+                };
+                let agent = AgentRead {
+                    tool,
+                    call,
+                    answer,
+                    answer_bytes: usize::try_from(bytes).unwrap_or_default(),
+                };
+                Ok((read, agent))
+            })
+            .collect()
     }
 
     /// Recorded reads in the window, newest first. `until` is included, so a

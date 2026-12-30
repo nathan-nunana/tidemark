@@ -112,6 +112,86 @@ describe('App', () => {
     expect(screen.getByText('1 day')).toBeInTheDocument();
   });
 
+  function stubAgentCalls(response: Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url.startsWith('/v1/agent-calls')
+            ? response.clone()
+            : Response.json({ status: 'ok', version: '0.0.0' }),
+        ),
+      ),
+    );
+  }
+
+  it('shows what an agent asked, the reads it made and what it got back', async () => {
+    stubAgentCalls(
+      Response.json({
+        calls: [
+          {
+            at: '2026-12-30T11:05:00Z',
+            agent: 'holmes',
+            tool: 'changes_before_alert',
+            reads: [
+              {
+                at: '2026-12-30T11:05:00Z',
+                path: '/v1/alerts?since=24h',
+                status: 200,
+                answer: { alerts: [{ id: 7, name: 'CheckoutErrors' }] },
+                answer_bytes: 40,
+              },
+              {
+                at: '2026-12-30T11:05:01Z',
+                path: '/v1/alerts/7/causes',
+                status: 200,
+                answer: {
+                  alert: { id: 7, name: 'CheckoutErrors' },
+                  causes: [
+                    {
+                      change_set_id: 'set-1',
+                      score: 94,
+                      changes: [
+                        { id: 'a', summary: 'PAYMENT_TIMEOUT_MS changed', actor: 'unknown' },
+                      ],
+                      reasons: [{ points: 15, text: 'A config change' }],
+                    },
+                  ],
+                },
+                answer_bytes: 300,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    const row = await screen.findByRole('button', { name: /What changed before CheckoutErrors\?/ });
+    expect(row).toHaveTextContent('Asked by holmes with changes_before_alert');
+    expect(row).toHaveTextContent('1 likely cause');
+    fireEvent.click(row);
+    expect(screen.getByText('GET /v1/alerts/7/causes')).toBeInTheDocument();
+    expect(screen.getByText('94 points')).toBeInTheDocument();
+    expect(screen.getByText('A config change')).toBeInTheDocument();
+  });
+
+  it('tells people who are not admins that only admins see agent calls', async () => {
+    stubAgentCalls(
+      Response.json({ error: 'only admins can see what agents asked' }, { status: 403 }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    expect(await screen.findByText('Only admins can see what agents asked.')).toBeInTheDocument();
+  });
+
+  it('says how to connect an agent when none has asked anything', async () => {
+    stubAgentCalls(Response.json({ calls: [] }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    expect(await screen.findByText(/No agent has asked anything/)).toBeInTheDocument();
+  });
+
   it('labels demo data as sample data', async () => {
     stubFetch(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
     render(<App />);

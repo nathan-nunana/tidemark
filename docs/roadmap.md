@@ -107,7 +107,7 @@ Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ra
 | 6. Helm values diffs | Release values diffs from release Secrets in chosen namespaces, off by default, redacted before storage | A values change shows as a diff with no credential in it |
 | 7. KubeNx panel | Recent changes for a workload through the API | KubeNx shows the changes before a workload went unhealthy |
 
-Slice 1 is built. Agents are named in the teams file by their token's SHA-256 and read as the union of their teams, never as admins. `tm mcp` runs beside the agent and reads the REST API with its token.
+Slice 1 is built. Agents are named in the teams file by their token's SHA-256 and read as the union of their teams, never as admins. `tm mcp` runs beside the agent and reads the REST API with its token. Slice 2 is built. The audit log keeps what each agent read answered, up to 128 KiB, and `tm` tags reads with their tool call, so the screen shows each question with its reads and answers.
 
 ## v1.0: Stable
 
