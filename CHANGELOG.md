@@ -39,6 +39,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - `--source-retention` keeps changes from each source for its own number of days.
 - Sources screen and `GET /v1/sources`: each cluster, AWS account and GitLab, with whether it names who, its last event, its retention and any offline agent.
 - Agent heartbeats say which audit log readers are on.
+- Docker images for the server and the agent, published to GHCR for each version tag.
+- Helm charts for the server and the agent in `deploy/helm`, tested in CI by installing them in kind.
+
+### Changed
+
+- `--webhook-listen` is now `--intake-listen`. It also takes agent changes, actors and heartbeats, and answers `/healthz`, so agents in a cluster can reach a server whose read API is still on loopback. `--gitlab-webhook-secret` is optional with it.
+- The agent's RBAC moved from `deploy/kubernetes/agent.yaml` into its Helm chart.
 
 ### Fixed
 
