@@ -110,8 +110,49 @@ pub struct HealthReport {
     pub at: OffsetDateTime,
 }
 
+/// An alert as stored, with the id that names it in the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAlert {
+    pub id: i64,
+    pub alert: Alert,
+}
+
+/// A fixed query for alerts: the columns [`stored_alert`] reads, then `$rest`.
+macro_rules! select_alerts {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, source, fingerprint, name, summary, severity, cluster, namespace, \
+             service, aws_account, url, started_at, ended_at FROM alerts ",
+            $rest
+        )
+    };
+}
+
+fn stored_alert(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<StoredAlert> {
+    Ok(StoredAlert {
+        id: row.try_get("id")?,
+        alert: Alert {
+            source: row.try_get("source")?,
+            fingerprint: row.try_get("fingerprint")?,
+            name: row.try_get("name")?,
+            summary: row.try_get("summary")?,
+            severity: row.try_get("severity")?,
+            cluster: row.try_get("cluster")?,
+            namespace: row.try_get("namespace")?,
+            service: row.try_get("service")?,
+            aws_account: row.try_get("aws_account")?,
+            url: row.try_get("url")?,
+            started_at: from_unix_millis(row.try_get("started_at")?)?,
+            ended_at: row
+                .try_get::<Option<i64>, _>("ended_at")?
+                .map(from_unix_millis)
+                .transpose()?,
+        },
+    })
+}
+
 /// An alert monitoring sent, from when it started until it resolved.
-/// `source` is `alertmanager` or `grafana`.
+/// `source` is `alertmanager`, `grafana`, `pagerduty` or `demo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub source: String,
@@ -252,6 +293,29 @@ impl Store {
         }
         tx.commit().await?;
         Ok(outcome)
+    }
+
+    /// Every change inside `scope` in the window, up to 5000, newest first,
+    /// for ranking.
+    pub async fn changes_between(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        scope: &Scope,
+    ) -> anyhow::Result<Vec<ChangeEvent>> {
+        let query = ChangeQuery {
+            since,
+            until,
+            source: None,
+            cluster: None,
+            namespace: None,
+            service: None,
+            aws_account: None,
+            resource: None,
+            actor: None,
+            limit: 5000,
+        };
+        self.changes(&query, scope).await
     }
 
     /// Changes in the window, newest first by when they happened, not by
@@ -458,38 +522,23 @@ impl Store {
         &self,
         since: OffsetDateTime,
         until: OffsetDateTime,
-    ) -> anyhow::Result<Vec<Alert>> {
-        let rows = sqlx::query(
-            "SELECT source, fingerprint, name, summary, severity, cluster, namespace, service, \
-             aws_account, url, started_at, ended_at FROM alerts \
-             WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?) \
-             ORDER BY started_at, id",
-        )
+    ) -> anyhow::Result<Vec<StoredAlert>> {
+        let rows = sqlx::query(select_alerts!(
+            "WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?) ORDER BY started_at, id"
+        ))
         .bind(unix_millis(until))
         .bind(unix_millis(since))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(Alert {
-                    source: row.try_get("source")?,
-                    fingerprint: row.try_get("fingerprint")?,
-                    name: row.try_get("name")?,
-                    summary: row.try_get("summary")?,
-                    severity: row.try_get("severity")?,
-                    cluster: row.try_get("cluster")?,
-                    namespace: row.try_get("namespace")?,
-                    service: row.try_get("service")?,
-                    aws_account: row.try_get("aws_account")?,
-                    url: row.try_get("url")?,
-                    started_at: from_unix_millis(row.try_get("started_at")?)?,
-                    ended_at: row
-                        .try_get::<Option<i64>, _>("ended_at")?
-                        .map(from_unix_millis)
-                        .transpose()?,
-                })
-            })
-            .collect()
+        rows.iter().map(stored_alert).collect()
+    }
+
+    pub async fn alert(&self, id: i64) -> anyhow::Result<Option<StoredAlert>> {
+        let row = sqlx::query(select_alerts!("WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(stored_alert).transpose()
     }
 
     /// Health reports from `since` to `until`, plus each workload's last
@@ -1851,7 +1900,11 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(found, [alert("a1", start, Some(end))]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].alert, alert("a1", start, Some(end)));
+        let by_id = store.alert(found[0].id).await.unwrap();
+        assert_eq!(by_id.as_ref(), Some(&found[0]));
+        assert_eq!(store.alert(found[0].id + 1).await.unwrap(), None);
         assert!(
             between(
                 datetime!(2026-12-30 02:31 UTC),
@@ -1894,7 +1947,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|a| a.fingerprint)
+            .map(|a| a.alert.fingerprint)
             .collect();
         assert_eq!(kept, ["recent"]);
     }

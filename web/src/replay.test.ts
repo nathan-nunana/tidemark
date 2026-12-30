@@ -247,31 +247,39 @@ describe('replayFromChanges with alerts', () => {
     [],
     [
       {
+        id: 1,
         name: 'Later',
         summary: 'Checkout errors above 5%',
         service: 'checkout',
         started_at: '2026-12-30T03:40:00Z',
       },
       {
+        id: 2,
         name: 'OrdersDown',
         summary: 'Orders is down',
         service: 'orders',
         started_at: '2026-12-30T03:10:00Z',
         ended_at: '2026-12-30T03:30:00Z',
       },
-      { name: 'Nowhere', summary: 'No service named', started_at: '2026-12-30T03:05:00Z' },
+      { id: 3, name: 'Nowhere', summary: 'No service named', started_at: '2026-12-30T03:05:00Z' },
     ],
   );
 
   it('keeps alerts that name a service, oldest first, titled by their summary', () => {
     expect(replay.alerts).toEqual([
       {
+        id: 2,
         service: 'orders',
         title: 'Orders is down',
         fired_at: '2026-12-30T03:10:00Z',
         resolved_at: '2026-12-30T03:30:00Z',
       },
-      { service: 'checkout', title: 'Checkout errors above 5%', fired_at: '2026-12-30T03:40:00Z' },
+      {
+        id: 1,
+        service: 'checkout',
+        title: 'Checkout errors above 5%',
+        fired_at: '2026-12-30T03:40:00Z',
+      },
     ]);
   });
 
@@ -285,5 +293,32 @@ describe('replayFromChanges with alerts', () => {
   it('finds the alert firing at a moment', () => {
     expect(alertAt(replay, ms('2026-12-30T03:20:00Z'))?.service).toBe('orders');
     expect(alertAt(replay, ms('2026-12-30T03:35:00Z'))).toBeUndefined();
+  });
+
+  it('picks the alert that fired last when several are firing', () => {
+    const both = replayFromChanges(
+      [],
+      ms('2026-12-30T04:00:00Z'),
+      undefined,
+      [],
+      [
+        {
+          id: 1,
+          name: 'Old',
+          summary: 'Old and never resolved',
+          service: 'a',
+          started_at: '2026-12-30T03:00:00Z',
+        },
+        {
+          id: 2,
+          name: 'New',
+          summary: 'Just fired',
+          service: 'b',
+          started_at: '2026-12-30T03:50:00Z',
+        },
+      ],
+    );
+    expect(alertAt(both, ms('2026-12-30T03:55:00Z'))?.id).toBe(2);
+    expect(alertAt(both, ms('2026-12-30T03:10:00Z'))?.id).toBe(1);
   });
 });

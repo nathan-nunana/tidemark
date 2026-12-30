@@ -220,7 +220,7 @@ Check it: **Test → Merge request events** answers 202, and the Sources screen 
 
 ## 7. Service links
 
-To draw what each service depends on as lines on the Replay map, write a services file starting from [`deploy/services.example.yaml`](../deploy/services.example.yaml) and give it to the chart:
+To draw what each service depends on as lines on the Replay map, and to let ranking favour changes to what an alerting service depends on, write a services file starting from [`deploy/services.example.yaml`](../deploy/services.example.yaml) and give it to the chart:
 
 ```bash
 helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
@@ -228,6 +228,8 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 ```
 
 Names are the ones the map shows: a workload's `app.kubernetes.io/name` label, else its workload name, and an AWS resource's name. A dependency the map has no node for gets one. Check it: `GET /v1/service-links` lists the links.
+
+A workload or AWS resource without an `app.kubernetes.io/name` label or a service tag can still count towards its service: list its name or ARN under that service's `resources`.
 
 ## 8. Alerts
 
@@ -266,6 +268,17 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 PagerDuty incidents carry no cluster or namespace, so only users who see everything see them until ranking maps services to teams. Name PagerDuty services as the map does to have their alerts land on the right node.
 
 Tidemark reads the labels `cluster`, `namespace`, `service` (or `app_kubernetes_io_name`, or `app`), `aws_account` and `severity`. Add `cluster` with Prometheus's `external_labels`, because an alert without it is shown only to users who see everything. Check it: fire a test alert, and it shows on the Replay slider at its start time.
+
+## 9. Ranking
+
+While an alert fires, the Replay screen lists the changes most likely to have caused it, with the points each rule gave. The defaults need no setup. To tune them, start from [`deploy/ranking.example.yaml`](../deploy/ranking.example.yaml), add your CI roles to `automation_actors` so their changes don't count as a person's, and give it to the chart:
+
+```bash
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set-file ranking=ranking.yaml
+```
+
+Check it: `GET /v1/alerts/{id}/causes` for an alert from `GET /v1/alerts` lists its causes with their reasons.
 
 ## Another cluster
 

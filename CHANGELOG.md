@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Ranking: `GET /v1/alerts/{id}/causes` scores the change sets before an alert by the design doc's rules and returns the top 10 with each rule's points and reason. While an alert fires, the Replay screen shows its top 3 causes beside the map. `--ranking-file` and `ranking` in the server's chart set the weights, windows and automation actors; see `deploy/ranking.example.yaml`.
+- The services file maps workloads and AWS resources without a label or tag onto services with `resources`.
+- `GET /v1/alerts` gives each alert's `id`. The demo stores its alert, so it can be ranked.
 - The agent reports workload health: failing, affected or healthy from each Deployment, StatefulSet and DaemonSet's ready, desired and updated pods, with the first Warning Event that explains it. A rollout whose new pods fail while old ones serve is affected. `POST /v1/health-reports` and `GET /v1/health-spans`.
 - The Replay screen colours real workloads while they were unhealthy, without `--demo`.
 - `--services-file` names what each service depends on. `GET /v1/service-links`, and `services` in the server's chart.

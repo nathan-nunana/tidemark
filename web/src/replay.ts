@@ -5,6 +5,7 @@ import {
   type Gap,
   HttpError,
   changeListSchema,
+  changeSchema,
   fetchGaps,
   sourceLabels,
 } from './changes.ts';
@@ -38,6 +39,8 @@ const replaySchema = z.object({
   ),
   alerts: z.array(
     z.object({
+      /** The stored alert, whose causes can be ranked. */
+      id: z.number().int().optional(),
       service: z.string(),
       title: z.string(),
       fired_at: iso,
@@ -58,6 +61,7 @@ const workloadFields = {
 const alertListSchema = z.object({
   alerts: z.array(
     z.object({
+      id: z.number().int(),
       name: z.string(),
       summary: z.string(),
       service: z.string().optional(),
@@ -121,11 +125,14 @@ export function statusAt(
     : { status: 'healthy', text: service.healthy };
 }
 
-/** The alert firing at `t`, if any. */
+/** The alert firing at `t` that fired last, if any. */
 export function alertAt(replay: Replay, t: number): Alert | undefined {
-  return replay.alerts.find(
-    (a) => ms(a.fired_at) <= t && (a.resolved_at === undefined || t < ms(a.resolved_at)),
-  );
+  return replay.alerts
+    .filter((a) => ms(a.fired_at) <= t && (a.resolved_at === undefined || t < ms(a.resolved_at)))
+    .reduce<Alert | undefined>(
+      (latest, a) => (latest && ms(latest.fired_at) > ms(a.fired_at) ? latest : a),
+      undefined,
+    );
 }
 
 /**
@@ -415,12 +422,62 @@ export function replayFromChanges(
     alerts: placed
       .sort((a, b) => ms(a.started_at) - ms(b.started_at))
       .map((alert) => ({
+        id: alert.id,
         service: alert.service,
         title: alert.summary,
         fired_at: alert.started_at,
         ...(alert.ended_at === undefined ? {} : { resolved_at: alert.ended_at }),
       })),
   };
+}
+
+const causesSchema = z.object({
+  causes: z.array(
+    z.object({
+      change_set_id: z.string(),
+      score: z.number().int(),
+      late: z.boolean(),
+      reasons: z.array(z.object({ rule: z.string(), points: z.number().int(), text: z.string() })),
+      changes: z.array(changeSchema).min(1),
+    }),
+  ),
+});
+
+export type Cause = z.infer<typeof causesSchema>['causes'][number];
+
+export type CausesState =
+  { state: 'loading' } | { state: 'loaded'; causes: Cause[] } | { state: 'failed'; reason: string };
+
+/** The change sets most likely to have caused an alert, best first. */
+export function useCauses(alertId: number | undefined): CausesState {
+  const [causes, setCauses] = useState<{ id: number; result: CausesState }>();
+
+  useEffect(() => {
+    if (alertId === undefined) return;
+    const controller = new AbortController();
+    const load = async (): Promise<CausesState> => {
+      const response = await fetch(`/v1/alerts/${String(alertId)}/causes`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return { state: 'failed', reason: `The server answered ${String(response.status)}` };
+      }
+      return { state: 'loaded', causes: causesSchema.parse(await response.json()).causes };
+    };
+    void load()
+      .catch((err: unknown): CausesState => ({
+        state: 'failed',
+        reason: err instanceof Error ? err.message : String(err),
+      }))
+      .then((result) => {
+        if (!controller.signal.aborted) setCauses({ id: alertId, result });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [alertId]);
+
+  return causes?.id === alertId && causes ? causes.result : { state: 'loading' };
 }
 
 export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {

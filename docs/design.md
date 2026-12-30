@@ -141,7 +141,7 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 
 **Service mapping and dependencies.** Tidemark reads `app.kubernetes.io/name` labels and AWS tags first, then a `services.yaml` file for the rest. That file also lists what each service depends on, such as `checkout` depending on `orders-db`, because the cause is often upstream.
 
-The file, given with `--services-file`, names dependencies so far. Each service lists what it `depends_on`, by the names the Replay map shows: a workload's label, else its workload name, and an AWS resource's name. Nothing is guessed from traffic or config, so without the file there are no links. The map reads left to right as a tree, upstream first, the way a failure spreads: resources outside the cluster, then each service one column right of the deepest thing it depends on. A link runs in right angles from one card's side to the next card's side and ends in an arrow at the dependent; a link that skips columns runs between rows rather than behind cards. Links of the selected card are teal, and a link between two unhealthy cards is dashed red or amber and moves downstream, unless reduced motion is set. The map adds a node for anything the file names that nothing else did. Every reader whose teams cover anything sees the whole file, because its entries have no cluster or namespace to scope by; someone in no team sees no links, as they see no changes. Mapping workloads and AWS resources that have no label or tag onto a service comes with ranking, which needs it.
+The file, given with `--services-file`, names dependencies so far. Each service lists what it `depends_on`, by the names the Replay map shows: a workload's label, else its workload name, and an AWS resource's name. Nothing is guessed from traffic or config, so without the file there are no links. The map reads left to right as a tree, upstream first, the way a failure spreads: resources outside the cluster, then each service one column right of the deepest thing it depends on. A link runs in right angles from one card's side to the next card's side and ends in an arrow at the dependent; a link that skips columns runs between rows rather than behind cards. Links of the selected card are teal, and a link between two unhealthy cards is dashed red or amber and moves downstream, unless reduced motion is set. The map adds a node for anything the file names that nothing else did. Every reader whose teams cover anything sees the whole file, because its entries have no cluster or namespace to scope by; someone in no team sees no links, as they see no changes. A service can also list its `resources`: workload names, AWS resource names and ARNs that carry no label or tag naming it. Ranking reads a change's service from its source first and from that list next; a resource belongs to one service at most.
 
 ## Collectors
 
@@ -185,7 +185,7 @@ When an alert arrives, Tidemark ranks the change sets before it using simple rul
 2. Tidemark reads the alert’s labels (cluster, namespace, service, AWS account) and its start time.
 3. It selects change sets in the window before the alert: 60 minutes by default, set per alert rule.
 4. It scores each one and returns the top 10, with the reasons.
-5. It ranks again 5 and 15 minutes later to catch late CloudTrail events, and marks anything new.
+5. It ranks whenever the causes are asked for, so a late CloudTrail event counts as soon as it arrives, and it marks any change set that arrived after the alert started. Ranking again at 5 and 15 minutes on its own matters once results are posted somewhere, and comes with notifications.
 6. Optional: it posts the list to Slack or adds it as a PagerDuty note.
 
 **Receiving alerts (built)**
@@ -197,23 +197,27 @@ Alertmanager and Grafana post their webhook format to `/v1/alerts` on the intake
 - `generatorURL` when it is an http or https address;
 - its start, and its end once a resolved notification arrives.
 
-PagerDuty posts its V3 webhooks to `/v1/alerts/pagerduty` on the intake listener, signed with the subscription's secret (`--pagerduty-webhook-secret`) in `X-PagerDuty-Signature`. The signature is checked over the raw body before it is read. An incident that triggers becomes an alert named and summarised by its title, with its service's name, its urgency as severity, and its page as the link; its id is the fingerprint. A resolve ends it. A reopen starts a new alert at the reopen time, which the next resolve ends. Other events are accepted and ignored, because PagerDuty turns off a subscription that refuses three deliveries in a row. PagerDuty names no cluster, namespace or account, so its alerts are shown only to those who see everything until ranking maps services to teams.
+PagerDuty posts its V3 webhooks to `/v1/alerts/pagerduty` on the intake listener, signed with the subscription's secret (`--pagerduty-webhook-secret`) in `X-PagerDuty-Signature`. The signature is checked over the raw body before it is read. An incident that triggers becomes an alert named and summarised by its title, with its service's name, its urgency as severity, and its page as the link; its id is the fingerprint. A resolve ends it. A reopen starts a new alert at the reopen time, which the next resolve ends. Other events are accepted and ignored, because PagerDuty turns off a subscription that refuses three deliveries in a row. PagerDuty names no cluster, namespace or account, so its alerts are shown only to those who see everything until services can be mapped to teams.
 
-Other labels and annotations are dropped. An alert is stored once per source, fingerprint and start time: a repeat changes nothing, and the first resolution stands. `GET /v1/alerts` shows a reader the alerts in their namespaces, in a cluster they see whole, or in an AWS account they see. An alert with none of those labels is shown only to those who see everything. The Replay screen marks each alert that names a service. Ranking comes later in v0.2.
+Other labels and annotations are dropped. An alert is stored once per source, fingerprint and start time: a repeat changes nothing, and the first resolution stands. `GET /v1/alerts` shows a reader the alerts in their namespaces, in a cluster they see whole, or in an AWS account they see. An alert with none of those labels is shown only to those who see everything. The Replay screen marks each alert that names a service.
+
+**Ranking (built)**
+
+`GET /v1/alerts/{id}/causes` ranks the change sets the reader may see in the window before the alert, and returns the top 10 with the points each rule gave and its reason, such as "checkout depends on orders-db through orders". A change set meets a rule when any of its changes does, except the routine rule, which needs all of them to be routine. Its dependencies come from the services file; with `--demo` and no file, from the demo's map. An alert the reader can't see answers 404, as one that doesn't exist. While an alert fires, the Replay screen shows its top 3 causes beside the map, and choosing one selects its card.
 
 **Scoring rules (v1)**
 
 | Rule | Effect |
 | --- | --- |
-| Same service as the alert | Large boost |
-| A service or resource the alerting service depends on | Large boost |
-| Same namespace, cluster or AWS account | Small boost |
-| Closer in time to the alert start | Boost that decays with time |
-| High-risk kind: iam, network, config or infra | Medium boost |
-| Made by a person outside CI | Medium boost |
-| Routine noise (HPA scaling, Node churn) | Lowered |
+| Same service as the alert | Large boost (50) |
+| A service or resource the alerting service depends on, directly or through others | Large boost (40) |
+| Same namespace, cluster or AWS account, the closest one only | Small boost (10) |
+| Closer in time to the alert start | Boost that halves every 15 minutes (20 at the start) |
+| High-risk kind: iam, network, config or infra | Medium boost (15) |
+| Made by a person outside CI | Medium boost (15) |
+| Routine noise (HPA scaling, Node churn) | Lowered (−30) |
 
-Weights live in a config file so teams can tune them. Every result shows which rules fired.
+Weights live in a config file, `--ranking-file`, so teams can tune them, along with the window per alert name and the actors that count as automation. Every result shows which rules fired. An actor is a person unless it matches an automation pattern, such as `system:*` or `*pipeline*`; `unknown` is never a person. A scale is routine only when the autoscaler's service account made it, because a scale by an unknown actor may be a person's.
 
 ## Interfaces
 

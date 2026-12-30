@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
 import { type Gap, formatClock } from './changes.ts';
@@ -256,6 +256,7 @@ describe('Replay screen', () => {
     health: unknown = { spans: [], workloads: [] },
     links: unknown[] = [],
     alerts: unknown[] = [],
+    causes: unknown[] = [],
   ) {
     vi.stubGlobal(
       'fetch',
@@ -266,6 +267,7 @@ describe('Replay screen', () => {
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
         if (url === '/v1/service-links') return Promise.resolve(Response.json({ links }));
+        if (url.endsWith('/causes')) return Promise.resolve(Response.json({ causes }));
         if (url.startsWith('/v1/alerts')) return Promise.resolve(Response.json({ alerts }));
         return Promise.resolve(Response.json({ changes }));
       }),
@@ -340,11 +342,30 @@ describe('Replay screen', () => {
       [],
       [
         {
+          id: 7,
           source: 'alertmanager',
           name: 'OrdersDown',
           summary: 'Orders is failing its health check',
           service: 'orders',
           started_at: firedAt,
+        },
+      ],
+      [
+        {
+          change_set_id: 'set-1',
+          score: 71,
+          late: true,
+          reasons: [
+            { rule: 'same_service', points: 50, text: 'Changed orders, the service that alerted' },
+            { rule: 'recency', points: 21, text: '2 minutes before the alert' },
+          ],
+          changes: [
+            change({
+              id: 'c1',
+              service: 'orders',
+              summary: 'ConfigMap orders-config: pool 20 → 2',
+            }),
+          ],
         },
       ],
     );
@@ -355,6 +376,10 @@ describe('Replay screen', () => {
       'Orders is failing its health check',
     );
     expect(screen.getByRole('button', { name: /^orders/ })).toHaveTextContent('Named in an alert');
+    const causes = screen.getByRole('region', { name: 'Likely causes' });
+    const first = await within(causes).findByRole('button', { name: /orders-config/ });
+    expect(first).toHaveTextContent('+50Changed orders, the service that alerted');
+    expect(first).toHaveTextContent('Arrived after the alert fired');
   });
 
   it('shows a failing workload from the health an agent reported', async () => {
