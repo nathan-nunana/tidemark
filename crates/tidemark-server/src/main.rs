@@ -123,7 +123,8 @@ fn check_listen(addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes changes past retention at startup and then every hour.
+/// Deletes changes past retention at startup and then every hour, and
+/// actors held for a day without their change.
 async fn expire_old_changes(store: store::Store, retention: time::Duration) {
     let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
     loop {
@@ -133,6 +134,10 @@ async fn expire_old_changes(store: store::Store, retention: time::Duration) {
             Ok(0) => {}
             Ok(deleted) => tracing::info!(deleted, "expired old changes"),
             Err(err) => tracing::error!(error = format!("{err:#}"), "could not expire old changes"),
+        }
+        let day_ago = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+        if let Err(err) = store.expire_pending_actors(day_ago).await {
+            tracing::error!(error = format!("{err:#}"), "could not expire held actors");
         }
     }
 }

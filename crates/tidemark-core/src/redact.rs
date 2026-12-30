@@ -135,17 +135,26 @@ impl Redactor {
         apply(&self.identifier_rules, s)
     }
 
+    /// Refuses a field that identifies a change, such as `raw_ref`, if it
+    /// looks like it carries a credential.
+    pub fn check_identity(
+        &self,
+        field: &'static str,
+        value: &str,
+    ) -> Result<(), CredentialInField> {
+        match self.redact_identifier(value) {
+            Cow::Borrowed(_) => Ok(()),
+            Cow::Owned(_) => Err(CredentialInField(field)),
+        }
+    }
+
     /// Masks credentials in a change's free-text fields and diff.
     ///
     /// `actor` is left alone: it names who made the change.
     pub fn redact(&self, change: &mut IncomingChange) -> Result<(), CredentialInField> {
-        if matches!(self.redact_identifier(&change.raw_ref), Cow::Owned(_)) {
-            return Err(CredentialInField("raw_ref"));
-        }
-        if let Some(revision) = &change.revision
-            && matches!(self.redact_identifier(revision), Cow::Owned(_))
-        {
-            return Err(CredentialInField("revision"));
+        self.check_identity("raw_ref", &change.raw_ref)?;
+        if let Some(revision) = &change.revision {
+            self.check_identity("revision", revision)?;
         }
         self.redact_in_place(&mut change.summary);
         self.redact_in_place(&mut change.action);

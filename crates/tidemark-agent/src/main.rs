@@ -1,10 +1,12 @@
+mod audit;
+mod audit_source;
 mod configmap;
 mod diff;
 mod object;
 mod push;
 mod watch;
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
@@ -18,6 +20,7 @@ use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
+    audit::Attribution,
     configmap::Hasher,
     object::Watched,
     push::{Buffer, SendError},
@@ -28,7 +31,8 @@ use crate::{
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 
 /// Tidemark agent: watches one Kubernetes cluster and pushes its changes to
-/// the Tidemark server. It only reads, and it never reads Secrets.
+/// the Tidemark server. It only reads, and it never reads Secrets. With an
+/// audit log it also names who made each change.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -48,6 +52,20 @@ struct Args {
     /// the same key across restarts, or every `ConfigMap` looks changed.
     #[arg(long, env = "TIDEMARK_HMAC_KEY", hide_env_values = true)]
     hmac_key: String,
+
+    /// Address to receive Kubernetes audit events on, as the API server's
+    /// audit webhook, such as 0.0.0.0:7900. Needs --audit-token.
+    #[arg(long, env = "TIDEMARK_AUDIT_LISTEN", requires = "audit_token")]
+    audit_listen: Option<SocketAddr>,
+
+    /// Bearer token the audit webhook must send.
+    #[arg(long, env = "TIDEMARK_AUDIT_TOKEN", hide_env_values = true)]
+    audit_token: Option<String>,
+
+    /// CloudWatch Logs group of an EKS cluster's audit log, such as
+    /// /aws/eks/prod/cluster. Needs logs:FilterLogEvents on the group.
+    #[arg(long, env = "TIDEMARK_AUDIT_LOG_GROUP")]
+    audit_log_group: Option<String>,
 }
 
 // Written by hand so the token and the key never reach a log line.
@@ -58,6 +76,9 @@ impl fmt::Debug for Args {
             .field("ingest_token", &"***")
             .field("cluster", &self.cluster)
             .field("hmac_key", &"***")
+            .field("audit_listen", &self.audit_listen)
+            .field("audit_token", &self.audit_token.as_ref().map(|_| "***"))
+            .field("audit_log_group", &self.audit_log_group)
             .finish()
     }
 }
@@ -75,6 +96,20 @@ async fn main() -> anyhow::Result<()> {
         "--cluster must not be blank"
     );
     let hasher = Hasher::new(args.hmac_key.as_bytes())?;
+    let audit_token: Option<Arc<str>> = args.audit_token.as_deref().map(Into::into);
+    anyhow::ensure!(
+        audit_token.as_deref().is_none_or(|t| !t.trim().is_empty()),
+        "--audit-token must not be blank"
+    );
+    // Bind before watching, so a taken port stops the agent at once.
+    let intake = match args.audit_listen {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("could not listen for audit events on {addr}"))?,
+        ),
+        None => None,
+    };
     let server = push::Server::new(&args.server_url, &args.ingest_token)?;
     let client = kube::Client::try_default().await.context(
         "could not reach the Kubernetes API; run in a cluster with a service account, or set KUBECONFIG",
@@ -117,7 +152,31 @@ async fn main() -> anyhow::Result<()> {
     watch(watch_type::<ConfigMap>);
     watch(watch_type::<HorizontalPodAutoscaler>);
     watch(watch_type::<Node>);
+    let actors = Buffer::<Attribution>::default();
+    if let (Some(listener), Some(token)) = (intake, audit_token) {
+        tasks.spawn(audit_source::serve_intake(
+            listener,
+            token,
+            cluster.clone(),
+            buffer.clone(),
+            actors.clone(),
+        ));
+    }
+    if let Some(group) = args.audit_log_group {
+        tasks.spawn(audit_source::poll_cloudwatch(
+            group,
+            offline_since.unwrap_or_else(OffsetDateTime::now_utc),
+            cluster.clone(),
+            buffer.clone(),
+            actors.clone(),
+        ));
+    }
     tasks.spawn(heartbeats(server.clone(), cluster.clone()));
+    let attributing = server.clone();
+    tasks.spawn(push::run(actors, move |batch| {
+        let server = attributing.clone();
+        async move { server.attribute(batch).await }
+    }));
     tasks.spawn(push::run(buffer, move |batch| {
         let server = server.clone();
         async move { server.send(batch).await }
@@ -205,10 +264,14 @@ mod tests {
             "kind",
             "--hmac-key",
             "k3y-k3y-k3y-k3y-k3y-k3y-k3y-k3y-k3y",
+            "--audit-listen",
+            "127.0.0.1:7900",
+            "--audit-token",
+            "aud1t-token",
         ]);
         let debug = format!("{args:?}");
         assert!(
-            !debug.contains("s3cr3t") && !debug.contains("k3y"),
+            !debug.contains("s3cr3t") && !debug.contains("k3y") && !debug.contains("aud1t"),
             "{debug}"
         );
     }

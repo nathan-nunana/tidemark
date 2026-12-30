@@ -7,7 +7,13 @@
 //! gone. When a watch relists while the agent keeps running, the list is
 //! compared with what was known, so those changes keep their diffs.
 
-use std::{collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt::Write as _,
+    marker::PhantomData,
+    sync::{Arc, LazyLock},
+};
 
 use futures_util::StreamExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -16,7 +22,8 @@ use kube::{
     runtime::{WatchStreamExt, watcher},
 };
 use serde_json::Value;
-use tidemark_core::{IncomingChange, Kind, Risk, Source, Target};
+use sha2::{Digest, Sha256};
+use tidemark_core::{IncomingChange, Kind, Redactor, Risk, Source, Target};
 use time::OffsetDateTime;
 
 use crate::{
@@ -231,16 +238,53 @@ impl<K: Watched> Tracker<K> {
             diff: diff.map(Value::Array),
             risk: risk(kind),
             links: Vec::new(),
-            raw_ref: format!(
-                "k8s:{}/{resource_type}/{qualified}/{}{}",
-                self.cluster,
-                object.resource_version().unwrap_or_default(),
-                if action == "delete" { "/deleted" } else { "" },
+            raw_ref: raw_ref(
+                &self.cluster,
+                &resource_type,
+                &qualified,
+                &object.resource_version().unwrap_or_default(),
+                action == "delete",
             ),
             revision: object.revision(),
             found_late: false,
         }
     }
+}
+
+/// The key the server dedupes a Kubernetes change on. The audit reader builds
+/// the same key, so an actor finds its change.
+pub fn raw_ref(
+    cluster: &str,
+    kind: &str,
+    qualified: &str,
+    resource_version: &str,
+    deleted: bool,
+) -> String {
+    let suffix = if deleted { "/deleted" } else { "" };
+    let qualified = key_safe(qualified);
+    format!("k8s:{cluster}/{kind}/{qualified}/{resource_version}{suffix}")
+}
+
+/// `part` as it can go in a `raw_ref`. The server refuses a `raw_ref` that
+/// looks like it holds a credential, and a valid name such as `glpat-` and 20
+/// letters does, so anyone allowed to name an object could hide its changes.
+/// Such a part is replaced by its digest, which no credential pattern matches.
+pub fn key_safe(part: &str) -> Cow<'_, str> {
+    static REDACTOR: LazyLock<Redactor> = LazyLock::new(Redactor::builtin);
+    if REDACTOR.check_identity("raw_ref", part).is_ok() {
+        Cow::Borrowed(part)
+    } else {
+        Cow::Owned(format!("sha256-{}", sha256_hex(part)))
+    }
+}
+
+/// Lowercase hex SHA-256 of `text`.
+pub fn sha256_hex(text: &str) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn qualified<K: Watched>(object: &K) -> String {
@@ -291,7 +335,7 @@ fn to_offset(t: &Time) -> Option<OffsetDateTime> {
 }
 
 /// How risky a kind of change is, by rule.
-fn risk(kind: Kind) -> Risk {
+pub fn risk(kind: Kind) -> Risk {
     let value = match kind {
         Kind::Scale => 10,
         Kind::Deploy => 40,
@@ -429,6 +473,24 @@ mod tests {
         // The same object at the same version as before has the same raw_ref,
         // so a change already sent before the restart is stored once.
         assert_eq!(found[0].raw_ref, "k8s:kind/Deployment/shop/cart/2");
+    }
+
+    #[test]
+    fn credential_shaped_name_is_hashed_in_raw_ref() {
+        let key = raw_ref(
+            "kind",
+            "Secret",
+            "shop/glpat-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "1",
+            false,
+        );
+        assert!(key.starts_with("k8s:kind/Secret/sha256-"), "{key}");
+        assert!(!key.contains("glpat"), "{key}");
+        assert!(Redactor::builtin().check_identity("raw_ref", &key).is_ok());
+        assert_eq!(
+            raw_ref("kind", "Deployment", "shop/payments", "2", true),
+            "k8s:kind/Deployment/shop/payments/2/deleted"
+        );
     }
 
     #[test]

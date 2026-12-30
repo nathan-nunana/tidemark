@@ -63,6 +63,24 @@ pub struct IngestOutcome {
     pub duplicates: usize,
 }
 
+/// Who made a change, read from an audit log after the change was sent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attribution {
+    pub raw_ref: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AttributeOutcome {
+    /// Stored changes that now name their actor.
+    pub attributed: usize,
+    /// Held until their change arrives.
+    pub pending: usize,
+    /// Their change already names an actor, which is left as it is.
+    pub unchanged: usize,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     /// The batch was rejected as a whole; nothing was stored.
@@ -118,8 +136,12 @@ impl Store {
                 Some(revision) => change_set_for(&mut tx, revision).await?,
                 None => Ulid::generate(),
             };
-            let event =
+            let mut event =
                 ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
+            let pending = take_pending_actor(&mut tx, &event).await?;
+            if let Some(actor) = pending {
+                event.actor = actor;
+            }
             if insert(&mut tx, &event).await? {
                 outcome.accepted += 1;
             } else {
@@ -198,6 +220,68 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Names who made changes that were stored as `unknown`. An actor only
+    /// attaches to the change with the same source and `raw_ref`; one whose
+    /// change hasn't arrived yet is held until it does.
+    pub async fn attribute(
+        &self,
+        source: &Source,
+        attributions: Vec<Attribution>,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<AttributeOutcome> {
+        let source = wire_name(source);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut outcome = AttributeOutcome::default();
+        for Attribution { raw_ref, actor } in attributions {
+            let updated = sqlx::query(
+                "UPDATE change_events SET actor = ? \
+                 WHERE source = ? AND raw_ref = ? AND actor = 'unknown'",
+            )
+            .bind(&actor)
+            .bind(&source)
+            .bind(&raw_ref)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated > 0 {
+                outcome.attributed += 1;
+                continue;
+            }
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM change_events WHERE source = ? AND raw_ref = ?")
+                    .bind(&source)
+                    .bind(&raw_ref)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if stored.is_some() {
+                outcome.unchanged += 1;
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO attributions (source, raw_ref, actor, received_at) \
+                 VALUES (?, ?, ?, ?) ON CONFLICT (source, raw_ref) DO NOTHING",
+            )
+            .bind(&source)
+            .bind(&raw_ref)
+            .bind(&actor)
+            .bind(unix_millis(now))
+            .execute(&mut *tx)
+            .await?;
+            outcome.pending += 1;
+        }
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Deletes held actors received before `cutoff` whose change never came.
+    pub async fn expire_pending_actors(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
+        let result = sqlx::query("DELETE FROM attributions WHERE received_at < ?")
+            .bind(unix_millis(cutoff))
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -353,6 +437,31 @@ async fn change_set_for(
         .fetch_one(&mut **tx)
         .await?;
     Ulid::from_str(&id).map_err(|e| IngestError::Database(sqlx::Error::Decode(Box::new(e))))
+}
+
+/// The actor held for a change stored as `unknown`, removed as it's used.
+async fn take_pending_actor(
+    tx: &mut Transaction<'_, Sqlite>,
+    event: &ChangeEvent,
+) -> Result<Option<String>, sqlx::Error> {
+    if event.actor != "unknown" {
+        return Ok(None);
+    }
+    let source = wire_name(&event.source);
+    let actor: Option<String> =
+        sqlx::query_scalar("SELECT actor FROM attributions WHERE source = ? AND raw_ref = ?")
+            .bind(&source)
+            .bind(&event.raw_ref)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if actor.is_some() {
+        sqlx::query("DELETE FROM attributions WHERE source = ? AND raw_ref = ?")
+            .bind(&source)
+            .bind(&event.raw_ref)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(actor)
 }
 
 /// Inserts the event and returns `false` if the same source and `raw_ref`
@@ -864,6 +973,92 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(gaps, []);
+    }
+
+    fn by(raw_ref: &str, actor: &str) -> Attribution {
+        Attribution {
+            raw_ref: raw_ref.into(),
+            actor: actor.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_attaches_only_to_unknown_change_with_same_raw_ref() {
+        let store = memory_store().await;
+        let mut named = incoming(Source::Kubernetes, "k8s:named", None);
+        named.actor = "dev@example.com".into();
+        let gitlab = incoming(Source::Gitlab, "k8s:unknown", None);
+        store
+            .ingest(
+                vec![
+                    incoming(Source::Kubernetes, "k8s:unknown", None),
+                    named,
+                    gitlab,
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let outcome = store
+            .attribute(
+                &Source::Kubernetes,
+                vec![by("k8s:unknown", "admin"), by("k8s:named", "admin")],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            AttributeOutcome {
+                attributed: 1,
+                pending: 0,
+                unchanged: 1
+            }
+        );
+        assert_eq!(
+            stored_by_ref(&store, "k8s:named").await.actor,
+            "dev@example.com"
+        );
+        let actors: Vec<(String, String)> = sqlx::query_as(
+            "SELECT source, actor FROM change_events WHERE raw_ref = 'k8s:unknown' ORDER BY source",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            actors,
+            [
+                ("gitlab".to_owned(), "unknown".to_owned()),
+                ("kubernetes".to_owned(), "admin".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_actor_applies_on_ingest() {
+        let store = memory_store().await;
+        let outcome = store
+            .attribute(&Source::Kubernetes, vec![by("k8s:later", "admin")], NOW)
+            .await
+            .unwrap();
+        assert_eq!(outcome.pending, 1);
+
+        store
+            .ingest(vec![incoming(Source::Kubernetes, "k8s:later", None)], NOW)
+            .await
+            .unwrap();
+
+        assert_eq!(stored_by_ref(&store, "k8s:later").await.actor, "admin");
+        assert_eq!(
+            store
+                .expire_pending_actors(NOW + time::Duration::days(2))
+                .await
+                .unwrap(),
+            0,
+            "the applied attribution should be gone"
+        );
     }
 
     #[tokio::test]

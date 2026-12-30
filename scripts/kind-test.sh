@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # Runs tidemark-agent against a kind cluster as its own ServiceAccount, with
 # the RBAC from deploy/kubernetes/agent.yaml, and checks that an image change
-# on a Deployment reaches the server within 30 seconds.
+# on a Deployment reaches the server within 30 seconds. The cluster posts its
+# audit log to the agent, so the test also checks that the change names who
+# made it and that a Secret change shows up without its value.
 #
-# Needs kind, kubectl, docker and cargo. Set KEEP_CLUSTER=1 to keep the cluster.
+# Needs kind, kubectl, docker, cargo, curl and python3. Set KEEP_CLUSTER=1 to
+# keep the cluster.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 name=tidemark-kind-test
 port=7899
+audit_port=7900
 token=kind-test-ingest-token
+audit_token=kind-test-audit-token
 work=$(mktemp -d)
 pids=()
 
@@ -28,12 +33,79 @@ fail() {
   exit 1
 }
 
-for tool in kind kubectl docker cargo curl; do
+for tool in kind kubectl docker cargo curl python3; do
   command -v "$tool" >/dev/null || { echo "kind-test needs $tool on PATH" >&2; exit 1; }
 done
 
 cargo build --locked -p tidemark-server -p tidemark-agent
-kind create cluster --name "$name" --wait 120s
+
+# The API server posts audit events to the agent on the host. Docker Desktop
+# names the host; on Linux it's the gateway of kind's Docker network.
+if [[ $(uname) == Darwin ]]; then
+  host=host.docker.internal
+else
+  docker network inspect kind >/dev/null 2>&1 || docker network create kind >/dev/null
+  host=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+    tr ' ' '\n' | grep -m1 '\.')
+fi
+mkdir "$work/audit"
+# Like EKS: Secrets and ConfigMaps at Metadata level, other writes with bodies.
+cat >"$work/audit/policy.yaml" <<POLICY
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived, ResponseStarted]
+rules:
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [secrets, configmaps]
+  - level: RequestResponse
+    verbs: [create, update, patch, delete]
+    resources:
+      - group: ""
+      - group: apps
+      - group: autoscaling
+  - level: None
+POLICY
+cat >"$work/audit/webhook.yaml" <<WEBHOOK
+apiVersion: v1
+kind: Config
+clusters:
+  - name: tidemark-agent
+    cluster: { server: "http://$host:$audit_port/audit" }
+users:
+  - name: kube-apiserver
+    user: { token: $audit_token }
+contexts:
+  - name: audit
+    context: { cluster: tidemark-agent, user: kube-apiserver }
+current-context: audit
+WEBHOOK
+cat >"$work/kind.yaml" <<KIND
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: $work/audit
+        containerPath: /etc/kubernetes/audit
+        readOnly: true
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            audit-policy-file: /etc/kubernetes/audit/policy.yaml
+            audit-webhook-config-file: /etc/kubernetes/audit/webhook.yaml
+            audit-webhook-batch-max-wait: 1s
+          extraVolumes:
+            - name: audit
+              hostPath: /etc/kubernetes/audit
+              mountPath: /etc/kubernetes/audit
+              readOnly: true
+              pathType: DirectoryOrCreate
+KIND
+kind create cluster --name "$name" --config "$work/kind.yaml" --wait 120s
 kubectl config use-context "kind-$name" >/dev/null
 kubectl apply -f deploy/kubernetes/agent.yaml
 
@@ -69,7 +141,8 @@ target/debug/tidemark --listen "127.0.0.1:$port" --database-url "sqlite://$work/
 pids+=($!)
 
 KUBECONFIG="$work/kubeconfig" target/debug/tidemark-agent --server-url "http://127.0.0.1:$port" \
-  --ingest-token "$token" --cluster kind --hmac-key "$(openssl rand -hex 32)" >"$work/agent.log" 2>&1 &
+  --ingest-token "$token" --cluster kind --hmac-key "$(openssl rand -hex 32)" \
+  --audit-listen "0.0.0.0:$audit_port" --audit-token "$audit_token" >"$work/agent.log" 2>&1 &
 pids+=($!)
 
 # Wait for the agent's baseline of Deployments, so the change isn't folded into it.
@@ -84,11 +157,41 @@ kubectl create deployment payments --image=registry.k8s.io/pause:3.9
 kubectl set image deployment/payments pause=registry.k8s.io/pause:3.10
 want='Deployment default/payments: image registry.k8s.io/pause:3.9 → registry.k8s.io/pause:3.10'
 
+# Prints the actor of the change whose summary is $1, if it's stored.
+actor_of() {
+  curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m&source=kubernetes" |
+    python3 -c 'import json, sys
+for c in json.load(sys.stdin)["changes"]:
+    if c["summary"] == sys.argv[1]:
+        print(c["actor"])
+        break' "$1"
+}
+
+found=
 for _ in $(seq 30); do
-  if curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m&source=kubernetes" | grep -qF "$want"; then
-    echo "PASS: the rollout reached the server"
-    exit 0
-  fi
+  [[ -n $(actor_of "$want") ]] && { found=1; break; }
   sleep 1
 done
-fail "no change reading \"$want\" within 30 seconds"
+[[ -n $found ]] || fail "no change reading \"$want\" within 30 seconds"
+echo "PASS: the rollout reached the server"
+
+# kind's admin kubeconfig signs in as kubernetes-admin.
+for _ in $(seq 30); do
+  [[ $(actor_of "$want") == kubernetes-admin ]] && break
+  sleep 1
+done
+[[ $(actor_of "$want") == kubernetes-admin ]] ||
+  fail "the rollout's actor is \"$(actor_of "$want")\", not kubernetes-admin, after 30 seconds"
+echo "PASS: the rollout names who made it"
+
+kubectl create secret generic tidemark-test --from-literal=password=kind-test-secret-value
+secret='Secret default/tidemark-test: created'
+for _ in $(seq 30); do
+  [[ $(actor_of "$secret") == kubernetes-admin ]] && break
+  sleep 1
+done
+[[ $(actor_of "$secret") == kubernetes-admin ]] || fail "no change reading \"$secret\" within 30 seconds"
+if curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m" | grep -q kind-test-secret-value; then
+  fail "a Secret value reached the server"
+fi
+echo "PASS: the Secret change reached the server without its value"

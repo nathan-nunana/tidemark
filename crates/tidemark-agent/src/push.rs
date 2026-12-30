@@ -11,6 +11,8 @@ use std::{
 use reqwest::{StatusCode, header};
 use serde_json::Value;
 use tidemark_core::IncomingChange;
+
+use crate::audit::Attribution;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Notify;
 
@@ -22,47 +24,70 @@ const MAX_BATCH: usize = 500;
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_mins(1);
 
-#[derive(Debug, Clone, Default)]
-pub struct Buffer {
-    inner: Arc<Inner>,
+/// Items waiting to be sent: changes, or actors read from audit logs.
+#[derive(Debug)]
+pub struct Buffer<T = IncomingChange> {
+    inner: Arc<Inner<T>>,
 }
 
-#[derive(Debug, Default)]
-struct Inner {
-    queue: Mutex<Queue>,
+impl<T> Clone for Buffer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Default for Buffer<T> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                queue: Mutex::new(Queue {
+                    items: VecDeque::new(),
+                    dropped: 0,
+                }),
+                ready: Notify::new(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inner<T> {
+    queue: Mutex<Queue<T>>,
     ready: Notify,
 }
 
-#[derive(Debug, Default)]
-struct Queue {
-    changes: VecDeque<IncomingChange>,
+#[derive(Debug)]
+struct Queue<T> {
+    items: VecDeque<T>,
     dropped: u64,
 }
 
-impl Buffer {
-    pub fn push(&self, change: IncomingChange) {
+impl<T> Buffer<T> {
+    pub fn push(&self, item: T) {
         let mut queue = self
             .inner
             .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if queue.changes.len() >= CAPACITY {
+        if queue.items.len() >= CAPACITY {
             queue.dropped += 1;
             if queue.dropped == 1 || queue.dropped.is_multiple_of(1000) {
                 tracing::warn!(
                     dropped = queue.dropped,
-                    "the change buffer is full because the server is unreachable; dropping new changes"
+                    "the buffer is full because the server is unreachable; dropping new items"
                 );
             }
             return;
         }
-        queue.changes.push_back(change);
+        queue.items.push_back(item);
         drop(queue);
         self.inner.ready.notify_one();
     }
 
-    /// Waits until at least one change is queued, then takes up to `max`.
-    async fn next_batch(&self, max: usize) -> Vec<IncomingChange> {
+    /// Waits until at least one item is queued, then takes up to `max`.
+    async fn next_batch(&self, max: usize) -> Vec<T> {
         loop {
             {
                 let mut queue = self
@@ -70,9 +95,9 @@ impl Buffer {
                     .queue
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if !queue.changes.is_empty() {
-                    let take = queue.changes.len().min(max);
-                    return queue.changes.drain(..take).collect();
+                if !queue.items.is_empty() {
+                    let take = queue.items.len().min(max);
+                    return queue.items.drain(..take).collect();
                 }
             }
             self.inner.ready.notified().await;
@@ -80,8 +105,8 @@ impl Buffer {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
-        self.inner.queue.lock().unwrap().changes.len()
+    pub(crate) fn len(&self) -> usize {
+        self.inner.queue.lock().unwrap().items.len()
     }
 }
 
@@ -99,34 +124,42 @@ pub fn next_retry(delay: Duration) -> Duration {
 }
 
 /// Sends batches until the process stops. A batch that fails is resent whole
-/// after a wait that doubles each time, up to a minute.
-pub async fn run<F, Fut>(buffer: Buffer, mut send: F)
+/// after a wait that doubles each time, up to a minute. The server refuses a
+/// whole batch for one invalid item, so a refused batch is split and resent
+/// in halves until only the invalid item is dropped.
+pub async fn run<T, F, Fut>(buffer: Buffer<T>, mut send: F)
 where
-    F: FnMut(Vec<IncomingChange>) -> Fut,
+    T: Clone,
+    F: FnMut(Vec<T>) -> Fut,
     Fut: Future<Output = Result<(), SendError>>,
 {
     let mut delay = FIRST_RETRY;
     loop {
-        let batch = buffer.next_batch(MAX_BATCH).await;
-        loop {
-            match send(batch.clone()).await {
-                Ok(()) => {
-                    tracing::debug!(changes = batch.len(), "pushed changes");
-                    delay = FIRST_RETRY;
-                    break;
-                }
-                Err(SendError::Rejected(reason)) => {
-                    tracing::error!(
-                        changes = batch.len(),
-                        reason,
-                        "the server rejected a batch; dropping it"
-                    );
-                    break;
-                }
-                Err(SendError::Retry(reason)) => {
-                    tracing::warn!(retry_in = ?delay, reason, "could not push changes");
-                    tokio::time::sleep(delay).await;
-                    delay = next_retry(delay);
+        let mut todo = vec![buffer.next_batch(MAX_BATCH).await];
+        while let Some(mut batch) = todo.pop() {
+            loop {
+                match send(batch.clone()).await {
+                    Ok(()) => {
+                        tracing::debug!(items = batch.len(), "pushed");
+                        delay = FIRST_RETRY;
+                        break;
+                    }
+                    Err(SendError::Rejected(reason)) if batch.len() > 1 => {
+                        tracing::debug!(items = batch.len(), reason, "batch refused; splitting it");
+                        let second = batch.split_off(batch.len() / 2);
+                        todo.push(second);
+                        todo.push(batch);
+                        break;
+                    }
+                    Err(SendError::Rejected(reason)) => {
+                        tracing::error!(reason, "the server refused an item; dropping it");
+                        break;
+                    }
+                    Err(SendError::Retry(reason)) => {
+                        tracing::warn!(retry_in = ?delay, reason, "could not push to the server");
+                        tokio::time::sleep(delay).await;
+                        delay = next_retry(delay);
+                    }
                 }
             }
         }
@@ -167,6 +200,11 @@ impl Server {
         self.post("/v1/events", &batch).await.map(drop)
     }
 
+    /// Names who made changes sent earlier.
+    pub async fn attribute(&self, batch: Vec<Attribution>) -> Result<(), SendError> {
+        self.post("/v1/actors", &batch).await.map(drop)
+    }
+
     /// Tells the server this agent is running, and returns when it last
     /// heard from it before this.
     pub async fn heartbeat(&self, cluster: &str) -> Result<Option<OffsetDateTime>, SendError> {
@@ -183,7 +221,7 @@ impl Server {
         }
     }
 
-    async fn post<T: k8s_openapi::serde::Serialize + ?Sized>(
+    async fn post<T: serde::Serialize + ?Sized>(
         &self,
         path: &str,
         body: &T,
@@ -271,6 +309,36 @@ mod tests {
         assert_eq!(buffer.len(), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn refused_batch_loses_only_the_invalid_item() {
+        let buffer = Buffer::default();
+        for n in 1..=5 {
+            buffer.push(change(n));
+        }
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let log = stored.clone();
+        let task = tokio::spawn(run(buffer.clone(), move |batch: Vec<IncomingChange>| {
+            let log = log.clone();
+            async move {
+                if batch.iter().any(|c| c.raw_ref == "k8s:test/3") {
+                    return Err(SendError::Rejected(
+                        "raw_ref looks like a credential".into(),
+                    ));
+                }
+                log.lock()
+                    .unwrap()
+                    .extend(batch.into_iter().map(|c| c.raw_ref));
+                Ok(())
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        task.abort();
+        assert_eq!(
+            *stored.lock().unwrap(),
+            ["k8s:test/1", "k8s:test/2", "k8s:test/4", "k8s:test/5"]
+        );
+    }
+
     #[test]
     fn backoff_doubles_to_a_minute() {
         let mut delay = FIRST_RETRY;
@@ -284,7 +352,7 @@ mod tests {
 
     #[test]
     fn full_buffer_drops_newest() {
-        let buffer = Buffer::default();
+        let buffer = Buffer::<IncomingChange>::default();
         for n in 0..=CAPACITY {
             buffer.push(change(n));
         }
@@ -292,7 +360,7 @@ mod tests {
         let queue = buffer.inner.queue.lock().unwrap();
         assert_eq!(queue.dropped, 1);
         assert_eq!(
-            queue.changes.back().unwrap().raw_ref,
+            queue.items.back().unwrap().raw_ref,
             format!("k8s:test/{}", CAPACITY - 1)
         );
     }

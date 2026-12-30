@@ -1,0 +1,246 @@
+//! Where audit events come from: an HTTP intake the API server posts to as
+//! its audit webhook, or the CloudWatch Logs group EKS writes them to.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use aws_sdk_cloudwatchlogs::error::DisplayErrorContext;
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
+    routing::post,
+};
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+
+use crate::{
+    audit::{self, Attribution, EventList},
+    push::Buffer,
+};
+
+/// The API server batches audit events; with request and response bodies a
+/// batch can be several megabytes.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const POLL_EVERY: Duration = Duration::from_secs(10);
+/// CloudWatch can take minutes to make an event searchable, so each poll
+/// looks back this far, in milliseconds, and skips events it has already read.
+const LOOK_BACK_MS: i64 = 5 * 60 * 1000;
+/// EKS writes audit events to streams named `kube-apiserver-audit-...`.
+const AUDIT_STREAM_PREFIX: &str = "kube-apiserver-audit";
+
+#[derive(Clone)]
+struct Intake {
+    token: Arc<str>,
+    cluster: Arc<str>,
+    changes: Buffer,
+    actors: Buffer<Attribution>,
+}
+
+/// Serves `POST /audit` on a bound listener until the process stops.
+pub async fn serve_intake(
+    listener: tokio::net::TcpListener,
+    token: Arc<str>,
+    cluster: Arc<str>,
+    changes: Buffer,
+    actors: Buffer<Attribution>,
+) {
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(%addr, "receiving audit events");
+    }
+    if let Err(err) = axum::serve(listener, intake(token, cluster, changes, actors)).await {
+        tracing::error!(error = %err, "the audit intake stopped");
+    }
+}
+
+fn intake(
+    token: Arc<str>,
+    cluster: Arc<str>,
+    changes: Buffer,
+    actors: Buffer<Attribution>,
+) -> Router {
+    let state = Intake {
+        token,
+        cluster,
+        changes,
+        actors,
+    };
+    Router::new()
+        .route("/audit", post(receive))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Outermost, so the token is checked first.
+        .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .with_state(state)
+}
+
+/// Checks the token before anything reads the body, so an unauthenticated
+/// client can't make the agent parse a large request.
+async fn require_token(
+    State(intake): State<Intake>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    // Anyone who could post here unchecked could name anyone as an actor.
+    if presented.is_some_and(|t| bool::from(t.as_bytes().ct_eq(intake.token.as_bytes()))) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn receive(
+    State(intake): State<Intake>,
+    body: Result<Json<EventList>, JsonRejection>,
+) -> StatusCode {
+    let Ok(Json(list)) = body else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let unreadable = list
+        .items
+        .into_iter()
+        .filter(|event| {
+            !audit::handle(
+                event.clone(),
+                &intake.cluster,
+                &intake.changes,
+                &intake.actors,
+            )
+        })
+        .count();
+    if unreadable > 0 {
+        tracing::warn!(unreadable, "skipped audit events in an unexpected shape");
+    }
+    StatusCode::OK
+}
+
+/// Polls an EKS cluster's CloudWatch Logs group until the process stops,
+/// starting from `since`. Credentials come from the default AWS chain:
+/// IRSA, Pod Identity or the environment.
+pub async fn poll_cloudwatch(
+    group: String,
+    since: OffsetDateTime,
+    cluster: Arc<str>,
+    changes: Buffer,
+    actors: Buffer<Attribution>,
+) {
+    let config = aws_config::load_from_env().await;
+    let client = aws_sdk_cloudwatchlogs::Client::new(&config);
+    tracing::info!(group, "reading audit events from CloudWatch Logs");
+    // Event IDs already read, with their times, so the look-back skips them.
+    let mut seen: HashMap<String, i64> = HashMap::new();
+    let mut newest = millis(since);
+    let mut every = tokio::time::interval(POLL_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let start = newest - LOOK_BACK_MS;
+        seen.retain(|_, at| *at >= start);
+        let mut pages = client
+            .filter_log_events()
+            .log_group_name(&group)
+            .log_stream_name_prefix(AUDIT_STREAM_PREFIX)
+            .start_time(start)
+            .into_paginator()
+            .send();
+        let mut unreadable = 0;
+        while let Some(page) = pages.next().await {
+            let page = match page {
+                Ok(page) => page,
+                Err(err) => {
+                    tracing::warn!(error = %DisplayErrorContext(&err), "could not read audit events");
+                    break;
+                }
+            };
+            for event in page.events() {
+                let (Some(id), Some(at), Some(message)) =
+                    (event.event_id(), event.timestamp(), event.message())
+                else {
+                    continue;
+                };
+                if seen.insert(id.to_owned(), at).is_some() {
+                    continue;
+                }
+                newest = newest.max(at);
+                let readable = serde_json::from_str(message)
+                    .is_ok_and(|value| audit::handle(value, &cluster, &changes, &actors));
+                if !readable {
+                    unreadable += 1;
+                }
+            }
+        }
+        if unreadable > 0 {
+            tracing::warn!(unreadable, "skipped audit events in an unexpected shape");
+        }
+    }
+}
+
+fn millis(t: OffsetDateTime) -> i64 {
+    i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::audit::tests::event_json;
+
+    fn post(token: Option<&str>) -> axum::http::Request<Body> {
+        let mut request =
+            axum::http::Request::post("/audit").header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let secret = event_json(&json!({
+            "level": "Metadata",
+            "verb": "create",
+            "objectRef": {"resource": "secrets", "namespace": "shop", "name": "db"},
+            "responseObject": null
+        }));
+        let body = json!({
+            "kind": "EventList",
+            "apiVersion": "audit.k8s.io/v1",
+            "items": [event_json(&json!({})), secret, {"unexpected": true}]
+        });
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn app() -> (Router, Buffer, Buffer<Attribution>) {
+        let changes = Buffer::default();
+        let actors = Buffer::default();
+        let router = intake(
+            "audit-token".into(),
+            "kind".into(),
+            changes.clone(),
+            actors.clone(),
+        );
+        (router, changes, actors)
+    }
+
+    #[tokio::test]
+    async fn intake_requires_token() {
+        for token in [None, Some("wrong")] {
+            let (router, changes, actors) = app();
+            let response = router.oneshot(post(token)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!((changes.len(), actors.len()), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn intake_reads_event_list() {
+        let (router, changes, actors) = app();
+        let response = router.oneshot(post(Some("audit-token"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(actors.len(), 1);
+        assert_eq!(changes.len(), 1);
+    }
+}
