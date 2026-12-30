@@ -34,15 +34,17 @@ export const changeSchema = z.object({
   kind: z.string(),
   action: z.string(),
   actor: z.string(),
+  target: z.object({ name: z.string().optional() }).optional(),
   service: z.string().optional(),
   summary: z.string(),
+  diff: z.unknown().optional(),
   revision: z.string().optional(),
   change_set_id: z.string(),
 });
 
 export type Change = z.infer<typeof changeSchema>;
 
-const changeListSchema = z.object({ changes: z.array(changeSchema) });
+export const changeListSchema = z.object({ changes: z.array(changeSchema) });
 
 export interface ChangeSet {
   id: string;

@@ -1,0 +1,34 @@
+{
+  "start": "2026-12-30T02:00:00Z",
+  "end": "2026-12-30T02:30:00Z",
+  "services": [
+    { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "healthy": "Port 5432 open" },
+    { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "healthy": "Healthy" },
+    { "id": "reports-bucket", "name": "reports bucket", "kind": "AWS S3 bucket", "column": 0, "row": 3, "resource": "reports", "healthy": "Available" },
+    { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "healthy": "3 of 3 ready" },
+    { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "healthy": "4 of 4 ready" },
+    { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "healthy": "Next run 03:00" },
+    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "healthy": "2 of 2 ready" },
+    { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "healthy": "All pods ready" }
+  ],
+  "links": [
+    ["orders-db-sg", "orders-db"],
+    ["orders-db", "checkout"],
+    ["payments", "checkout"],
+    ["checkout", "web"],
+    ["search", "web"],
+    ["reports-bucket", "reports"]
+  ],
+  "health": [
+    { "service": "orders-db-sg", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "failing", "text": "Port 5432 closed" },
+    { "service": "orders-db", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "affected", "text": "Unreachable from the cluster" },
+    { "service": "checkout", "from": "2026-12-30T02:13:00Z", "to": "2026-12-30T02:14:00Z", "status": "affected", "text": "3 of 4 ready" },
+    { "service": "checkout", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:15:00Z", "status": "affected", "text": "2 of 4 ready" },
+    { "service": "checkout", "from": "2026-12-30T02:15:00Z", "to": "2026-12-30T02:25:00Z", "status": "failing", "text": "1 of 4 ready" },
+    { "service": "checkout", "from": "2026-12-30T02:25:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "3 of 4 ready" },
+    { "service": "web", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "Calls to checkout failing" }
+  ],
+  "alerts": [
+    { "service": "checkout", "title": "Checkout is failing", "fired_at": "2026-12-30T02:16:00Z", "resolved_at": "2026-12-30T02:27:00Z" }
+  ]
+}

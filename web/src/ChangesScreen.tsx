@@ -10,12 +10,13 @@ import {
   sources,
   useChanges,
 } from './changes.ts';
+import type { ReplayStart } from './ReplayScreen.tsx';
 
 type Filter = 'all' | Source;
 
 const plural = (n: number, one: string, many: string) => `${String(n)} ${n === 1 ? one : many}`;
 
-export function ChangesScreen() {
+export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => void }) {
   const changes = useChanges();
 
   switch (changes.state) {
@@ -33,7 +34,7 @@ export function ChangesScreen() {
       return changes.changes.length === 0 ? (
         <Message>No changes in the last 2 hours.</Message>
       ) : (
-        <ChangeList changes={changes.changes} />
+        <ChangeList changes={changes.changes} onReplay={onReplay} />
       );
   }
 }
@@ -42,7 +43,13 @@ function Message({ children }: { children: ReactNode }) {
   return <div className="text-t3 flex h-full items-center justify-center p-6">{children}</div>;
 }
 
-function ChangeList({ changes }: { changes: Change[] }) {
+function ChangeList({
+  changes,
+  onReplay,
+}: {
+  changes: Change[];
+  onReplay: (start: ReplayStart) => void;
+}) {
   const [filter, setFilter] = useState<Filter>('all');
   const [open, setOpen] = useState<string | null>(null);
   const sets = groupChangeSets(changes);
@@ -91,6 +98,7 @@ function ChangeList({ changes }: { changes: Change[] }) {
             onToggle={() => {
               setOpen(open === set.id ? null : set.id);
             }}
+            onReplay={onReplay}
           />
         ))}
       </ul>
@@ -102,10 +110,12 @@ function ChangeSetRow({
   set,
   open,
   onToggle,
+  onReplay,
 }: {
   set: ChangeSet;
   open: boolean;
   onToggle: () => void;
+  onReplay: (start: ReplayStart) => void;
 }) {
   return (
     <li className="border-line border-b last:border-b-0">
@@ -142,6 +152,18 @@ function ChangeSetRow({
               </span>
             </li>
           ))}
+          <li>
+            <button
+              type="button"
+              onClick={() => {
+                const first = set.events[0];
+                onReplay(first ? { at: set.startedAt, change: first } : { at: set.startedAt });
+              }}
+              className="bg-accent text-on-accent mt-1.5 min-h-[30px] rounded-full px-3.5 font-semibold"
+            >
+              Replay from here
+            </button>
+          </li>
         </ul>
       )}
     </li>

@@ -15,3 +15,5 @@ All notable changes to this project are documented here. The format follows [Kee
 - `--demo` starts the server with a built-in checkout outage in an in-memory database.
 - The web UI is served by the server binary at `/`, and `just build` builds both.
 - Changes screen: change sets newest first, source filters, "Outside CI" and late-arrival labels.
+- Replay screen: service map, time slider with play and pause, change and alert markers, health lanes, and then and now for any service. "Replay from here" on the Changes screen opens it at a change.
+- `GET /v1/demo/replay` serves the demo's service map and health under `--demo`.

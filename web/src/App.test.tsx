@@ -1,12 +1,16 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
+import { ms } from './replay.ts';
 import { change } from './test-changes.ts';
+import { testReplay } from './test-replay.ts';
 
 function stubFetch(response: Response | Error) {
   vi.stubGlobal(
     'fetch',
-    vi.fn(() => (response instanceof Error ? Promise.reject(response) : Promise.resolve(response))),
+    vi.fn(() =>
+      response instanceof Error ? Promise.reject(response) : Promise.resolve(response.clone()),
+    ),
   );
 }
 
@@ -73,7 +77,9 @@ describe('Changes screen', () => {
       vi.fn((url: string) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0' }));
-        return changes instanceof Error ? Promise.reject(changes) : Promise.resolve(changes);
+        return changes instanceof Error
+          ? Promise.reject(changes)
+          : Promise.resolve(changes.clone());
       }),
     );
   }
@@ -119,6 +125,99 @@ describe('Changes screen', () => {
     openChanges();
     expect(await screen.findByRole('status')).toHaveTextContent(
       'Could not load changes: No response from the Tidemark server',
+    );
+  });
+});
+
+describe('Replay screen', () => {
+  const revoke = change({
+    id: 'revoke',
+    source: 'cloudtrail',
+    kind: 'network',
+    summary: 'RevokeSecurityGroupIngress on orders-db-sg',
+    actor: 'arn:aws:sts::111122223333:assumed-role/platform-admin/console',
+    service: 'orders-db',
+    target: { name: 'orders-db-sg' },
+    diff: [{ op: 'remove', path: '/ingress/tcp-5432-cluster-nodes' }],
+    occurred_at: '2026-12-30T02:11:00Z',
+    observed_at: '2026-12-30T02:17:00Z',
+  });
+
+  function stubReplay(replay: Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url === '/healthz')
+          return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
+        if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
+        return Promise.resolve(Response.json({ changes: [revoke] }));
+      }),
+    );
+  }
+
+  it('draws the service map at the start of the incident', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
+      'Port 5432 open',
+    );
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('All services are healthy');
+  });
+
+  it('shows failing services and the alert when the slider moves into the outage', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    fireEvent.change(slider, { target: { value: String(ms('2026-12-30T02:17:00Z')) } });
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
+      'Port 5432 closed',
+    );
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
+  });
+
+  it('jumps to a change from its marker and shows its diff', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /RevokeSecurityGroupIngress/ }));
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const panel = screen.getByRole('complementary', { name: 'Then and now' });
+    expect(panel).toHaveTextContent('- ingress.tcp-5432-cluster-nodes');
+    expect(panel).toHaveTextContent('By arn:aws:sts::111122223333:assumed-role/platform-admin');
+  });
+
+  it('says why there is nothing to replay without the demo', async () => {
+    stubReplay(
+      Response.json(
+        {
+          error:
+            'there is no replay without recorded health yet; start the server with --demo to see the sample incident',
+        },
+        { status: 404 },
+      ),
+    );
+    render(<App />);
+    expect(
+      await screen.findByText(
+        'There is no replay without recorded health yet; start the server with --demo to see the sample incident.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('opens at a change from "Replay from here" on the Changes screen', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Changes' }));
+    fireEvent.click(await screen.findByRole('button', { name: /RevokeSecurityGroupIngress/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Replay from here' }));
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByRole('slider', { name: 'Time in the incident' })).toHaveValue(
+      String(ms('2026-12-30T02:11:00Z')),
     );
   });
 });

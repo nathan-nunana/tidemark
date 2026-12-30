@@ -48,7 +48,7 @@ These are open questions from the design doc. They decide whether, and how, the 
 | 6. Security | OIDC sign-in, team scopes on clusters, namespaces and AWS accounts, an audit log of reads, and per-source retention. Lift the loopback-only listen check and Host guard once reads need a sign-in. Sources screen with "can name who" and last event | A user scoped to one namespace can't see another's changes |
 | 7. Packaging | Docker image, Helm chart for server and agent, install guide. The install checks for broader permissions and warns | A fresh install on EKS works by following the guide alone |
 
-Slice 2 ships in two parts. The first has the demo fixture, `--demo`, the embedded UI and the Changes screen. The second has the Replay screen and `GET /v1/demo/replay`, which serves the demo's service map and health timeline until the Kubernetes agent reports real health.
+Slice 2 ships in two parts, and both are built. The first has the demo fixture, `--demo`, the embedded UI and the Changes screen. The second has the Replay screen and `GET /v1/demo/replay`, which serves the demo's service map and health timeline until the Kubernetes agent reports real health. Ranked causes and the "Go to the cause" button from the mock wait for v0.2.
 
 **Gate:** 3 teams keep v0.1 running for a month.
 

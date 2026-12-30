@@ -1,11 +1,14 @@
 //! The `/v1` HTTP API. Errors are JSON: `{"error": "..."}`.
 
 mod changes;
+mod demo;
 mod ingest;
 
 use axum::{
     Json, Router,
-    http::StatusCode,
+    extract::Request,
+    http::{StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -16,6 +19,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
         .merge(changes::routes())
+        .merge(demo::routes())
 }
 
 #[derive(Debug)]
@@ -51,6 +55,35 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
+}
+
+/// Until reads are authenticated, refuse any Host other than a loopback name.
+/// The server only binds to loopback, but a web page could still reach it
+/// through DNS rebinding, and the browser would then send the page's host.
+pub async fn loopback_host_only(request: Request, next: Next) -> Result<Response, ApiError> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .map(|value| value.to_str().unwrap_or_default());
+    if host.is_none_or(is_loopback_host) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "reads are only served to localhost until the read API has authentication",
+        ))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]

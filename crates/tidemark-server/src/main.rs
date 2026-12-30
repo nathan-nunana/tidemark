@@ -90,9 +90,10 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token);
-    state.demo = args.demo;
     if args.demo {
-        let loaded = demo::load(&store, &state.redactor, time::OffsetDateTime::now_utc()).await?;
+        let now = time::OffsetDateTime::now_utc();
+        let loaded = demo::load_changes(&store, &state.redactor, now).await?;
+        state.demo = Some(std::sync::Arc::new(demo::replay(now)?));
         tracing::info!(
             changes = loaded,
             "loaded the demo incident into an in-memory database"
