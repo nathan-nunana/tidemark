@@ -110,6 +110,24 @@ pub struct HealthReport {
     pub at: OffsetDateTime,
 }
 
+/// An alert monitoring sent, from when it started until it resolved.
+/// `source` is `alertmanager` or `grafana`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub source: String,
+    pub fingerprint: String,
+    pub name: String,
+    pub summary: String,
+    pub severity: Option<String>,
+    pub cluster: Option<String>,
+    pub namespace: Option<String>,
+    pub service: Option<String>,
+    pub aws_account: Option<String>,
+    pub url: Option<String>,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
 /// A sign-in that is waiting for the identity provider's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Login {
@@ -323,6 +341,12 @@ impl Store {
         }
         deleted += rest.build().execute(&mut *tx).await?.rows_affected();
 
+        // An alert goes when it ended before the cutoff, or started before it
+        // and never said it resolved.
+        sqlx::query("DELETE FROM alerts WHERE COALESCE(ended_at, started_at) < ?")
+            .bind(unix_millis(cutoffs.default))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM read_audit WHERE at < ?")
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
@@ -392,6 +416,80 @@ impl Store {
         }
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Stores alerts. A repeat of one already stored changes nothing,
+    /// except that the first one to say it resolved sets when. Returns how
+    /// many were new or newly resolved.
+    pub async fn record_alerts(&self, alerts: &[Alert]) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut changed = 0;
+        for alert in alerts {
+            changed += sqlx::query(
+                "INSERT INTO alerts (source, fingerprint, name, summary, severity, cluster, \
+                 namespace, service, aws_account, url, started_at, ended_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (source, fingerprint, started_at) DO UPDATE \
+                 SET ended_at = excluded.ended_at \
+                 WHERE alerts.ended_at IS NULL AND excluded.ended_at IS NOT NULL",
+            )
+            .bind(&alert.source)
+            .bind(&alert.fingerprint)
+            .bind(&alert.name)
+            .bind(&alert.summary)
+            .bind(&alert.severity)
+            .bind(&alert.cluster)
+            .bind(&alert.namespace)
+            .bind(&alert.service)
+            .bind(&alert.aws_account)
+            .bind(&alert.url)
+            .bind(unix_millis(alert.started_at))
+            .bind(alert.ended_at.map(unix_millis))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// Alerts firing at any time from `since` to `until`, oldest first.
+    pub async fn alerts_between(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> anyhow::Result<Vec<Alert>> {
+        let rows = sqlx::query(
+            "SELECT source, fingerprint, name, summary, severity, cluster, namespace, service, \
+             aws_account, url, started_at, ended_at FROM alerts \
+             WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?) \
+             ORDER BY started_at, id",
+        )
+        .bind(unix_millis(until))
+        .bind(unix_millis(since))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Alert {
+                    source: row.try_get("source")?,
+                    fingerprint: row.try_get("fingerprint")?,
+                    name: row.try_get("name")?,
+                    summary: row.try_get("summary")?,
+                    severity: row.try_get("severity")?,
+                    cluster: row.try_get("cluster")?,
+                    namespace: row.try_get("namespace")?,
+                    service: row.try_get("service")?,
+                    aws_account: row.try_get("aws_account")?,
+                    url: row.try_get("url")?,
+                    started_at: from_unix_millis(row.try_get("started_at")?)?,
+                    ended_at: row
+                        .try_get::<Option<i64>, _>("ended_at")?
+                        .map(from_unix_millis)
+                        .transpose()?,
+                })
+            })
+            .collect()
     }
 
     /// Health reports from `since` to `until`, plus each workload's last
@@ -1687,6 +1785,118 @@ pub(crate) mod tests {
             .collect();
         refs.sort();
         assert_eq!(refs, ["aws-1h", "gitlab-1h", "k8s-3h"]);
+    }
+
+    fn alert(
+        fingerprint: &str,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) -> Alert {
+        Alert {
+            source: "alertmanager".into(),
+            fingerprint: fingerprint.into(),
+            name: "OrdersDown".into(),
+            summary: "orders has no ready pods".into(),
+            severity: Some("critical".into()),
+            cluster: Some("prod".into()),
+            namespace: Some("shop".into()),
+            service: Some("orders".into()),
+            aws_account: None,
+            url: None,
+            started_at,
+            ended_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alert_is_stored_once_and_resolves_once() {
+        let store = memory_store().await;
+        let start = datetime!(2026-12-30 02:00 UTC);
+        let end = datetime!(2026-12-30 02:30 UTC);
+        assert_eq!(
+            store
+                .record_alerts(&[alert("a1", start, None)])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .record_alerts(&[alert("a1", start, None)])
+                .await
+                .unwrap(),
+            0,
+            "a repeat"
+        );
+        assert_eq!(
+            store
+                .record_alerts(&[alert("a1", start, Some(end))])
+                .await
+                .unwrap(),
+            1
+        );
+        let later = datetime!(2026-12-30 02:45 UTC);
+        assert_eq!(
+            store
+                .record_alerts(&[alert("a1", start, Some(later))])
+                .await
+                .unwrap(),
+            0,
+            "the first resolution stands"
+        );
+        let between = |since, until| store.alerts_between(since, until);
+        let found = between(
+            datetime!(2026-12-30 02:20 UTC),
+            datetime!(2026-12-30 03:00 UTC),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, [alert("a1", start, Some(end))]);
+        assert!(
+            between(
+                datetime!(2026-12-30 02:31 UTC),
+                datetime!(2026-12-30 03:00 UTC)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_drops_alerts_that_ended_or_started_before_the_cutoff() {
+        let store = memory_store().await;
+        store
+            .record_alerts(&[
+                alert(
+                    "old",
+                    datetime!(2026-12-30 00:00 UTC),
+                    Some(datetime!(2026-12-30 00:10 UTC)),
+                ),
+                alert("stuck", datetime!(2026-12-30 00:00 UTC), None),
+                alert(
+                    "recent",
+                    datetime!(2026-12-30 00:00 UTC),
+                    Some(datetime!(2026-12-30 03:00 UTC)),
+                ),
+            ])
+            .await
+            .unwrap();
+        store
+            .delete_older_than(&everything_before(datetime!(2026-12-30 02:00 UTC)))
+            .await
+            .unwrap();
+        let kept: Vec<String> = store
+            .alerts_between(
+                datetime!(2026-12-29 00:00 UTC),
+                datetime!(2026-12-31 00:00 UTC),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.fingerprint)
+            .collect();
+        assert_eq!(kept, ["recent"]);
     }
 
     #[tokio::test]

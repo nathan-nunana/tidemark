@@ -1,6 +1,7 @@
 //! The `/v1` HTTP API. Errors are JSON: `{"error": "..."}`.
 
 mod agents;
+mod alerts;
 mod audit;
 mod changes;
 mod demo;
@@ -32,6 +33,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(audit::routes(state))
         .merge(sources::routes(state))
         .merge(services::routes(state))
+        .merge(alerts::routes(state))
         .merge(demo::routes())
 }
 
@@ -42,6 +44,7 @@ pub fn intake_routes(state: &AppState) -> Router<AppState> {
         .merge(ingest::routes(state))
         .merge(agents::heartbeat_routes(state))
         .merge(health::report_routes(state))
+        .merge(alerts::receive_routes(state))
         .merge(webhooks::routes(state))
 }
 

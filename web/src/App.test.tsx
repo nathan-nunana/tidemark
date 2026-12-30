@@ -255,6 +255,7 @@ describe('Replay screen', () => {
     gaps: Gap[] = [],
     health: unknown = { spans: [], workloads: [] },
     links: unknown[] = [],
+    alerts: unknown[] = [],
   ) {
     vi.stubGlobal(
       'fetch',
@@ -265,6 +266,7 @@ describe('Replay screen', () => {
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
         if (url === '/v1/service-links') return Promise.resolve(Response.json({ links }));
+        if (url.startsWith('/v1/alerts')) return Promise.resolve(Response.json({ alerts }));
         return Promise.resolve(Response.json({ changes }));
       }),
     );
@@ -328,6 +330,33 @@ describe('Replay screen', () => {
     );
   });
 
+  it('shows an alert Alertmanager sent', async () => {
+    const firedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      [
+        {
+          source: 'alertmanager',
+          name: 'OrdersDown',
+          summary: 'Orders is failing its health check',
+          service: 'orders',
+          started_at: firedAt,
+        },
+      ],
+    );
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    fireEvent.change(slider, { target: { value: String(Date.now() - 60_000) } });
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
+      'Orders is failing its health check',
+    );
+    expect(screen.getByRole('button', { name: /^orders/ })).toHaveTextContent('Named in an alert');
+  });
+
   it('shows a failing workload from the health an agent reported', async () => {
     const now = new Date();
     const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
@@ -372,7 +401,7 @@ describe('Replay screen', () => {
       [],
     );
     render(<App />);
-    expect(await screen.findByText(/^No changes in the last 2 hours/)).toHaveTextContent(
+    expect(await screen.findByText(/^No changes or alerts in the last 2 hours/)).toHaveTextContent(
       'start the server with --demo to see a sample incident.',
     );
   });

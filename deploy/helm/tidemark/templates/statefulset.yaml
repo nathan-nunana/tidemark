@@ -77,6 +77,13 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.gitlab.key }}
             {{- end }}
+            {{- with .Values.alerts.existingSecret }}
+            - name: TIDEMARK_ALERT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.alerts.key | default "token" }}
+            {{- end }}
           ports:
             - name: intake
               containerPort: {{ .Values.service.intakePort }}

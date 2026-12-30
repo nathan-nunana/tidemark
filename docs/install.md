@@ -229,6 +229,34 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 
 Names are the ones the map shows: a workload's `app.kubernetes.io/name` label, else its workload name, and an AWS resource's name. A dependency the map has no node for gets one. Check it: `GET /v1/service-links` lists the links.
 
+## 8. Alerts
+
+To mark alerts on the Replay screen, create a token for Alertmanager or Grafana and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-alerts --from-literal=token="$(openssl rand -hex 32)"
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set alerts.existingSecret=tidemark-alerts
+```
+
+In Alertmanager, add a receiver and route alerts to it. Mount the same Secret into Alertmanager's pod so the token stays out of its config:
+
+```yaml
+receivers:
+  - name: tidemark
+    webhook_configs:
+      - url: https://intake.tidemark.example.com/v1/alerts
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/tidemark/token
+```
+
+In Grafana, add a **Webhook** contact point with that URL, method POST, and the token under **Authorization header credentials**, with scheme `Bearer`.
+
+Tidemark reads the labels `cluster`, `namespace`, `service` (or `app_kubernetes_io_name`, or `app`), `aws_account` and `severity`. Add `cluster` with Prometheus's `external_labels`, because an alert without it is shown only to users who see everything. Check it: fire a test alert, and it shows on the Replay slider at its start time.
+
 ## Another cluster
 
 Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:

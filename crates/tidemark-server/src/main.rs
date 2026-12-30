@@ -56,6 +56,11 @@ struct Args {
     )]
     gitlab_webhook_secret: Option<String>,
 
+    /// Bearer token Alertmanager and Grafana send with alerts to /v1/alerts.
+    /// Alerts are off without it.
+    #[arg(long, env = "TIDEMARK_ALERT_TOKEN", hide_env_values = true)]
+    alert_token: Option<String>,
+
     /// SQS queue that EventBridge sends CloudTrail write calls to, as the
     /// Terraform module in deploy/terraform/cloudtrail sets up. Credentials
     /// come from the default AWS chain and need only receive and delete.
@@ -162,6 +167,7 @@ impl fmt::Debug for Args {
                 "gitlab_webhook_secret",
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
             )
+            .field("alert_token", &self.alert_token.as_ref().map(|_| "***"))
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field(
                 "cloudtrail_backfill_regions",
@@ -230,6 +236,11 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(path) = &args.services_file {
         state.services = Arc::new(services::Services::load(path)?);
+    }
+    if let Some(token) = args.alert_token.take() {
+        // A blank token would let a blank Authorization header through.
+        anyhow::ensure!(!token.trim().is_empty(), "--alert-token must not be blank");
+        state.alert_token = Some(token.into());
     }
     if let Some(secret) = args.gitlab_webhook_secret.take() {
         // A blank secret would let a blank X-Gitlab-Token header through.

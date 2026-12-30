@@ -103,6 +103,17 @@ async fn actors(
     Ok((StatusCode::ACCEPTED, Json(outcome)))
 }
 
+/// Whether the request carries `Authorization: Bearer <expected>`, compared
+/// in constant time.
+pub(super) fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
+}
+
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(expected) = &state.ingest_token else {
         return Err(ApiError::new(
@@ -110,12 +121,7 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
             "ingest is disabled; start the server with --ingest-token or TIDEMARK_INGEST_TOKEN",
         ));
     };
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty());
-    if presented.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes()))) {
+    if bearer_matches(headers, expected) {
         Ok(())
     } else {
         Err(ApiError::new(
