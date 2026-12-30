@@ -31,3 +31,4 @@ All notable changes to this project are documented here. The format follows [Kee
 - The `Collector` trait, implemented by the Kubernetes and GitLab collectors.
 - CloudTrail write calls read from an SQS queue (`--cloudtrail-queue-url`), each with a kind from its service and the caller's ARN as actor.
 - Terraform module for the CloudTrail queue, its EventBridge rule and forwarding from other regions.
+- `--cloudtrail-backfill-regions` loads up to 90 days of CloudTrail write calls from the event history at startup, once per region.

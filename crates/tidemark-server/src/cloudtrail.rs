@@ -102,6 +102,18 @@ struct UserIdentity {
     invoked_by: Option<String>,
 }
 
+impl Envelope {
+    /// A CloudTrail record read from somewhere other than EventBridge, such
+    /// as `LookupEvents`, wrapped as EventBridge would deliver it.
+    pub fn api_call(record: Value) -> Self {
+        Self {
+            detail_type: API_CALL.to_owned(),
+            account: None,
+            detail: record,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Cloudtrail;
 

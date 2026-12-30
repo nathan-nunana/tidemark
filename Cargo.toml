@@ -14,6 +14,7 @@ tidemark-core = { path = "crates/tidemark-core" }
 
 anyhow = "1.0.105"
 aws-config = { version = "1.15.1", features = ["behavior-version-latest"] }
+aws-sdk-cloudtrail = "1.139.0"
 aws-sdk-cloudwatchlogs = "1.174.0"
 aws-sdk-sqs = "1.128.0"
 axum = "0.8.9"

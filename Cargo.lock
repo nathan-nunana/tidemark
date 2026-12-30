@@ -279,6 +279,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-cloudtrail"
+version = "1.139.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2fc1ce988087014b2498b965984a5c80e7666db5f74368dbd8d1bcc14b6e5ac"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-cloudwatchlogs"
 version = "1.174.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3313,6 +3336,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "aws-config",
+ "aws-sdk-cloudtrail",
  "aws-sdk-sqs",
  "axum",
  "clap",

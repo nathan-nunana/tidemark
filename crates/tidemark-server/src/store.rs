@@ -289,6 +289,33 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// How far history for `scope` has been loaded, if a backfill finished.
+    pub async fn backfilled_until(&self, scope: &str) -> anyhow::Result<Option<OffsetDateTime>> {
+        let done: Option<i64> =
+            sqlx::query_scalar("SELECT done_until FROM backfills WHERE scope = ?")
+                .bind(scope)
+                .fetch_optional(&self.pool)
+                .await?;
+        done.map(from_unix_millis).transpose()
+    }
+
+    /// Records that history for `scope` is loaded up to `done_until`.
+    pub async fn set_backfilled_until(
+        &self,
+        scope: &str,
+        done_until: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO backfills (scope, done_until) VALUES (?, ?) \
+             ON CONFLICT (scope) DO UPDATE SET done_until = excluded.done_until",
+        )
+        .bind(scope)
+        .bind(unix_millis(done_until))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Records a heartbeat from the agent for `cluster` and returns the one
     /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
     /// the time between them as a gap.
@@ -576,6 +603,42 @@ fn unix_millis(t: OffsetDateTime) -> i64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[tokio::test]
+    async fn backfill_progress_is_kept_per_scope() {
+        let store = memory_store().await;
+        assert_eq!(
+            store
+                .backfilled_until("cloudtrail:eu-west-1")
+                .await
+                .unwrap(),
+            None
+        );
+        let first = time::macros::datetime!(2026-12-30 09:00 UTC);
+        let later = time::macros::datetime!(2026-12-31 09:00 UTC);
+        store
+            .set_backfilled_until("cloudtrail:eu-west-1", first)
+            .await
+            .unwrap();
+        store
+            .set_backfilled_until("cloudtrail:eu-west-1", later)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .backfilled_until("cloudtrail:eu-west-1")
+                .await
+                .unwrap(),
+            Some(later)
+        );
+        assert_eq!(
+            store
+                .backfilled_until("cloudtrail:us-east-1")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
     use serde_json::json;
     use tidemark_core::{IncomingChange, Source};
     use time::macros::datetime;

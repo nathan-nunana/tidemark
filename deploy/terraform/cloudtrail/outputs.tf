@@ -17,3 +17,8 @@ output "reader_policy_json" {
   description = "The only permissions the Tidemark server needs: receive and delete on this queue."
   value       = data.aws_iam_policy_document.reader.json
 }
+
+output "backfill_policy_json" {
+  description = "Add to the server's permissions to use --cloudtrail-backfill-regions: cloudtrail:LookupEvents, which only reads."
+  value       = data.aws_iam_policy_document.backfill.json
+}
