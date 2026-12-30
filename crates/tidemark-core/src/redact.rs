@@ -15,8 +15,10 @@ pub const REDACTED: &str = "[redacted]";
 
 /// Words that mark a key or setting as holding a credential. Both the key
 /// check and the `NAME=value` pattern are built from this one list.
-const SENSITIVE_WORDS: &str =
-    r"password|passwd|secret|token|api[_-]?key|credential|private[_-]?key";
+///
+/// `auth` only counts as a word of its own (`AUTH`, `BASIC_AUTH`, `x-auth`),
+/// so `author` and `oauth2-proxy` are left alone.
+const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|credential|private[_-]?key|authorization|cookie|(?:^|[^a-z0-9])auth\b";
 
 /// Keys that, next to a `value` key, name what that value is, as in a
 /// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
@@ -53,15 +55,19 @@ impl Redactor {
     #[must_use]
     pub fn builtin() -> Self {
         let setting = format!(
-            // A setting such as DB_PASSWORD=..., "api_key": "..." or ?token=...
-            // in a URL. No leading \b, because in DB_PASSWORD the underscore is
-            // a word character. Quoted values are masked whole, honouring
-            // escaped quotes (an escape may be a newline, hence the s flag), a
-            // trailing backslash, and running to the end if the quote never
-            // closes.
+            // A setting such as DB_PASSWORD=..., "api_key": "...", api_key: ...
+            // or ?token=... in a URL. No leading \b, because in DB_PASSWORD the
+            // underscore is a word character. A colon only counts when followed
+            // by whitespace or after a closing quote, so identifiers such as
+            // arn:aws:secretsmanager:... are left whole.
+            //
+            // Values: quoted ones are masked whole, honouring escaped quotes (an
+            // escape may be a newline, hence the s flag) and a trailing
+            // backslash, and run to the end if the quote never closes. A
+            // `Bearer` or `Basic` scheme is masked with its credential.
             // Unquoted values run to whitespace or `&`: masking too much is the
             // safe direction.
-            r#"(?is)((?:{SENSITIVE_WORDS})[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\\)?|'(?:\\.|[^'\\])*(?:'|\\)?|[^\s&]+)"#
+            r#"(?is)((?:{SENSITIVE_WORDS})[\w-]*(?:\s*=\s*|\s*:\s+|["']\s*:\s*))(?:"(?:\\.|[^"\\])*(?:"|\\)?|'(?:\\.|[^'\\])*(?:'|\\)?|(?:bearer|basic)\s+[^\s&'"]+|[^\s&]+)"#
         );
         let rules = [
             (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b".to_owned(), REDACTED),
@@ -74,6 +80,14 @@ impl Redactor {
                 REDACTED,
             ),
             (setting, "${1}[redacted]"),
+            (
+                r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+".to_owned(),
+                "${1}[redacted]",
+            ),
+            (
+                r"(https://hooks\.slack\.com/services/)[A-Za-z0-9/_-]+".to_owned(),
+                "${1}[redacted]",
+            ),
             // user:password@ in a URL, where the password may hold ? or #.
             (r"://[^/\s:@]*:[^/\s]*@".to_owned(), "://[redacted]@"),
             // Any other userinfo, such as a bare token, up to the last @.
@@ -254,6 +268,23 @@ mod tests {
             ("password=\"trailing\\", "password=[redacted]"),
             ("private_key: abc", "private_key: [redacted]"),
             ("privatekey=abc", "privatekey=[redacted]"),
+            (
+                "Authorization: Bearer abc.def-ghi",
+                "Authorization: [redacted]",
+            ),
+            (
+                "curl -H 'X: Bearer abc.def'",
+                "curl -H 'X: Bearer [redacted]'",
+            ),
+            ("BASIC_AUTH=user:pass", "BASIC_AUTH=[redacted]"),
+            ("set auth=xyz now", "set auth=[redacted] now"),
+            ("passphrase: hunter2", "passphrase: [redacted]"),
+            ("DB_PWD=hunter2", "DB_PWD=[redacted]"),
+            ("Cookie: session=abc", "Cookie: [redacted]"),
+            (
+                "notify https://hooks.slack.com/services/T000/B000/XXXXXXXX done",
+                "notify https://hooks.slack.com/services/[redacted] done",
+            ),
         ];
         let redactor = Redactor::builtin();
         for (input, expected) in cases {
@@ -395,5 +426,46 @@ mod tests {
         Redactor::builtin().redact(&mut change).unwrap();
         assert_eq!(change.target.name.as_deref(), Some("job token=[redacted]"));
         assert_eq!(change.target.arn.as_deref(), Some("arn [redacted]"));
+    }
+
+    #[test]
+    fn keeps_identifiers_that_contain_sensitive_words() {
+        let redactor = Redactor::builtin();
+        for text in [
+            "arn:aws:secretsmanager:eu-west-1:123456789012:secret:db-AbCd",
+            "rotated arn:aws:secretsmanager:eu-west-1:1:secret:db-AbCd",
+            "author: dana",
+            "oauth2-proxy restarted",
+        ] {
+            assert_eq!(redactor.redact_str(text), text);
+        }
+
+        for raw_ref in ["argocd:token-service:rev", "gitlab:org/secrets-operator:42"] {
+            let mut change = change_with(&Value::Null, &[]);
+            change.raw_ref = raw_ref.into();
+            assert_eq!(redactor.redact(&mut change), Ok(()), "{raw_ref}");
+        }
+
+        let mut change = change_with(&json!({"author": "dana", "auth": "x"}), &[]);
+        redactor.redact(&mut change).unwrap();
+        assert_eq!(
+            change.diff,
+            Some(json!({"author": "dana", "auth": "[redacted]"}))
+        );
+    }
+
+    #[test]
+    fn redacts_authorization_headers_and_auth_env_entries() {
+        let mut change = change_with(
+            &json!({"headers": {"Authorization": "Bearer abc"}, "env": [{"name": "AUTH", "value": "x"}]}),
+            &[],
+        );
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(
+            change.diff,
+            Some(
+                json!({"headers": {"Authorization": "[redacted]"}, "env": [{"name": "AUTH", "value": "[redacted]"}]})
+            )
+        );
     }
 }
