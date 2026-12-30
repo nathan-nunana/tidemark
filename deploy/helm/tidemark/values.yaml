@@ -37,7 +37,8 @@ oidc:
   teams: ""
 
 # The services file: what each service depends on, drawn as links on the
-# Replay map. See deploy/services.example.yaml. Empty means no links.
+# Replay map. See deploy/services.example.yaml. Empty means no links. Every
+# signed-in user in a team reads the whole file.
 services: ""
 
 # GitLab webhooks. Secret holding the webhook's secret token.

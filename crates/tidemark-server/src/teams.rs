@@ -217,6 +217,18 @@ impl Scope {
 
     /// Whether the scope covers a namespace of a cluster, as it would a
     /// change in it.
+    /// Whether the scope covers anything at all. A user in no team doesn't.
+    pub fn sees_anything(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Limited(grants) => {
+                !(grants.clusters.is_empty()
+                    && grants.aws_accounts.is_empty()
+                    && grants.gitlab.is_empty())
+            }
+        }
+    }
+
     pub fn sees_namespace(&self, cluster: &str, namespace: &str) -> bool {
         match self {
             Self::All => true,

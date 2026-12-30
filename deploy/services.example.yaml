@@ -4,6 +4,9 @@
 # Names are the ones the map shows: a workload's app.kubernetes.io/name label,
 # else its workload name, and an AWS resource's name, such as a security group
 # ID or an RDS instance. A dependency needn't be a service listed here.
+#
+# Every signed-in user whose teams cover anything reads the whole file, so
+# don't name services some teams shouldn't know of.
 services:
   checkout:
     depends_on: [orders, inventory, search, orders-db]

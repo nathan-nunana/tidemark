@@ -129,7 +129,7 @@ The agent also reports each workload's health from its ready, desired and update
 | `GET /v1/gaps` | Times an agent wasn't heard from, overlapping `since` and `until` (as for changes): `{"gaps": [{"cluster", "from", "to"}]}`. `to` is left out while the agent is still silent |
 | `POST /v1/health-reports` | Agents send 1 to 1000 `{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "at"}` with the ingest token when a workload's health moves. `status` is `healthy`, `affected`, `failing` or `gone`. Credentials in `text` are masked, and a report that repeats the latest is skipped. Answers `202 {"stored": n}` |
 | `GET /v1/health-spans` | Workload health overlapping `since` and `until` (as for changes): `{"spans": [{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "from", "to"}], "workloads": [{..., "status", "text", "since"}]}`. `to` is left out while a span is current. `workloads` is each workload's state now. Scoped to the reader's namespaces |
-| `GET /v1/service-links` | What the services file says each service depends on: `{"links": [{"from", "to"}]}`, sorted. Empty without `--services-file`. Every reader sees the whole file |
+| `GET /v1/service-links` | What the services file says each service depends on: `{"links": [{"from", "to"}]}`, sorted. Empty without `--services-file`. Every reader whose teams cover anything sees the whole file; someone in no team sees no links |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 
