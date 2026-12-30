@@ -138,26 +138,16 @@ async fn report(
                  and text at most {MAX_TEXT_BYTES}"
             )));
         }
-        // The names key a workload's rows, so one carrying a credential is
-        // refused rather than masked, as `raw_ref` is for changes.
-        for (field, name) in [
-            ("cluster", &report.cluster),
-            ("namespace", &report.namespace),
-            ("workload", &report.workload),
-            ("service", &report.service),
-        ] {
-            state
-                .redactor
-                .check_identity(field, name)
-                .map_err(|err| ApiError::bad_request(format!("report {index}: {err}")))?;
-        }
+        // Names are masked as a change's target is. Refusing one would let a
+        // workload hide its health, and lose the rest of the batch with it.
+        let name = |s: &str| state.redactor.redact_identifier(s).into_owned();
         stored.push(HealthReport {
             text: state.redactor.redact_str(&report.text).into_owned(),
-            cluster: report.cluster,
-            namespace: report.namespace,
+            cluster: name(&report.cluster),
+            namespace: name(&report.namespace),
             workload_kind: report.workload_kind.name().to_owned(),
-            workload: report.workload,
-            service: report.service,
+            workload: name(&report.workload),
+            service: name(&report.service),
             status: report.status.wire_name().to_owned(),
             at: report.at,
         });
@@ -440,10 +430,30 @@ mod tests {
         blank["workload_kind"] = json!("Pod");
         let (status, _) = send(state.clone(), post(&json!([blank]))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        let mut named = report("shop", "web", "healthy", "ok", now);
+        let mut named = report(
+            "shop",
+            "glpat-abcdefghijklmnopqrst",
+            "failing",
+            "0 of 1 ready",
+            now,
+        );
         named["service"] = json!("glpat-abcdefghijklmnopqrst");
         let (status, _) = send(state.clone(), post(&json!([named]))).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "a name with a credential");
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a name with a credential is masked"
+        );
+        let request = Request::get("/v1/health-spans")
+            .body(Body::empty())
+            .unwrap();
+        let (_, body) = send(state.clone(), request).await;
+        assert!(!body.to_string().contains("glpat-abcdefghij"), "{body}");
+        assert_eq!(
+            body["workloads"].as_array().unwrap().len(),
+            2,
+            "its health is still recorded: {body}"
+        );
 
         let request = Request::post("/v1/health-reports")
             .header(header::CONTENT_TYPE, "application/json")
