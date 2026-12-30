@@ -6,9 +6,10 @@ mod object;
 mod push;
 mod watch;
 
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
+use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, StatefulSet},
@@ -53,14 +54,33 @@ struct Args {
     #[arg(long, env = "TIDEMARK_HMAC_KEY", hide_env_values = true)]
     hmac_key: String,
 
-    /// Address to receive Kubernetes audit events on, as the API server's
-    /// audit webhook, such as 0.0.0.0:7900. Needs --audit-token.
-    #[arg(long, env = "TIDEMARK_AUDIT_LISTEN", requires = "audit_token")]
+    /// Address to receive Kubernetes audit events on over HTTPS, as the API
+    /// server's audit webhook, such as 0.0.0.0:7900. Needs --audit-token and
+    /// a certificate, because the API server sends the token only over TLS.
+    #[arg(
+        long,
+        env = "TIDEMARK_AUDIT_LISTEN",
+        requires_all = ["audit_token", "audit_tls_cert", "audit_tls_key"]
+    )]
     audit_listen: Option<SocketAddr>,
 
     /// Bearer token the audit webhook must send.
-    #[arg(long, env = "TIDEMARK_AUDIT_TOKEN", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "TIDEMARK_AUDIT_TOKEN",
+        hide_env_values = true,
+        requires = "audit_listen"
+    )]
     audit_token: Option<String>,
+
+    /// PEM certificate chain the audit intake serves. The webhook config's
+    /// certificate-authority must trust it.
+    #[arg(long, env = "TIDEMARK_AUDIT_TLS_CERT", requires = "audit_listen")]
+    audit_tls_cert: Option<PathBuf>,
+
+    /// PEM private key for --audit-tls-cert.
+    #[arg(long, env = "TIDEMARK_AUDIT_TLS_KEY", requires = "audit_listen")]
+    audit_tls_key: Option<PathBuf>,
 
     /// CloudWatch Logs group of an EKS cluster's audit log, such as
     /// /aws/eks/prod/cluster. Needs logs:FilterLogEvents on the group.
@@ -78,6 +98,8 @@ impl fmt::Debug for Args {
             .field("hmac_key", &"***")
             .field("audit_listen", &self.audit_listen)
             .field("audit_token", &self.audit_token.as_ref().map(|_| "***"))
+            .field("audit_tls_cert", &self.audit_tls_cert)
+            .field("audit_tls_key", &self.audit_tls_key)
             .field("audit_log_group", &self.audit_log_group)
             .finish()
     }
@@ -101,15 +123,7 @@ async fn main() -> anyhow::Result<()> {
         audit_token.as_deref().is_none_or(|t| !t.trim().is_empty()),
         "--audit-token must not be blank"
     );
-    // Bind before watching, so a taken port stops the agent at once.
-    let intake = match args.audit_listen {
-        Some(addr) => Some(
-            tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("could not listen for audit events on {addr}"))?,
-        ),
-        None => None,
-    };
+    let intake = bind_intake(&args).await?;
     let server = push::Server::new(&args.server_url, &args.ingest_token)?;
     let client = kube::Client::try_default().await.context(
         "could not reach the Kubernetes API; run in a cluster with a service account, or set KUBECONFIG",
@@ -153,9 +167,10 @@ async fn main() -> anyhow::Result<()> {
     watch(watch_type::<HorizontalPodAutoscaler>);
     watch(watch_type::<Node>);
     let actors = Buffer::<Attribution>::default();
-    if let (Some(listener), Some(token)) = (intake, audit_token) {
+    if let (Some((listener, tls)), Some(token)) = (intake, audit_token) {
         tasks.spawn(audit_source::serve_intake(
             listener,
+            tls,
             token,
             cluster.clone(),
             buffer.clone(),
@@ -190,6 +205,33 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Loads the audit intake's certificate and binds its address, before
+/// watching, so a bad certificate or a taken port stops the agent at once.
+async fn bind_intake(
+    args: &Args,
+) -> anyhow::Result<Option<(tokio::net::TcpListener, RustlsConfig)>> {
+    Ok(
+        match (args.audit_listen, &args.audit_tls_cert, &args.audit_tls_key) {
+            (Some(addr), Some(cert), Some(key)) => {
+                let tls = RustlsConfig::from_pem_file(cert, key)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "could not load the audit intake's certificate {} and key {}",
+                            cert.display(),
+                            key.display()
+                        )
+                    })?;
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("could not listen for audit events on {addr}"))?;
+                Some((listener, tls))
+            }
+            _ => None,
+        },
+    )
 }
 
 /// Sends the first heartbeat, retrying with backoff until the server
@@ -268,11 +310,48 @@ mod tests {
             "127.0.0.1:7900",
             "--audit-token",
             "aud1t-token",
+            "--audit-tls-cert",
+            "/etc/tidemark/tls.crt",
+            "--audit-tls-key",
+            "/etc/tidemark/tls.key",
         ]);
         let debug = format!("{args:?}");
         assert!(
             !debug.contains("s3cr3t") && !debug.contains("k3y") && !debug.contains("aud1t"),
             "{debug}"
+        );
+    }
+
+    #[test]
+    fn audit_intake_needs_a_token_and_a_certificate() {
+        let base = [
+            "tidemark-agent",
+            "--server-url",
+            "http://127.0.0.1:7800",
+            "--ingest-token",
+            "t",
+            "--cluster",
+            "kind",
+            "--hmac-key",
+            "k",
+        ];
+        let with = |extra: &[&'static str]| {
+            Args::try_parse_from(base.iter().chain(extra).copied().collect::<Vec<_>>())
+        };
+        assert!(with(&["--audit-listen", "0.0.0.0:7900", "--audit-token", "a"]).is_err());
+        assert!(with(&["--audit-tls-cert", "c", "--audit-tls-key", "k"]).is_err());
+        assert!(
+            with(&[
+                "--audit-listen",
+                "0.0.0.0:7900",
+                "--audit-token",
+                "a",
+                "--audit-tls-cert",
+                "c",
+                "--audit-tls-key",
+                "k"
+            ])
+            .is_ok()
         );
     }
 }

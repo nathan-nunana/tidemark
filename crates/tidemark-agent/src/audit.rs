@@ -371,8 +371,29 @@ pub fn handle(
 ) -> bool {
     match serde_json::from_value::<AuditEvent>(event) {
         Ok(event) => {
+            let (id, verb) = (event.audit_id.clone(), event.verb.clone());
             if let Some(found) = read(event, cluster) {
+                match &found {
+                    Found::Actor(a) => {
+                        tracing::debug!(
+                            id,
+                            verb,
+                            raw_ref = a.raw_ref,
+                            "audit event names an actor"
+                        );
+                    }
+                    Found::Secret(c) => {
+                        tracing::debug!(
+                            id,
+                            verb,
+                            summary = c.summary,
+                            "audit event is a Secret change"
+                        );
+                    }
+                }
                 dispatch(found, changes, actors);
+            } else {
+                tracing::debug!(id, verb, "audit event tells nothing");
             }
             true
         }
