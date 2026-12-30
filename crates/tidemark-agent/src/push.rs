@@ -150,9 +150,6 @@ impl std::fmt::Debug for Server {
 
 impl Server {
     pub fn new(base_url: &str, token: &str) -> anyhow::Result<Self> {
-        // kube and reqwest both use rustls; ring is the one provider built in.
-        // Installing it twice fails harmlessly, so the result is ignored.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("tidemark-agent/", env!("CARGO_PKG_VERSION")))
