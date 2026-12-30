@@ -33,7 +33,9 @@ pub struct AuditEvent {
     response_object: Option<ResponseObject>,
     #[serde(rename = "requestURI", default)]
     request_uri: String,
-    /// Read only for `dryRun`, which a delete may set in its body.
+    /// Read only for `dryRun`, which a delete may set in its body. Parsing
+    /// it never fails, because the client chose its shape.
+    #[serde(default, deserialize_with = "request_options")]
     request_object: Option<RequestOptions>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     request_received_timestamp: Option<OffsetDateTime>,
@@ -63,11 +65,29 @@ struct ResponseStatus {
 }
 
 /// The one field read from a request body: a delete's options can ask for a
-/// dry run there. Everything else in the body is skipped unread.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// dry run there. Nothing else in the body is kept.
+#[derive(Debug)]
 struct RequestOptions {
     dry_run: Option<Vec<String>>,
+}
+
+/// Any body at all, such as a JSON Patch array, gives `Some`; `dryRun` is
+/// read only when it is a list of strings. The body itself is dropped here.
+fn request_options<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RequestOptions>, D::Error> {
+    let body = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(body.filter(|b| !b.is_null()).map(|body| RequestOptions {
+        dry_run: body
+            .get("dryRun")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|values| {
+                values
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            }),
+    }))
 }
 
 /// Whether the API server only pretended to make the write.
@@ -104,19 +124,15 @@ struct ManagedField {
 }
 
 impl ResponseMetadata {
-    /// Whether the object's write times show it wasn't written at or after
-    /// `requested`. A no-op update answers with the current version without
-    /// writing, so that version belongs to an earlier change. With no write
-    /// times to go on, nothing is shown. Write times are whole seconds.
-    fn wrote_nothing_since(&self, requested: OffsetDateTime) -> bool {
+    /// Whether a write time shows the object was written at or after
+    /// `requested`. Write times are whole seconds.
+    fn written_since(&self, requested: OffsetDateTime) -> bool {
         let requested = requested.replace_nanosecond(0).unwrap_or(requested);
-        let mut times = self
-            .managed_fields
+        self.managed_fields
             .iter()
             .filter(|f| f.subresource.as_deref() != Some("status"))
             .filter_map(|f| f.time)
-            .peekable();
-        times.peek().is_some() && times.all(|t| t < requested)
+            .any(|t| t >= requested)
     }
 }
 
@@ -195,9 +211,12 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
         return None;
     }
     let metadata = event.response_object.as_ref()?.metadata.as_ref()?;
+    // An update that wrote nothing answers with an earlier change's version,
+    // so an update names its actor only when a write time shows it wrote.
     if action == "update"
-        && let Some(requested) = event.request_received_timestamp
-        && metadata.wrote_nothing_since(requested)
+        && !event
+            .request_received_timestamp
+            .is_some_and(|requested| metadata.written_since(requested))
     {
         return None;
     }
@@ -603,11 +622,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn update_without_write_times_is_attributed() {
+    fn update_without_write_times_names_no_one() {
         let mut json = event_json(&json!({}));
         json["responseObject"]["metadata"]["managedFields"] = json!([]);
         let parsed: AuditEvent = serde_json::from_value(json).unwrap();
-        assert!(matches!(read(parsed, "kind"), Some(Found::Actor(_))));
+        assert_eq!(read(parsed, "kind"), None);
+    }
+
+    #[test]
+    fn any_request_body_shape_still_parses() {
+        for body in [
+            json!([{"op": "replace", "path": "/spec/replicas", "value": 3}]),
+            json!({"dryRun": "All"}),
+            json!({"dryRun": [1, 2]}),
+            json!("text"),
+        ] {
+            let parsed: AuditEvent =
+                serde_json::from_value(event_json(&json!({ "requestObject": body }))).unwrap();
+            assert!(
+                matches!(read(parsed, "kind"), Some(Found::Actor(_))),
+                "{body}"
+            );
+        }
     }
 
     #[test]
