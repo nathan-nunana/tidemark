@@ -100,10 +100,22 @@ enum DryRun {
     Maybe,
 }
 
-/// Only the response's metadata is read, never its spec or data.
+/// Only the response's metadata is read, and from a Scale its replica
+/// count; never any other spec or data.
 #[derive(Debug, Deserialize)]
 struct ResponseObject {
     metadata: Option<ResponseMetadata>,
+    #[serde(default, deserialize_with = "scale_replicas")]
+    spec: Option<i64>,
+}
+
+/// `spec.replicas` when it is a number. Any other spec, such as a
+/// Deployment's, is dropped here unread.
+fn scale_replicas<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    let spec = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(spec.and_then(|spec| spec.get("replicas")?.as_i64()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +160,10 @@ pub struct EventList {
 pub struct Attribution {
     pub raw_ref: String,
     pub actor: String,
+    /// For a scale, whose response can't show that it wrote: the server
+    /// names the actor only on a change that set replicas to exactly this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<i64>,
 }
 
 /// What an audit event tells Tidemark.
@@ -213,7 +229,13 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
     let metadata = event.response_object.as_ref()?.metadata.as_ref()?;
     // An update that wrote nothing answers with an earlier change's version,
     // so an update names its actor only when a write time shows it wrote.
-    if action == "update"
+    // A scale answers with a Scale, which has no write times, and Kubernetes
+    // records none for it, so the server checks instead that the change set
+    // replicas to exactly what the scale asked for.
+    let mut replicas = None;
+    if object.subresource.as_deref() == Some("scale") {
+        replicas = Some(event.response_object.as_ref()?.spec?);
+    } else if action == "update"
         && !event
             .request_received_timestamp
             .is_some_and(|requested| metadata.written_since(requested))
@@ -231,6 +253,7 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
             action == "delete",
         ),
         actor: event.user.username,
+        replicas,
     }))
 }
 
@@ -372,6 +395,13 @@ pub fn handle(
     match serde_json::from_value::<AuditEvent>(event) {
         Ok(event) => {
             let (id, verb) = (event.audit_id.clone(), event.verb.clone());
+            let resource = event.object_ref.as_ref().map(|o| {
+                let resource = o.resource.as_deref().unwrap_or_default();
+                match &o.subresource {
+                    Some(sub) => format!("{resource}/{sub}"),
+                    None => resource.to_owned(),
+                }
+            });
             if let Some(found) = read(event, cluster) {
                 match &found {
                     Found::Actor(a) => {
@@ -393,7 +423,7 @@ pub fn handle(
                 }
                 dispatch(found, changes, actors);
             } else {
-                tracing::debug!(id, verb, "audit event tells nothing");
+                tracing::debug!(id, verb, resource, "audit event tells nothing");
             }
             true
         }
@@ -473,6 +503,7 @@ pub(crate) mod tests {
             Some(Found::Actor(Attribution {
                 raw_ref: "k8s:kind/Deployment/shop/payments/812".into(),
                 actor: "kubernetes-admin".into(),
+                replicas: None,
             }))
         );
         let deleted = read(event(&json!({"verb": "delete"})), "kind").unwrap();
@@ -713,10 +744,50 @@ pub(crate) mod tests {
         assert!(change.target.name.is_none());
     }
 
+    /// A scale's response is a Scale: a resourceVersion and no managed fields.
+    fn scale_event(spec: &Value) -> AuditEvent {
+        let mut json = event_json(&json!({"objectRef": {"resource": "deployments",
+            "subresource": "scale", "namespace": "shop", "name": "payments", "apiGroup": "apps"},
+            "requestURI": "/apis/apps/v1/namespaces/shop/deployments/payments/scale"}));
+        json["responseObject"] = json!({"kind": "Scale", "apiVersion": "autoscaling/v1",
+            "metadata": {"name": "payments", "namespace": "shop", "resourceVersion": "812"},
+            "spec": spec, "status": {"replicas": 1}});
+        serde_json::from_value(json).unwrap()
+    }
+
     #[test]
-    fn scale_subresource_attributes_the_object() {
-        let scaled = event(&json!({"objectRef": {"resource": "deployments",
-            "subresource": "scale", "namespace": "shop", "name": "payments", "apiGroup": "apps"}}));
-        assert!(matches!(read(scaled, "kind"), Some(Found::Actor(_))));
+    fn scale_sends_the_replicas_it_asked_for() {
+        let found = read(scale_event(&json!({"replicas": 2})), "kind");
+        assert_eq!(
+            found,
+            Some(Found::Actor(Attribution {
+                raw_ref: "k8s:kind/Deployment/shop/payments/812".into(),
+                actor: "kubernetes-admin".into(),
+                replicas: Some(2),
+            }))
+        );
+        let Some(Found::Actor(attribution)) = found else {
+            unreachable!()
+        };
+        assert_eq!(serde_json::to_value(&attribution).unwrap()["replicas"], 2);
+    }
+
+    #[test]
+    fn scale_without_a_replica_count_names_nobody() {
+        assert_eq!(read(scale_event(&json!({})), "kind"), None);
+    }
+
+    #[test]
+    fn other_actors_send_no_replicas_and_no_spec_is_kept() {
+        let parsed = event(&json!({}));
+        assert!(
+            !format!("{parsed:?}").contains("payments:1.43"),
+            "{parsed:?}"
+        );
+        let Some(Found::Actor(attribution)) = read(parsed, "kind") else {
+            panic!("expected an actor")
+        };
+        let sent = serde_json::to_value(&attribution).unwrap();
+        assert!(sent.get("replicas").is_none(), "{sent}");
     }
 }

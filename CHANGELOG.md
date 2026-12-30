@@ -37,3 +37,4 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - The agent's audit webhook intake serves HTTPS (`--audit-tls-cert`, `--audit-tls-key`). Over plain HTTP the API server sent no token, so every audit batch was refused and no actor was ever named.
 - The agent logs refused and unreadable audit batches instead of dropping them silently.
+- `kubectl scale` names its actor. The scale subresource has no write time, so the actor attaches only to the replica change the scale asked for.

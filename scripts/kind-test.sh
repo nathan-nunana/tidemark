@@ -30,6 +30,11 @@ fail() {
   echo "FAIL: $*" >&2
   echo "--- agent log" >&2; cat "$work/agent.log" >&2 || true
   echo "--- server log" >&2; cat "$work/server.log" >&2 || true
+  echo "--- stored Kubernetes changes: occurred_at raw_ref actor summary" >&2
+  curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m&source=kubernetes" 2>/dev/null |
+    python3 -c 'import json, sys
+for c in json.load(sys.stdin)["changes"]:
+    print(c["occurred_at"], c["raw_ref"], c["actor"], c["summary"])' >&2 || true
   echo "--- API server audit webhook errors" >&2
   docker exec "$name-control-plane" sh -c 'crictl logs $(crictl ps -q --name kube-apiserver) 2>&1' |
     grep -iE 'audit|webhook' | tail -20 >&2 || true
@@ -196,6 +201,18 @@ done
 [[ $(actor_of "$want") == kubernetes-admin ]] ||
   fail "the rollout's actor is \"$(actor_of "$want")\", not kubernetes-admin, after 30 seconds"
 echo "PASS: the rollout names who made it"
+
+# A scale writes through the scale subresource, whose response carries no
+# managed fields, so it needs its own proof that it wrote.
+kubectl scale deployment/payments --replicas=2
+scaled='Deployment default/payments: replicas 1 → 2'
+for _ in $(seq 30); do
+  [[ $(actor_of "$scaled") == kubernetes-admin ]] && break
+  sleep 1
+done
+[[ $(actor_of "$scaled") == kubernetes-admin ]] ||
+  fail "the scale's actor is \"$(actor_of "$scaled")\", not kubernetes-admin, after 30 seconds"
+echo "PASS: the scale names who made it"
 
 kubectl create secret generic tidemark-test --from-literal=password=kind-test-secret-value
 secret='Secret default/tidemark-test: created'

@@ -11,7 +11,7 @@ use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
 };
-use tidemark_core::{ChangeEvent, IncomingChange, Risk, Source, Target};
+use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
 use time::OffsetDateTime;
 use ulid::Ulid;
 
@@ -70,6 +70,10 @@ pub struct IngestOutcome {
 pub struct Attribution {
     pub raw_ref: String,
     pub actor: String,
+    /// Set for a scale, whose audit event can't show that it wrote: the
+    /// actor applies only to a change that set replicas to exactly this.
+    #[serde(default)]
+    pub replicas: Option<i64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -78,7 +82,8 @@ pub struct AttributeOutcome {
     pub attributed: usize,
     /// Held until their change arrives.
     pub pending: usize,
-    /// Their change already names an actor, which is left as it is.
+    /// Their change already names an actor, which is left as it is, or
+    /// isn't the replica change a scale asked for.
     pub unchanged: usize,
 }
 
@@ -239,39 +244,43 @@ impl Store {
         let source = wire_name(source);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut outcome = AttributeOutcome::default();
-        for Attribution { raw_ref, actor } in attributions {
-            let updated = sqlx::query(
-                "UPDATE change_events SET actor = ? \
-                 WHERE source = ? AND raw_ref = ? AND actor = 'unknown'",
+        for Attribution {
+            raw_ref,
+            actor,
+            replicas,
+        } in attributions
+        {
+            let stored: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT actor, kind, diff FROM change_events WHERE source = ? AND raw_ref = ?",
             )
-            .bind(&actor)
             .bind(&source)
             .bind(&raw_ref)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if updated > 0 {
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((current, kind, diff)) = stored {
+                let proven = replicas.is_none_or(|n| sets_replicas(&kind, diff.as_deref(), n));
+                if current != "unknown" || !proven {
+                    outcome.unchanged += 1;
+                    continue;
+                }
+                sqlx::query("UPDATE change_events SET actor = ? WHERE source = ? AND raw_ref = ?")
+                    .bind(&actor)
+                    .bind(&source)
+                    .bind(&raw_ref)
+                    .execute(&mut *tx)
+                    .await?;
                 outcome.attributed += 1;
                 continue;
             }
-            let stored: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM change_events WHERE source = ? AND raw_ref = ?")
-                    .bind(&source)
-                    .bind(&raw_ref)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if stored.is_some() {
-                outcome.unchanged += 1;
-                continue;
-            }
             sqlx::query(
-                "INSERT INTO attributions (source, raw_ref, actor, received_at) \
-                 VALUES (?, ?, ?, ?) ON CONFLICT (source, raw_ref) DO NOTHING",
+                "INSERT INTO attributions (source, raw_ref, actor, received_at, replicas) \
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT (source, raw_ref) DO NOTHING",
             )
             .bind(&source)
             .bind(&raw_ref)
             .bind(&actor)
             .bind(unix_millis(now))
+            .bind(replicas)
             .execute(&mut *tx)
             .await?;
             outcome.pending += 1;
@@ -512,20 +521,24 @@ async fn take_pending_actor(
         return Ok(None);
     }
     let source = wire_name(&event.source);
-    let actor: Option<String> =
-        sqlx::query_scalar("SELECT actor FROM attributions WHERE source = ? AND raw_ref = ?")
+    let held: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT actor, replicas FROM attributions WHERE source = ? AND raw_ref = ?")
             .bind(&source)
             .bind(&event.raw_ref)
             .fetch_optional(&mut **tx)
             .await?;
-    if actor.is_some() {
-        sqlx::query("DELETE FROM attributions WHERE source = ? AND raw_ref = ?")
-            .bind(&source)
-            .bind(&event.raw_ref)
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(actor)
+    let Some((actor, replicas)) = held else {
+        return Ok(None);
+    };
+    sqlx::query("DELETE FROM attributions WHERE source = ? AND raw_ref = ?")
+        .bind(&source)
+        .bind(&event.raw_ref)
+        .execute(&mut **tx)
+        .await?;
+    let diff = event.diff.as_ref().map(serde_json::Value::to_string);
+    let proven =
+        replicas.is_none_or(|n| sets_replicas(&wire_name(&event.kind), diff.as_deref(), n));
+    Ok(proven.then_some(actor))
 }
 
 /// Inserts the event and returns `false` if the same source and `raw_ref`
@@ -588,6 +601,23 @@ fn wire_name<T: Serialize>(value: &T) -> String {
 
 fn from_wire_name<T: DeserializeOwned>(name: String) -> anyhow::Result<T> {
     serde_json::from_value(serde_json::Value::String(name)).context("stored enum value is unknown")
+}
+
+/// Whether a stored change is a scale that set replicas to exactly `n` and
+/// changed nothing else. A scale that wrote nothing answers with an earlier
+/// version, so this is the only check that its change is the one it made.
+fn sets_replicas(kind: &str, diff: Option<&str>, n: i64) -> bool {
+    let Some(ops) = diff.and_then(|d| serde_json::from_str::<Vec<serde_json::Value>>(d).ok())
+    else {
+        return false;
+    };
+    // The agent's diffs hold `test` ops with the old values; they change nothing.
+    let writes: Vec<_> = ops.iter().filter(|op| op["op"] != "test").collect();
+    kind == wire_name(&Kind::Scale)
+        && matches!(writes.as_slice(), [op]
+            if op["path"] == "/replicas"
+                && matches!(op["op"].as_str(), Some("replace" | "add"))
+                && op["value"].as_i64() == Some(n))
 }
 
 fn from_unix_millis(millis: i64) -> anyhow::Result<OffsetDateTime> {
@@ -1181,7 +1211,85 @@ pub(crate) mod tests {
         Attribution {
             raw_ref: raw_ref.into(),
             actor: actor.into(),
+            replicas: None,
         }
+    }
+
+    fn scaled_to(raw_ref: &str, replicas: i64) -> Attribution {
+        Attribution {
+            replicas: Some(replicas),
+            ..by(raw_ref, "admin")
+        }
+    }
+
+    /// A stored change that set replicas to `to`, as the agent sends one.
+    fn scale_change(raw_ref: &str, to: i64) -> IncomingChange {
+        let mut change = incoming(Source::Kubernetes, raw_ref, None);
+        change.kind = tidemark_core::Kind::Scale;
+        change.diff = Some(json!([
+            {"op": "test", "path": "/replicas", "value": 1},
+            {"op": "replace", "path": "/replicas", "value": to}
+        ]));
+        change
+    }
+
+    #[tokio::test]
+    async fn scale_actor_needs_the_replica_change_it_asked_for() {
+        let store = memory_store().await;
+        let mut image = incoming(Source::Kubernetes, "k8s:image", None);
+        image.diff = Some(json!([{"op": "replace", "path": "/template", "value": "x"}]));
+        let changes = vec![
+            scale_change("k8s:to-2", 2),
+            scale_change("k8s:to-3", 3),
+            image,
+        ];
+        store.ingest(changes, NOW).await.unwrap();
+
+        let outcome = store
+            .attribute(
+                &Source::Kubernetes,
+                vec![
+                    scaled_to("k8s:to-2", 2),
+                    // A no-op scale answers with the version an earlier write made.
+                    scaled_to("k8s:to-3", 2),
+                    scaled_to("k8s:image", 2),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.attributed, 1);
+        assert_eq!(outcome.unchanged, 2);
+        assert_eq!(stored_by_ref(&store, "k8s:to-2").await.actor, "admin");
+        assert_eq!(stored_by_ref(&store, "k8s:to-3").await.actor, "unknown");
+        assert_eq!(stored_by_ref(&store, "k8s:image").await.actor, "unknown");
+    }
+
+    #[tokio::test]
+    async fn held_scale_actor_is_checked_when_its_change_arrives() {
+        let store = memory_store().await;
+        store
+            .attribute(
+                &Source::Kubernetes,
+                vec![scaled_to("k8s:to-2", 2), scaled_to("k8s:to-3", 2)],
+                NOW,
+            )
+            .await
+            .unwrap();
+        let changes = vec![scale_change("k8s:to-2", 2), scale_change("k8s:to-3", 3)];
+        store.ingest(changes, NOW).await.unwrap();
+
+        assert_eq!(stored_by_ref(&store, "k8s:to-2").await.actor, "admin");
+        assert_eq!(stored_by_ref(&store, "k8s:to-3").await.actor, "unknown");
+        assert_eq!(
+            store
+                .expire_pending_actors(NOW + time::Duration::days(2))
+                .await
+                .unwrap(),
+            0,
+            "a held actor is used up by its change either way"
+        );
     }
 
     #[tokio::test]
