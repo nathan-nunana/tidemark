@@ -13,9 +13,10 @@ use crate::IncomingChange;
 
 pub const REDACTED: &str = "[redacted]";
 
-/// Words that mark a key or setting as holding a credential.
-const SENSITIVE_NAME: &str =
-    r"(?i)(password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)";
+/// Words that mark a key or setting as holding a credential. Both the key
+/// check and the `NAME=value` pattern are built from this one list.
+const SENSITIVE_WORDS: &str =
+    r"password|passwd|secret|token|api[_-]?key|credential|private[_-]?key";
 
 /// Keys that, next to a `value` key, name what that value is, as in a
 /// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
@@ -51,39 +52,43 @@ impl Redactor {
     /// Never in practice: the patterns are fixed and covered by tests.
     #[must_use]
     pub fn builtin() -> Self {
+        let setting = format!(
+            // A setting such as DB_PASSWORD=..., "api_key": "..." or ?token=...
+            // in a URL. No leading \b, because in DB_PASSWORD the underscore is
+            // a word character. Quoted values are masked whole, honouring
+            // escaped quotes and running to the end if the quote never closes.
+            // Unquoted values run to whitespace or `&`: masking too much is the
+            // safe direction.
+            r#"(?i)((?:{SENSITIVE_WORDS})[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s&]+)"#
+        );
         let rules = [
-            (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b", REDACTED),
-            (r"\bglpat-[0-9A-Za-z_-]{20,}", REDACTED),
-            (r"\bgh[pousr]_[A-Za-z0-9]{36,}", REDACTED),
-            (r"\bgithub_pat_[A-Za-z0-9_]{20,}", REDACTED),
-            (r"\bxox[abprs]-[0-9A-Za-z-]{10,}", REDACTED),
+            (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b".to_owned(), REDACTED),
+            (r"\bglpat-[0-9A-Za-z_-]{20,}".to_owned(), REDACTED),
+            (r"\bgh[pousr]_[A-Za-z0-9]{36,}".to_owned(), REDACTED),
+            (r"\bgithub_pat_[A-Za-z0-9_]{20,}".to_owned(), REDACTED),
+            (r"\bxox[abprs]-[0-9A-Za-z-]{10,}".to_owned(), REDACTED),
             (
-                r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+",
+                r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+".to_owned(),
                 REDACTED,
             ),
-            // A setting such as DB_PASSWORD=..., "api_key": "..." or
-            // ?token=... in a URL. No leading \b, because in DB_PASSWORD the
-            // underscore is a word character. Quoted values are masked whole;
-            // unquoted ones stop at whitespace, quotes, `,`, `;`, `}` or `&`,
-            // so an unquoted value containing `&` keeps the part after it.
-            (
-                r#"(?i)((?:password|passwd|secret|token|api[_-]?key)[\w-]*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;}&]+)"#,
-                "${1}[redacted]",
-            ),
-            // Everything before the last @ of a URL's authority.
-            (r"://[^/\s?#]*@", "://[redacted]@"),
+            (setting, "${1}[redacted]"),
+            // user:password@ in a URL, where the password may hold ? or #.
+            (r"://[^/\s:@]*:[^/\s]*@".to_owned(), "://[redacted]@"),
+            // Any other userinfo, such as a bare token, up to the last @.
+            (r"://[^/\s?#]*@".to_owned(), "://[redacted]@"),
         ];
         Self {
             rules: rules
                 .into_iter()
                 .map(|(pattern, replacement)| {
                     (
-                        Regex::new(pattern).expect("built-in redaction pattern is valid"),
+                        Regex::new(&pattern).expect("built-in redaction pattern is valid"),
                         replacement,
                     )
                 })
                 .collect(),
-            sensitive_name: Regex::new(SENSITIVE_NAME).expect("sensitive name pattern is valid"),
+            sensitive_name: Regex::new(&format!("(?i)({SENSITIVE_WORDS})"))
+                .expect("sensitive name pattern is valid"),
         }
     }
 
@@ -116,8 +121,21 @@ impl Redactor {
         }
         self.redact_in_place(&mut change.summary);
         self.redact_in_place(&mut change.action);
-        if let Some(service) = &mut change.service {
-            self.redact_in_place(service);
+        let target = &mut change.target;
+        for field in [
+            &mut change.service,
+            &mut target.cluster,
+            &mut target.namespace,
+            &mut target.resource_type,
+            &mut target.name,
+            &mut target.aws_account,
+            &mut target.region,
+            &mut target.arn,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.redact_in_place(field);
         }
         for link in &mut change.links {
             self.redact_in_place(link);
@@ -217,6 +235,20 @@ mod tests {
                 "use github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
                 "use [redacted]",
             ),
+            (
+                "https://u:p#ss?x@host.example/y",
+                "https://[redacted]@host.example/y",
+            ),
+            (r#"token="a,b;c}d" next"#, "token=[redacted] next"),
+            (
+                r#"{"secret": "say \"hi\", ok"}"#,
+                r#"{"secret": [redacted]}"#,
+            ),
+            (r#"password="unterminated value"#, "password=[redacted]"),
+            ("token=abc,def;ghi} more", "token=[redacted] more"),
+            ("CREDENTIALS=abc", "CREDENTIALS=[redacted]"),
+            ("private_key: abc", "private_key: [redacted]"),
+            ("privatekey=abc", "privatekey=[redacted]"),
         ];
         let redactor = Redactor::builtin();
         for (input, expected) in cases {
@@ -348,5 +380,15 @@ mod tests {
             err.to_string()
                 .contains("revision looks like it contains a credential")
         );
+    }
+
+    #[test]
+    fn redacts_target_fields() {
+        let mut change = change_with(&Value::Null, &[]);
+        change.target.name = Some("job token=abc".into());
+        change.target.arn = Some("arn glpat-abcdefghij0123456789".into());
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(change.target.name.as_deref(), Some("job token=[redacted]"));
+        assert_eq!(change.target.arn.as_deref(), Some("arn [redacted]"));
     }
 }
