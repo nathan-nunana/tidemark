@@ -43,6 +43,19 @@ describe('sources', () => {
     ).toBe(
       'Agent can also patch deployments.apps, get secrets. It only needs to read; remove these from its service account.',
     );
+    const wide = [
+      ...['create', 'update', 'patch', 'delete', 'deletecollection'].flatMap((verb) => [
+        `${verb} deployments.apps`,
+        `${verb} configmaps`,
+      ]),
+      'get secrets',
+      'list secrets',
+      'watch secrets',
+      'patch nodes',
+    ];
+    expect(describeExtraPermissions(row({ extra_permissions: wide }))).toBe(
+      'Agent can also write deployments.apps, configmaps; read secrets; patch nodes. It only needs to read; remove these from its service account.',
+    );
   });
 
   it('adds the date to times before today', () => {
