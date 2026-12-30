@@ -1,0 +1,147 @@
+mod configmap;
+mod diff;
+mod object;
+mod push;
+mod watch;
+
+use std::{fmt, sync::Arc};
+
+use anyhow::Context;
+use clap::Parser;
+use k8s_openapi::api::{
+    apps::v1::{DaemonSet, Deployment, StatefulSet},
+    autoscaling::v2::HorizontalPodAutoscaler,
+    core::v1::{ConfigMap, Node, Service},
+};
+use tokio::task::JoinSet;
+use tracing_subscriber::EnvFilter;
+
+use crate::{configmap::Hasher, object::Watched, push::Buffer};
+
+/// Tidemark agent: watches one Kubernetes cluster and pushes its changes to
+/// the Tidemark server. It only reads, and it never reads Secrets.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Base URL of the Tidemark server.
+    #[arg(long, env = "TIDEMARK_SERVER_URL")]
+    server_url: String,
+
+    /// Bearer token the server expects on POST /v1/events.
+    #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
+    ingest_token: String,
+
+    /// Name this cluster is shown under.
+    #[arg(long, env = "TIDEMARK_CLUSTER")]
+    cluster: String,
+
+    /// Key for the keyed hashes of `ConfigMap` values, at least 32 bytes. Use
+    /// the same key across restarts, or every `ConfigMap` looks changed.
+    #[arg(long, env = "TIDEMARK_HMAC_KEY", hide_env_values = true)]
+    hmac_key: String,
+}
+
+// Written by hand so the token and the key never reach a log line.
+impl fmt::Debug for Args {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Args")
+            .field("server_url", &self.server_url)
+            .field("ingest_token", &"***")
+            .field("cluster", &self.cluster)
+            .field("hmac_key", &"***")
+            .finish()
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .json()
+        .init();
+
+    let args = Args::parse();
+    anyhow::ensure!(
+        !args.cluster.trim().is_empty(),
+        "--cluster must not be blank"
+    );
+    let hasher = Hasher::new(args.hmac_key.as_bytes())?;
+    let server = push::Server::new(&args.server_url, &args.ingest_token)?;
+    let client = kube::Client::try_default().await.context(
+        "could not reach the Kubernetes API; run in a cluster with a service account, or set KUBECONFIG",
+    )?;
+    tracing::info!(
+        cluster = args.cluster,
+        server = args.server_url,
+        version = env!("CARGO_PKG_VERSION"),
+        "watching"
+    );
+
+    let cluster: Arc<str> = args.cluster.into();
+    let buffer = Buffer::default();
+    let mut tasks = JoinSet::new();
+    let mut watch = |task: fn(kube::Client, Arc<str>, Hasher, Buffer) -> _| {
+        tasks.spawn(task(
+            client.clone(),
+            cluster.clone(),
+            hasher.clone(),
+            buffer.clone(),
+        ));
+    };
+    watch(watch_type::<Deployment>);
+    watch(watch_type::<StatefulSet>);
+    watch(watch_type::<DaemonSet>);
+    watch(watch_type::<Service>);
+    watch(watch_type::<ConfigMap>);
+    watch(watch_type::<HorizontalPodAutoscaler>);
+    watch(watch_type::<Node>);
+    tasks.spawn(push::run(buffer, move |batch| {
+        let server = server.clone();
+        async move { server.send(batch).await }
+    }));
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        Some(result) = tasks.join_next() => {
+            result.context("a watcher stopped unexpectedly")?;
+            anyhow::bail!("a watcher stopped unexpectedly");
+        }
+    }
+    Ok(())
+}
+
+fn watch_type<K: Watched>(
+    client: kube::Client,
+    cluster: Arc<str>,
+    hasher: Hasher,
+    buffer: Buffer,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(watch::run::<K>(client, cluster, hasher, buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Args;
+
+    #[test]
+    fn args_debug_hides_token_and_key() {
+        let args = Args::parse_from([
+            "tidemark-agent",
+            "--server-url",
+            "http://127.0.0.1:7800",
+            "--ingest-token",
+            "s3cr3t-token",
+            "--cluster",
+            "kind",
+            "--hmac-key",
+            "k3y-k3y-k3y-k3y-k3y-k3y-k3y-k3y-k3y",
+        ]);
+        let debug = format!("{args:?}");
+        assert!(
+            !debug.contains("s3cr3t") && !debug.contains("k3y"),
+            "{debug}"
+        );
+    }
+}
