@@ -1,10 +1,11 @@
 mod api;
 mod app;
 mod demo;
+mod gitlab;
 mod store;
 mod ui;
 
-use std::{fmt, net::SocketAddr};
+use std::{fmt, future::IntoFuture, net::SocketAddr};
 
 use anyhow::Context;
 use clap::Parser;
@@ -32,6 +33,25 @@ struct Args {
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
 
+    /// Address for GitLab webhooks. Only POST /v1/webhooks/gitlab is served
+    /// there, so unlike --listen it may be reachable from other machines.
+    #[arg(
+        long,
+        env = "TIDEMARK_WEBHOOK_LISTEN",
+        requires = "gitlab_webhook_secret"
+    )]
+    webhook_listen: Option<SocketAddr>,
+
+    /// Secret token GitLab sends with each webhook, as set in the webhook's
+    /// settings.
+    #[arg(
+        long,
+        env = "TIDEMARK_GITLAB_WEBHOOK_SECRET",
+        hide_env_values = true,
+        requires = "webhook_listen"
+    )]
+    gitlab_webhook_secret: Option<String>,
+
     /// Days to keep changes, counted from when each change happened.
     #[arg(
         long,
@@ -54,6 +74,11 @@ impl fmt::Debug for Args {
             .field("listen", &self.listen)
             .field("database_url", &self.database_url)
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
+            .field("webhook_listen", &self.webhook_listen)
+            .field(
+                "gitlab_webhook_secret",
+                &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
+            )
             .field("retention_days", &self.retention_days)
             .field("demo", &self.demo)
             .finish()
@@ -90,6 +115,25 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token);
+    let webhook_listener = match args.webhook_listen {
+        Some(addr) => {
+            // A blank secret would let a blank X-Gitlab-Token header through.
+            let secret = args
+                .gitlab_webhook_secret
+                .filter(|secret| !secret.trim().is_empty())
+                .context("--gitlab-webhook-secret must not be blank")?;
+            state.gitlab_secret = Some(secret.into());
+            let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| {
+                format!(
+                    "could not listen for webhooks on {addr}; set --webhook-listen or \
+                     TIDEMARK_WEBHOOK_LISTEN to a free address"
+                )
+            })?;
+            tracing::info!(addr = %addr, "listening for GitLab webhooks");
+            Some(listener)
+        }
+        None => None,
+    };
     if args.demo {
         let now = time::OffsetDateTime::now_utc();
         let loaded = demo::load_changes(&store, &state.redactor, now).await?;
@@ -106,10 +150,19 @@ async fn main() -> anyhow::Result<()> {
         time::Duration::days(args.retention_days.into()),
     ));
 
-    axum::serve(listener, app::router(state))
+    let reads = axum::serve(listener, app::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server stopped unexpectedly")
+        .into_future();
+    match webhook_listener {
+        None => reads.await,
+        Some(listener) => {
+            let webhooks = axum::serve(listener, app::webhook_router(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .into_future();
+            tokio::try_join!(reads, webhooks).map(|_| ())
+        }
+    }
+    .context("server stopped unexpectedly")
 }
 
 /// The read API has no authentication until the security work lands, so the
@@ -174,6 +227,20 @@ mod tests {
     fn args_debug_hides_ingest_token() {
         let args = Args::parse_from(["tidemark", "--ingest-token", "abc"]);
         assert!(!format!("{args:?}").contains("abc"), "{args:?}");
+    }
+
+    #[test]
+    fn webhook_listener_needs_its_secret_and_hides_it() {
+        assert!(Args::try_parse_from(["tidemark", "--webhook-listen", "0.0.0.0:7801"]).is_err());
+        assert!(Args::try_parse_from(["tidemark", "--gitlab-webhook-secret", "s3"]).is_err());
+        let args = Args::parse_from([
+            "tidemark",
+            "--webhook-listen",
+            "0.0.0.0:7801",
+            "--gitlab-webhook-secret",
+            "s3cret-value",
+        ]);
+        assert!(!format!("{args:?}").contains("s3cret-value"), "{args:?}");
     }
 
     #[test]

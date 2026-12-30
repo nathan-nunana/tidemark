@@ -12,6 +12,8 @@ pub struct AppState {
     pub redactor: Arc<Redactor>,
     /// Bearer token agents send to `/v1/events`. Ingest is off without one.
     pub ingest_token: Option<Arc<str>>,
+    /// Secret GitLab sends in `X-Gitlab-Token`. GitLab webhooks are off without one.
+    pub gitlab_secret: Option<Arc<str>>,
     /// The built-in demo incident's replay, when the server runs `--demo`.
     pub demo: Option<Arc<Replay>>,
 }
@@ -25,6 +27,7 @@ impl AppState {
             ingest_token: ingest_token
                 .filter(|token| !token.trim().is_empty())
                 .map(Into::into),
+            gitlab_secret: None,
             demo: None,
         }
     }
@@ -42,6 +45,13 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .merge(api::routes(&state))
         .fallback(get(ui::serve))
+        .with_state(state)
+}
+
+/// The webhook listener's router: GitLab's webhook route and nothing else.
+pub fn webhook_router(state: AppState) -> Router {
+    Router::new()
+        .merge(api::webhook_routes(&state))
         .with_state(state)
 }
 

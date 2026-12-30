@@ -143,7 +143,7 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 
 ## Collectors
 
-Collectors are the product: Tidemark is only useful once it sees the systems a team uses. Each collector is a plugin behind one Rust trait, so the community can add more.
+Collectors are the product: Tidemark is only useful once it sees the systems a team uses. Each collector is a plugin behind one Rust trait, `Collector`, so the community can add more. A collector turns one record its source delivers, such as a watch event or a webhook body, into changes. Fetching the records stays outside the trait, so each collector is tested against recorded records alone.
 
 | Collector | How it reads | Permissions | Ships in |
 | --- | --- | --- | --- |
@@ -158,6 +158,10 @@ Collectors are the product: Tidemark is only useful once it sees the systems a t
 | Feature flags | Webhooks | Webhook secret | Later |
 
 **Kubernetes “who” needs audit logs.** The watch API returns the object, not the person who changed it. Without audit logs, Tidemark shows the actor as “unknown” instead of guessing. The agent reads audit events from CloudWatch Logs on EKS, where the control-plane audit log is only available there, or receives them as the API server's audit webhook on self-managed clusters. An audit event names the actor of a change only when its object and `resourceVersion` match the change's exactly and the request wrote the object (dry runs and no-op updates answer with an earlier version), and the agent sends that pair to the server, which fills in the actor on the stored change. Audit policies log ConfigMaps and Secrets at Metadata level, without a `resourceVersion`, so ConfigMap actors stay “unknown”. A Secret write becomes a change of its own, with the Secret's name, who wrote it and when, and no value.
+
+**GitLab webhooks arrive on their own listener.** `--webhook-listen` serves only `POST /v1/webhooks/gitlab`, so it can face GitLab while the read API stays on loopback. Each request must carry the webhook's secret in `X-Gitlab-Token`, which is checked before the body is read. A merge, a finished pipeline (succeeded, failed or canceled) and a finished deployment each become a change, and the actor is the user GitLab names. Other hooks are accepted and ignored. A merge carries its merge, squash and last commit SHAs. A pipeline carries its commit and `gitlab-pipeline:<host>/<id>`. A deployment carries the commit at the end of its `commit_url`, because the payload has no other full SHA.
+
+**A rollout links to its commit** when the workload says which commit it runs. The agent adds a commit SHA from a `tidemark.dev/revision` annotation, read from the pod template first and then from the workload, and from an image tag that is a full 40-character SHA when exactly one such SHA appears among the pod's containers. With the pinned image digest, these join the rollout to the merge and pipeline that share the commit.
 
 **AWS uses EventBridge, not polling.** The `LookupEvents` API is limited to 2 requests per second per account and Region, so it is only used to backfill history at setup.
 

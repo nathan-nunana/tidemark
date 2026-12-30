@@ -6,13 +6,14 @@ use k8s_openapi::{
     api::{
         apps::v1::{DaemonSet, Deployment, StatefulSet},
         autoscaling::v2::HorizontalPodAutoscaler,
-        core::v1::{ConfigMap, Node, Service},
+        core::v1::{ConfigMap, Node, PodTemplateSpec, Service},
     },
+    apimachinery::pkg::apis::meta::v1::ObjectMeta,
     serde::de::DeserializeOwned,
 };
 use kube::Resource;
 use serde_json::Value;
-use tidemark_core::Kind;
+use tidemark_core::{Kind, commit_sha};
 
 use crate::{configmap::Hasher, diff};
 
@@ -35,9 +36,9 @@ pub trait Watched:
         patch
     }
 
-    /// A commit SHA, image digest or pipeline ID shared with other sources.
-    fn revision(&self) -> Option<String> {
-        None
+    /// Commit SHAs, image digests or pipeline IDs shared with other sources.
+    fn revisions(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -56,8 +57,50 @@ fn workload_kind(patch: &[Value]) -> Kind {
     }
 }
 
+/// The annotation a deploy job sets to the commit it rolls out.
+const REVISION_ANNOTATION: &str = "tidemark.dev/revision";
+
+/// What links a rollout to the rest of its change: the pinned image digest,
+/// the commit in a `tidemark.dev/revision` annotation (pod template first,
+/// then the workload), and an image tag that is a full commit SHA.
+fn workload_revisions(meta: &ObjectMeta, template: Option<&PodTemplateSpec>) -> Vec<String> {
+    let annotated = |meta: Option<&ObjectMeta>| {
+        meta?
+            .annotations
+            .as_ref()?
+            .get(REVISION_ANNOTATION)
+            .and_then(|value| commit_sha(value.trim()))
+    };
+    let annotation =
+        annotated(template.and_then(|t| t.metadata.as_ref())).or_else(|| annotated(Some(meta)));
+    digest(template)
+        .into_iter()
+        .chain(annotation)
+        .chain(tagged_commit(template))
+        .collect()
+}
+
+/// The commit an image tag names, when exactly one commit SHA appears among
+/// the pod's tags. Sidecars with version tags don't count against it.
+fn tagged_commit(template: Option<&PodTemplateSpec>) -> Option<String> {
+    let containers = &template?.spec.as_ref()?.containers;
+    let mut shas = containers
+        .iter()
+        .filter_map(|c| image_tag(c.image.as_deref()?))
+        .filter_map(commit_sha);
+    let first = shas.next()?;
+    shas.all(|sha| sha == first).then_some(first)
+}
+
+/// The tag in `registry:5000/team/app:tag@digest`.
+fn image_tag(image: &str) -> Option<&str> {
+    let image = image.split_once('@').map_or(image, |(name, _)| name);
+    let last = image.rsplit_once('/').map_or(image, |(_, last)| last);
+    last.split_once(':').map(|(_, tag)| tag)
+}
+
 /// The image digest, when exactly one digest pins the pod's containers.
-fn digest(template: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Option<String> {
+fn digest(template: Option<&PodTemplateSpec>) -> Option<String> {
     let containers = &template?.spec.as_ref()?.containers;
     let mut digests = containers.iter().map(|c| {
         c.image
@@ -78,8 +121,8 @@ impl Watched for Deployment {
     fn change_kind(patch: &[Value]) -> Kind {
         workload_kind(patch)
     }
-    fn revision(&self) -> Option<String> {
-        digest(self.spec.as_ref().map(|s| &s.template))
+    fn revisions(&self) -> Vec<String> {
+        workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
     }
 }
 
@@ -90,8 +133,8 @@ impl Watched for StatefulSet {
     fn change_kind(patch: &[Value]) -> Kind {
         workload_kind(patch)
     }
-    fn revision(&self) -> Option<String> {
-        digest(self.spec.as_ref().map(|s| &s.template))
+    fn revisions(&self) -> Vec<String> {
+        workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
     }
 }
 
@@ -102,8 +145,8 @@ impl Watched for DaemonSet {
     fn change_kind(_: &[Value]) -> Kind {
         Kind::Deploy
     }
-    fn revision(&self) -> Option<String> {
-        digest(self.spec.as_ref().map(|s| &s.template))
+    fn revisions(&self) -> Vec<String> {
+        workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
     }
 }
 
@@ -294,9 +337,87 @@ pub(crate) mod tests {
     #[test]
     fn revision_is_the_pinned_image_digest() {
         assert_eq!(
-            deployment("payments@sha256:abc", 1).revision().as_deref(),
-            Some("sha256:abc")
+            deployment("payments@sha256:abc", 1).revisions(),
+            ["sha256:abc"]
         );
-        assert_eq!(deployment("payments:1.43", 1).revision(), None);
+        assert!(deployment("payments:1.43", 1).revisions().is_empty());
+    }
+
+    fn containers(d: &mut Deployment) -> &mut Vec<Container> {
+        &mut d
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .spec
+            .as_mut()
+            .unwrap()
+            .containers
+    }
+
+    const SHA: &str = "279484c09fbe69ededfced8c1bb6e6d24616b468";
+
+    #[test]
+    fn image_tag_that_is_a_commit_sha_links_the_rollout() {
+        let tagged = deployment(&format!("registry:5000/shop/payments:{SHA}"), 1);
+        assert_eq!(tagged.revisions(), [SHA]);
+        let pinned = deployment(&format!("payments:{}@sha256:abc", SHA.to_uppercase()), 1);
+        assert_eq!(pinned.revisions(), ["sha256:abc", SHA]);
+        assert!(
+            deployment("registry:5000/payments", 1)
+                .revisions()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sidecar_tags_dont_hide_the_commit_but_two_commits_do() {
+        let mut both = deployment(&format!("payments:{SHA}"), 1);
+
+        containers(&mut both).push(Container {
+            name: "proxy".into(),
+            image: Some("envoy:v1.31".into()),
+            ..Container::default()
+        });
+        assert_eq!(both.revisions(), [SHA]);
+        let other = SHA.replace('2', "3");
+        containers(&mut both).push(Container {
+            name: "worker".into(),
+            image: Some(format!("worker:{other}")),
+            ..Container::default()
+        });
+        assert!(both.revisions().is_empty());
+    }
+
+    #[test]
+    fn revision_annotation_prefers_the_pod_template() {
+        let annotate = |meta: &mut Option<ObjectMeta>, value: &str| {
+            meta.get_or_insert_with(ObjectMeta::default)
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert("tidemark.dev/revision".into(), value.into());
+        };
+        let mut workload = deployment("payments:1.43", 1);
+        let mut meta = Some(workload.metadata.clone());
+        annotate(&mut meta, SHA);
+        workload.metadata = meta.unwrap();
+        assert_eq!(workload.revisions(), [SHA]);
+
+        let other = SHA.replace('2', "3");
+        annotate(
+            &mut workload.spec.as_mut().unwrap().template.metadata,
+            &other,
+        );
+        assert_eq!(workload.revisions(), [other]);
+
+        annotate(
+            &mut workload.spec.as_mut().unwrap().template.metadata,
+            "main",
+        );
+        assert_eq!(
+            workload.revisions(),
+            [SHA],
+            "a value that isn't a SHA is skipped"
+        );
     }
 }

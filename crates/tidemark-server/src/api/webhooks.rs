@@ -1,0 +1,241 @@
+//! `POST /v1/webhooks/gitlab`: GitLab's webhooks, on the webhook-only listener.
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
+    routing::post,
+};
+use subtle::ConstantTimeEq;
+use tidemark_core::Collector;
+use time::OffsetDateTime;
+
+use super::ApiError;
+use crate::{
+    app::AppState,
+    gitlab::{Gitlab, Hook},
+    store::{IngestError, IngestOutcome},
+};
+
+/// GitLab sends the webhook's secret token in this header.
+const TOKEN_HEADER: &str = "x-gitlab-token";
+const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+
+pub fn routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route("/v1/webhooks/gitlab", post(gitlab))
+        // Checks the secret before the handler reads the body. A route layer,
+        // so any other path is a plain 404.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_gitlab_secret,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+async fn require_gitlab_secret(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let Some(expected) = &state.gitlab_secret else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitLab webhooks are off; start the server with --gitlab-webhook-secret",
+        ));
+    };
+    let presented = request
+        .headers()
+        .get(TOKEN_HEADER)
+        .map(axum::http::HeaderValue::as_bytes)
+        .filter(|token| !token.is_empty());
+    if presented.is_some_and(|token| bool::from(token.ct_eq(expected.as_bytes()))) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong X-Gitlab-Token",
+        ))
+    }
+}
+
+async fn gitlab(
+    State(state): State<AppState>,
+    body: Result<Json<Hook>, JsonRejection>,
+) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
+    let Json(hook) =
+        body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
+    let now = OffsetDateTime::now_utc();
+    let mut changes = Gitlab.collect(hook, now);
+    if changes.is_empty() {
+        return Ok((StatusCode::ACCEPTED, Json(IngestOutcome::default())));
+    }
+    for change in &mut changes {
+        state
+            .redactor
+            .redact(change)
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    }
+    match state.store.ingest(changes, now).await {
+        Ok(outcome) => Ok((StatusCode::ACCEPTED, Json(outcome))),
+        Err(IngestError::Invalid(message)) => Err(ApiError::bad_request(message)),
+        Err(IngestError::Database(err)) => Err(anyhow::Error::from(err).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use tidemark_core::Source;
+
+    use crate::{
+        api::testing::send,
+        app::{AppState, webhook_router},
+        gitlab::tests::{SHA, merge_hook, pipeline_hook},
+        store::tests::{incoming, memory_store, stored_by_ref},
+    };
+
+    async fn state() -> AppState {
+        let mut state = AppState::new(memory_store().await, None);
+        state.gitlab_secret = Some("hook-secret".into());
+        state
+    }
+
+    fn hook(body: &Value, token: Option<&str>) -> Request<Body> {
+        let mut request =
+            Request::post("/v1/webhooks/gitlab").header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header("X-Gitlab-Token", token);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn deliver(state: &AppState, request: Request<Body>) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = webhook_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn refuses_a_missing_or_wrong_secret() {
+        let state = state().await;
+        for token in [None, Some(""), Some("nope")] {
+            let (status, body) = deliver(&state, hook(&merge_hook(), token)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+            assert_eq!(body["error"], "missing or wrong X-Gitlab-Token");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_body_is_never_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let stream = futures_util::stream::poll_fn(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
+        });
+        let request = Request::post("/v1/webhooks/gitlab")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let (status, _) = deliver(&state().await, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "body was read before the secret was checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_off_without_a_secret() {
+        let state = AppState::new(memory_store().await, None);
+        let (status, _) = deliver(&state, hook(&merge_hook(), Some(""))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn webhook_listener_serves_nothing_else() {
+        let state = state().await;
+        for path in ["/v1/changes", "/healthz", "/"] {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let (status, _) = deliver(&state, request).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn main_listener_has_no_webhook_route() {
+        let (status, _) = send(state().await, hook(&merge_hook(), Some("hook-secret"))).await;
+        assert_ne!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn ignored_hooks_are_accepted_without_storing() {
+        let push = json!({"object_kind": "push"});
+        let (status, body) = deliver(&state().await, hook(&push, Some("hook-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body, json!({"accepted": 0, "duplicates": 0}));
+    }
+
+    #[tokio::test]
+    async fn redelivered_hook_is_a_duplicate() {
+        let state = state().await;
+        let (_, first) = deliver(&state, hook(&merge_hook(), Some("hook-secret"))).await;
+        assert_eq!(first, json!({"accepted": 1, "duplicates": 0}));
+        let (_, again) = deliver(&state, hook(&merge_hook(), Some("hook-secret"))).await;
+        assert_eq!(again, json!({"accepted": 0, "duplicates": 1}));
+    }
+
+    #[tokio::test]
+    async fn merge_pipeline_and_rollout_are_one_change() {
+        let state = state().await;
+        deliver(&state, hook(&merge_hook(), Some("hook-secret"))).await;
+        deliver(&state, hook(&pipeline_hook("success"), Some("hook-secret"))).await;
+        let rollout = incoming(
+            Source::Kubernetes,
+            "k8s:prod/Deployment/shop/payments/9",
+            Some(SHA),
+        );
+        state
+            .store
+            .ingest(vec![rollout], time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+
+        let merge = stored_by_ref(
+            &state.store,
+            "gitlab:gitlab.example.com:8443/30/merge_request/16/merge",
+        )
+        .await;
+        let pipeline = stored_by_ref(
+            &state.store,
+            "gitlab:gitlab.example.com:8443/30/pipeline/9113/success",
+        )
+        .await;
+        let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;
+        assert_eq!(merge.change_set_id, pipeline.change_set_id);
+        assert_eq!(merge.change_set_id, rollout.change_set_id);
+        assert_eq!(merge.actor, "ama");
+    }
+}

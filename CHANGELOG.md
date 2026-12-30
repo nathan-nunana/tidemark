@@ -26,3 +26,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - The agent reads Kubernetes audit events from an EKS CloudWatch Logs group or as an audit webhook, and names who made each change it can match exactly. `POST /v1/actors`.
 - Secret changes from the audit log, with name, who and when, never the value.
 - A change can carry several revisions (`revisions` replaces `revision`), and a change that shares revisions with two change sets merges them.
+- GitLab webhooks for merges, finished pipelines and finished deployments at `POST /v1/webhooks/gitlab`, on a webhook-only listener (`--webhook-listen`, `--gitlab-webhook-secret`).
+- The agent links a rollout to its commit through a `tidemark.dev/revision` annotation or an image tag that is a full commit SHA.
+- The `Collector` trait, implemented by the Kubernetes and GitLab collectors.
