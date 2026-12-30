@@ -1,0 +1,83 @@
+# Roadmap
+
+This turns the milestones in the [design doc](design.md#milestones) into phases and slices of work. The design doc decides what Tidemark does. This file decides the order to build it in. Update both when the order or scope changes.
+
+Each phase ends at a gate from the design doc. The next phase starts only once its gate is met. Each slice ends in something you can run, and gets its own task plan in `docs/superpowers/plans/` just before work on it starts.
+
+## Approach
+
+**Build the replay on demo data first.** v0.1 has to prove one thing: that people want to replay changes across AWS, GitLab and Kubernetes. The design doc also requires a built-in demo incident, because a new install has no history. So the first slices build the store, the API and the Replay screen against the demo incident from the product mock, before any real collector exists. That puts the main screen in front of early teams within weeks, and every collector after that only has to produce `ChangeEvent`s.
+
+**Collectors come in order of value to the gate.** Kubernetes comes first, because every team has it. GitLab is next, because it is cheap (webhooks) and gives change sets their commit SHAs. CloudTrail comes last, because it needs AWS setup on the team's side and is the slowest to test.
+
+**Abstractions arrive with their second user.** The `Collector` trait is extracted when GitLab joins Kubernetes, not before. The agent crate is created in the Kubernetes slice. Postgres arrives in v0.3, so all SQL stays portable from the start: plain types, no SQLite-only functions.
+
+**Late data and gaps are part of the model from the first commit.** `observed_at` is stored next to `occurred_at`, timelines sort by `occurred_at`, and anything that arrives late is labelled. Correlation in v0.2 depends on this being right everywhere.
+
+**Security ships inside v0.1, not after it.** The server binds to `127.0.0.1` and has no read authentication until the security slice lands. No v0.1 release goes out before that slice is done.
+
+**Testing:**
+
+- Every slice adds unit tests next to the code.
+- Collectors are tested against recorded payloads: Kubernetes watch events, GitLab webhooks and CloudTrail records.
+- The agent also gets an integration test against a `kind` cluster in CI.
+- Redaction has its own tests with real-looking tokens, which are the design doc's "masking tests in CI".
+- The past incidents that early teams share become replay fixtures. In v0.2 they turn into the ranking test suite.
+
+## Phase 0: Validate (before more code)
+
+These are open questions from the design doc. They decide whether, and how, the rest goes ahead.
+
+- Run changefeed on a non-production cluster for a week and list what it misses. If the list is short, contribute there instead.
+- Agree scope with the KubeNx team, and whether they want to embed Tidemark.
+- Check whether your employer or client allows open-sourcing this work. The repo stays private until this is settled.
+- Find 3 to 5 teams for v0.1. Ask each one for 5 past incidents, and whether they can turn on Kubernetes audit logs.
+- Decide on the final name.
+
+**Gate:** changefeed's gap list justifies a separate project, and at least 3 teams have agreed to run v0.1.
+
+## v0.1: Replay changes
+
+| Slice | What it delivers | Done when |
+| --- | --- | --- |
+| 1. Change store and API | SQLite store with migrations, grouping into change sets on exact IDs, server-side redaction, `POST /v1/events` for agents, `GET /v1/changes` with the design doc's filters, 90-day retention | An event posted twice is stored once, and querying by service and time returns it with its change set |
+| 2. Demo incident and Replay screen | The 30-minute checkout outage from the mock as a fixture loaded by `tidemark --demo`. Replay screen with service map, time slider, play and pause, change and failure markers, and "then and now". Changes screen with change sets and "Outside CI" marks. Web UI embedded in the binary | A new user sees the replay within 5 minutes of `docker run` |
+| 3. Kubernetes agent | `tidemark-agent` crate. Watches workloads, Services, ConfigMaps, HPAs, Nodes and events with kube-rs. Diffs specs, keeps HMAC hashes of ConfigMap values, pushes to the server, resyncs after an outage and marks "found late" and gaps. Optional EKS audit log reader for actors | A rollout on a `kind` cluster shows up in the replay within seconds, with no Secret permission granted |
+| 4. GitLab | Webhooks for merges, pipelines and deployments, checked against the webhook secret. `Collector` trait extracted. Change sets join on commit SHA and pipeline ID | A merge, its pipeline and the rollout it caused show as one change |
+| 5. AWS CloudTrail | SQS consumer, a Terraform module for the EventBridge rule and queue, mapping of write events to kinds, and `LookupEvents` backfill at setup | A security group edit appears within about 5 minutes, with the role that made it |
+| 6. Security | OIDC sign-in, team scopes on clusters, namespaces and AWS accounts, an audit log of reads, and per-source retention. Sources screen with "can name who" and last event | A user scoped to one namespace can't see another's changes |
+| 7. Packaging | Docker image, Helm chart for server and agent, install guide. The install checks for broader permissions and warns | A fresh install on EKS works by following the guide alone |
+
+**Gate:** 3 teams keep v0.1 running for a month.
+
+## v0.2: Explain alerts
+
+- Alert webhooks at `/v1/alerts` for Alertmanager, Grafana and PagerDuty.
+- Ranking with the design doc's scoring rules, weights in a config file, and the rules that fired shown with every result.
+- Re-ranking at 5 and 15 minutes to catch late CloudTrail events.
+- `services.yaml` for service mapping and dependencies.
+- Terraform plan and apply output posted from CI, and the Argo CD collector.
+- Slack summaries and PagerDuty notes.
+- A ranking test suite built from the teams' past incidents.
+
+**Gate:** the real cause ranks in the top 3 in at least 4 of 5 past incidents.
+
+## v0.3: Agents and scale
+
+- MCP server (`tm mcp`, rmcp) with read-only tools: `list_changes`, `get_change`, `changes_before_alert` and `who_changed`. Agent tokens are scoped, and every call goes in the audit log. The Ask an agent screen shows these calls.
+- The `tm` CLI for quick checks.
+- Postgres backend.
+- GitHub and Flux collectors, and Helm values diffs (off by default).
+- Recent-changes panel for KubeNx through the API.
+
+**Gate:** an external security review has passed.
+
+## v1.0: Stable
+
+- Stable API and event schema, with a tested upgrade path between versions.
+- Docs, including a guide to writing a collector.
+- At least 3 maintainers, so that one person burning out doesn't stall the project.
+
+## Dates
+
+There are no dates yet, because they depend on how many hours a week go into the project. Set them after the changefeed trial.
