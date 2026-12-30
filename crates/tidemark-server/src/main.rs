@@ -1,6 +1,8 @@
+mod api;
 mod app;
+mod store;
 
-use std::net::SocketAddr;
+use std::{fmt, net::SocketAddr};
 
 use anyhow::Context;
 use clap::Parser;
@@ -8,12 +10,45 @@ use tracing_subscriber::EnvFilter;
 
 /// Tidemark server: receives change events from agents and webhooks and
 /// serves them to the web UI, the CLI and MCP clients.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(version)]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "TIDEMARK_LISTEN", default_value = "127.0.0.1:7800")]
     listen: SocketAddr,
+
+    /// Database to store changes in.
+    #[arg(
+        long,
+        env = "TIDEMARK_DATABASE_URL",
+        default_value = "sqlite://tidemark.db?mode=rwc"
+    )]
+    database_url: String,
+
+    /// Bearer token agents must send to POST /v1/events. Ingest is off without it.
+    #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
+    ingest_token: Option<String>,
+
+    /// Days to keep changes, counted from when each change happened.
+    #[arg(
+        long,
+        env = "TIDEMARK_RETENTION_DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    retention_days: u16,
+}
+
+// Written by hand so the ingest token never reaches a log line.
+impl fmt::Debug for Args {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Args")
+            .field("listen", &self.listen)
+            .field("database_url", &self.database_url)
+            .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
+            .field("retention_days", &self.retention_days)
+            .finish()
+    }
 }
 
 #[tokio::main]
@@ -24,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    check_listen(args.listen)?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| {
@@ -32,12 +68,53 @@ async fn main() -> anyhow::Result<()> {
                 args.listen
             )
         })?;
-    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), "listening");
-
-    axum::serve(listener, app::router())
-        .with_graceful_shutdown(shutdown_signal())
+    let store = store::Store::connect(&args.database_url)
         .await
-        .context("server stopped unexpectedly")
+        .with_context(|| {
+            format!(
+                "could not open the database at {}; check --database-url or TIDEMARK_DATABASE_URL",
+                args.database_url
+            )
+        })?;
+    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = args.ingest_token.is_some(), "listening");
+
+    tokio::spawn(expire_old_changes(
+        store.clone(),
+        time::Duration::days(args.retention_days.into()),
+    ));
+
+    axum::serve(
+        listener,
+        app::router(app::AppState::new(store, args.ingest_token)),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("server stopped unexpectedly")
+}
+
+/// The read API has no authentication until the security work lands, so the
+/// server must not be reachable from other machines.
+fn check_listen(addr: SocketAddr) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "refusing to listen on {addr}: the read API has no authentication yet, so \
+         Tidemark only listens on a loopback address such as 127.0.0.1"
+    );
+    Ok(())
+}
+
+/// Deletes changes past retention at startup and then every hour.
+async fn expire_old_changes(store: store::Store, retention: time::Duration) {
+    let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
+    loop {
+        every_hour.tick().await;
+        let cutoff = time::OffsetDateTime::now_utc() - retention;
+        match store.delete_older_than(cutoff).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "expired old changes"),
+            Err(err) => tracing::error!(error = format!("{err:#}"), "could not expire old changes"),
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -60,4 +137,37 @@ async fn shutdown_signal() {
         () = terminate => {},
     }
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Args, check_listen};
+
+    #[test]
+    fn args_debug_hides_ingest_token() {
+        let args = Args::parse_from(["tidemark", "--ingest-token", "abc"]);
+        assert!(!format!("{args:?}").contains("abc"), "{args:?}");
+    }
+
+    #[test]
+    fn retention_defaults_to_90_days_and_rejects_zero() {
+        let args = Args::parse_from(["tidemark"]);
+        assert_eq!(args.retention_days, 90);
+        assert!(Args::try_parse_from(["tidemark", "--retention-days", "0"]).is_err());
+    }
+
+    #[test]
+    fn refuses_non_loopback_listen_until_reads_are_authenticated() {
+        for ok in ["127.0.0.1:7800", "[::1]:7800"] {
+            assert!(check_listen(ok.parse().unwrap()).is_ok(), "{ok}");
+        }
+        let err = check_listen("0.0.0.0:7800".parse().unwrap()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "refusing to listen on 0.0.0.0:7800: the read API has no authentication yet, so \
+             Tidemark only listens on a loopback address such as 127.0.0.1"
+        );
+    }
 }

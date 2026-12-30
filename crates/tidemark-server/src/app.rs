@@ -1,5 +1,31 @@
+use std::sync::Arc;
+
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
+use tidemark_core::Redactor;
+
+use crate::{api, store::Store};
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub redactor: Arc<Redactor>,
+    /// Bearer token agents send to `/v1/events`. Ingest is off without one.
+    pub ingest_token: Option<Arc<str>>,
+}
+
+impl AppState {
+    pub fn new(store: Store, ingest_token: Option<String>) -> Self {
+        Self {
+            store,
+            redactor: Arc::new(Redactor::builtin()),
+            // A blank token would let a blank Authorization header through.
+            ingest_token: ingest_token
+                .filter(|token| !token.trim().is_empty())
+                .map(Into::into),
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct Health {
@@ -7,8 +33,11 @@ struct Health {
     version: &'static str,
 }
 
-pub fn router() -> Router {
-    Router::new().route("/healthz", get(healthz))
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(api::routes(&state))
+        .with_state(state)
 }
 
 async fn healthz() -> Json<Health> {
@@ -27,7 +56,8 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_reports_ok_and_version() {
-        let response = router()
+        let state = AppState::new(crate::store::tests::memory_store().await, None);
+        let response = router(state)
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();

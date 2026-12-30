@@ -1,0 +1,791 @@
+//! Change storage on SQLite. The SQL avoids SQLite-only features so the
+//! schema and statements port to Postgres, apart from `?` placeholders,
+//! which Postgres writes as `$1`.
+
+use std::{str::FromStr, time::Duration};
+
+use anyhow::Context;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sqlx::{
+    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+};
+use tidemark_core::{ChangeEvent, IncomingChange, Risk, Source, Target};
+use time::OffsetDateTime;
+use ulid::Ulid;
+
+const MAX_SUMMARY_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+/// A search over stored changes. `since` is inclusive and `until` exclusive;
+/// every other filter is an exact match when set.
+#[derive(Debug, Clone)]
+pub struct ChangeQuery {
+    pub since: OffsetDateTime,
+    pub until: OffsetDateTime,
+    pub source: Option<Source>,
+    pub cluster: Option<String>,
+    pub namespace: Option<String>,
+    pub service: Option<String>,
+    pub aws_account: Option<String>,
+    /// Matches the target's name or its ARN.
+    pub resource: Option<String>,
+    pub actor: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IngestOutcome {
+    pub accepted: usize,
+    pub duplicates: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    /// The batch was rejected as a whole; nothing was stored.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+impl Store {
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        // WAL lets readers run while one ingest writes; the busy timeout makes
+        // a second writer wait its turn instead of failing at once.
+        let options = SqliteConnectOptions::from_str(url)?.busy_timeout(Duration::from_secs(5));
+        // Each connection to an in-memory database is a new empty database,
+        // so keep exactly one open for the life of the pool.
+        let pool = if url == "sqlite::memory:" {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_with(options)
+                .await?
+        } else {
+            SqlitePoolOptions::new()
+                .connect_with(options.journal_mode(SqliteJournalMode::Wal))
+                .await?
+        };
+        sqlx::migrate!().run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Stores a batch in one transaction. A change already stored under the
+    /// same source and `raw_ref` is counted as a duplicate, so agents can
+    /// safely resend after a failure.
+    pub async fn ingest(
+        &self,
+        mut changes: Vec<IncomingChange>,
+        observed_at: OffsetDateTime,
+    ) -> Result<IngestOutcome, IngestError> {
+        for (index, change) in changes.iter_mut().enumerate() {
+            validate(index + 1, change)?;
+            // A blank revision would join every change that carries one.
+            change.revision = change.revision.take().filter(|r| !r.trim().is_empty());
+        }
+
+        // IMMEDIATE takes the write lock up front, so two ingests queue rather
+        // than both reading and then failing when they try to write.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut outcome = IngestOutcome::default();
+        for change in changes {
+            let change_set_id = match &change.revision {
+                Some(revision) => change_set_for(&mut tx, revision).await?,
+                None => Ulid::generate(),
+            };
+            let event =
+                ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
+            if insert(&mut tx, &event).await? {
+                outcome.accepted += 1;
+            } else {
+                outcome.duplicates += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Changes in the window, newest first by when they happened, not by
+    /// when Tidemark heard about them.
+    pub async fn changes(&self, q: &ChangeQuery) -> anyhow::Result<Vec<ChangeEvent>> {
+        let mut sql =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM change_events WHERE occurred_at >= ");
+        sql.push_bind(unix_millis(q.since));
+        sql.push(" AND occurred_at < ");
+        sql.push_bind(unix_millis(q.until));
+        let filters = [
+            ("source", q.source.as_ref().map(wire_name)),
+            ("cluster", q.cluster.clone()),
+            ("namespace", q.namespace.clone()),
+            ("service", q.service.clone()),
+            ("aws_account", q.aws_account.clone()),
+            ("actor", q.actor.clone()),
+        ];
+        for (column, value) in filters {
+            if let Some(value) = value {
+                sql.push(format_args!(" AND {column} = "));
+                sql.push_bind(value);
+            }
+        }
+        if let Some(resource) = &q.resource {
+            sql.push(" AND (name = ");
+            sql.push_bind(resource.clone());
+            sql.push(" OR arn = ");
+            sql.push_bind(resource.clone());
+            sql.push(")");
+        }
+        sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ");
+        sql.push_bind(i64::from(q.limit));
+
+        sql.build()
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(row_to_event)
+            .collect()
+    }
+
+    pub async fn change(&self, id: Ulid) -> anyhow::Result<Option<ChangeEvent>> {
+        sqlx::query("SELECT * FROM change_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(row_to_event)
+            .transpose()
+    }
+
+    /// Deletes changes that happened before `cutoff`, and returns how many.
+    pub async fn delete_older_than(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
+        let result = sqlx::query("DELETE FROM change_events WHERE occurred_at < ?")
+            .bind(unix_millis(cutoff))
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+}
+
+fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
+    let id: String = row.try_get("id")?;
+    let risk: i64 = row.try_get("risk")?;
+    Ok(ChangeEvent {
+        id: Ulid::from_str(&id).with_context(|| format!("stored change id {id} is not a ULID"))?,
+        occurred_at: from_unix_millis(row.try_get("occurred_at")?)?,
+        observed_at: from_unix_millis(row.try_get("observed_at")?)?,
+        source: from_wire_name(row.try_get("source")?)?,
+        kind: from_wire_name(row.try_get("kind")?)?,
+        action: row.try_get("action")?,
+        actor: row.try_get("actor")?,
+        target: Target {
+            cluster: row.try_get("cluster")?,
+            namespace: row.try_get("namespace")?,
+            resource_type: row.try_get("resource_type")?,
+            name: row.try_get("name")?,
+            aws_account: row.try_get("aws_account")?,
+            region: row.try_get("region")?,
+            arn: row.try_get("arn")?,
+        },
+        service: row.try_get("service")?,
+        summary: row.try_get("summary")?,
+        diff: row
+            .try_get::<Option<String>, _>("diff")?
+            .map(|d| serde_json::from_str(&d))
+            .transpose()?,
+        risk: Risk::try_from(u8::try_from(risk)?)?,
+        links: row
+            .try_get::<Option<String>, _>("links")?
+            .map(|l| serde_json::from_str(&l))
+            .transpose()?
+            .unwrap_or_default(),
+        raw_ref: row.try_get("raw_ref")?,
+        revision: row.try_get("revision")?,
+        change_set_id: Ulid::from_str(&row.try_get::<String, _>("change_set_id")?)?,
+    })
+}
+
+fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError> {
+    // raw_ref is half of the duplicate key, so a blank one would drop
+    // every later change from the same source as a "duplicate".
+    if change.raw_ref.trim().is_empty() {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: raw_ref is empty"
+        )));
+    }
+    if change.summary.len() > MAX_SUMMARY_BYTES {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: summary is longer than {MAX_SUMMARY_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The change set for a revision, created on first sight. Change sets are
+/// joined on exact revisions only, never on events that merely look related.
+async fn change_set_for(
+    tx: &mut Transaction<'_, Sqlite>,
+    revision: &str,
+) -> Result<Ulid, IngestError> {
+    sqlx::query(
+        "INSERT INTO change_sets (revision, id) VALUES (?, ?) ON CONFLICT (revision) DO NOTHING",
+    )
+    .bind(revision)
+    .bind(Ulid::generate().to_string())
+    .execute(&mut **tx)
+    .await?;
+    let id: String = sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = ?")
+        .bind(revision)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ulid::from_str(&id).map_err(|e| IngestError::Database(sqlx::Error::Decode(Box::new(e))))
+}
+
+/// Inserts the event and returns `false` if the same source and `raw_ref`
+/// was already stored.
+async fn insert(
+    tx: &mut Transaction<'_, Sqlite>,
+    event: &ChangeEvent,
+) -> Result<bool, sqlx::Error> {
+    let target = &event.target;
+    let result = sqlx::query(
+        "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
+         cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
+         diff, risk, links, raw_ref, revision, change_set_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (source, raw_ref) DO NOTHING",
+    )
+    .bind(event.id.to_string())
+    .bind(unix_millis(event.occurred_at))
+    .bind(unix_millis(event.observed_at))
+    .bind(wire_name(&event.source))
+    .bind(wire_name(&event.kind))
+    .bind(&event.action)
+    .bind(&event.actor)
+    .bind(&target.cluster)
+    .bind(&target.namespace)
+    .bind(&target.resource_type)
+    .bind(&target.name)
+    .bind(&target.aws_account)
+    .bind(&target.region)
+    .bind(&target.arn)
+    .bind(&event.service)
+    .bind(&event.summary)
+    .bind(event.diff.as_ref().map(serde_json::Value::to_string))
+    .bind(i64::from(event.risk.get()))
+    .bind(
+        (!event.links.is_empty())
+            .then(|| serde_json::to_string(&event.links).ok())
+            .flatten(),
+    )
+    .bind(&event.raw_ref)
+    .bind(&event.revision)
+    .bind(event.change_set_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// The serde name of a unit enum variant, such as `cloudtrail`.
+fn wire_name<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => unreachable!("only unit enum variants are stored by wire name"),
+    }
+}
+
+fn from_wire_name<T: DeserializeOwned>(name: String) -> anyhow::Result<T> {
+    serde_json::from_value(serde_json::Value::String(name)).context("stored enum value is unknown")
+}
+
+fn from_unix_millis(millis: i64) -> anyhow::Result<OffsetDateTime> {
+    Ok(OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(millis) * 1_000_000,
+    )?)
+}
+
+fn unix_millis(t: OffsetDateTime) -> i64 {
+    // Incoming times are limited to years 0000 to 9999, well inside i64.
+    i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use serde_json::json;
+    use tidemark_core::{IncomingChange, Source};
+    use time::macros::datetime;
+
+    use super::*;
+
+    pub(crate) fn incoming(
+        source: Source,
+        raw_ref: &str,
+        revision: Option<&str>,
+    ) -> IncomingChange {
+        serde_json::from_value(json!({
+            "occurred_at": "2026-12-30T02:14:07Z",
+            "source": source,
+            "kind": "deploy",
+            "action": "update",
+            "actor": "unknown",
+            "target": {"cluster": "prod-eu-1", "namespace": "shop"},
+            "service": "checkout",
+            "summary": "image web:1.42 → web:1.43",
+            "risk": 40,
+            "raw_ref": raw_ref,
+            "revision": revision,
+        }))
+        .unwrap()
+    }
+
+    pub(crate) async fn memory_store() -> Store {
+        Store::connect("sqlite::memory:").await.unwrap()
+    }
+
+    pub(crate) async fn stored_by_ref(store: &Store, raw_ref: &str) -> ChangeEvent {
+        let row = sqlx::query("SELECT * FROM change_events WHERE raw_ref = ?")
+            .bind(raw_ref)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        row_to_event(&row).unwrap()
+    }
+
+    async fn change_set_ids(store: &Store) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT raw_ref, change_set_id FROM change_events ORDER BY raw_ref")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+    }
+
+    const NOW: OffsetDateTime = datetime!(2026-12-30 02:20:00 UTC);
+
+    #[tokio::test]
+    async fn ingest_is_idempotent_on_source_and_raw_ref() {
+        let store = memory_store().await;
+        let change = incoming(Source::Kubernetes, "k8s:1", None);
+
+        let first = store.ingest(vec![change.clone()], NOW).await.unwrap();
+        let second = store.ingest(vec![change], NOW).await.unwrap();
+
+        assert_eq!(
+            first,
+            IngestOutcome {
+                accepted: 1,
+                duplicates: 0
+            }
+        );
+        assert_eq!(
+            second,
+            IngestOutcome {
+                accepted: 0,
+                duplicates: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn same_raw_ref_from_another_source_is_not_a_duplicate() {
+        let store = memory_store().await;
+        let outcome = store
+            .ingest(
+                vec![
+                    incoming(Source::Kubernetes, "ref-1", None),
+                    incoming(Source::Gitlab, "ref-1", None),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            IngestOutcome {
+                accepted: 2,
+                duplicates: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn same_revision_shares_change_set() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    incoming(Source::Gitlab, "gl:merge", Some("a1b2c3")),
+                    incoming(Source::Kubernetes, "k8s:rollout", Some("a1b2c3")),
+                    incoming(Source::Kubernetes, "k8s:scale", None),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let ids = change_set_ids(&store).await;
+        assert_eq!(ids[0].0, "gl:merge");
+        assert_eq!(ids[1].0, "k8s:rollout");
+        assert_eq!(ids[2].0, "k8s:scale");
+        assert_eq!(ids[0].1, ids[1].1);
+        assert_ne!(ids[0].1, ids[2].1);
+    }
+
+    #[tokio::test]
+    async fn late_event_joins_existing_change_set() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![incoming(Source::Kubernetes, "k8s:rollout", Some("a1b2c3"))],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let mut late = incoming(Source::Gitlab, "gl:merge", Some("a1b2c3"));
+        late.occurred_at = datetime!(2026-12-30 02:05:00 UTC);
+        store
+            .ingest(vec![late], NOW + time::Duration::minutes(10))
+            .await
+            .unwrap();
+
+        let ids = change_set_ids(&store).await;
+        assert_eq!(ids[0].1, ids[1].1);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_stores_nothing() {
+        let store = memory_store().await;
+        let mut too_long = incoming(Source::Kubernetes, "k8s:2", None);
+        too_long.summary = "x".repeat(4097);
+
+        let err = store
+            .ingest(
+                vec![incoming(Source::Kubernetes, "k8s:1", None), too_long],
+                NOW,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, IngestError::Invalid(msg)
+            if msg == "change 2: summary is longer than 4096 bytes"),
+            "{err}"
+        );
+        assert!(change_set_ids(&store).await.is_empty());
+    }
+
+    fn window() -> ChangeQuery {
+        ChangeQuery {
+            since: datetime!(2026-12-30 00:00:00 UTC),
+            until: datetime!(2026-12-31 00:00:00 UTC),
+            source: None,
+            cluster: None,
+            namespace: None,
+            service: None,
+            aws_account: None,
+            resource: None,
+            actor: None,
+            limit: 100,
+        }
+    }
+
+    fn at(mut change: IncomingChange, hour: u8, minute: u8) -> IncomingChange {
+        change.occurred_at = datetime!(2026-12-30 00:00:00 UTC)
+            + time::Duration::hours(hour.into())
+            + time::Duration::minutes(minute.into());
+        change
+    }
+
+    #[tokio::test]
+    async fn filters_by_each_field() {
+        let store = memory_store().await;
+        let base = incoming(Source::Kubernetes, "base", None);
+        let mut by_service = incoming(Source::Kubernetes, "svc", None);
+        by_service.service = Some("payments".into());
+        let mut by_namespace = incoming(Source::Kubernetes, "ns", None);
+        by_namespace.target.namespace = Some("billing".into());
+        let mut by_account = incoming(Source::Cloudtrail, "acct", None);
+        by_account.target.aws_account = Some("123456789012".into());
+        let mut by_actor = incoming(Source::Gitlab, "actor", None);
+        by_actor.actor = "dana".into();
+        let mut by_resource = incoming(Source::Cloudtrail, "res", None);
+        by_resource.target.arn = Some("arn:aws:ec2:eu-west-1:1:security-group/sg-1".into());
+        store
+            .ingest(
+                vec![
+                    base,
+                    by_service,
+                    by_namespace,
+                    by_account,
+                    by_actor,
+                    by_resource,
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let refs =
+            |events: Vec<ChangeEvent>| events.into_iter().map(|e| e.raw_ref).collect::<Vec<_>>();
+        let q = window();
+        let cases = [
+            (
+                ChangeQuery {
+                    service: Some("payments".into()),
+                    ..q.clone()
+                },
+                "svc",
+            ),
+            (
+                ChangeQuery {
+                    namespace: Some("billing".into()),
+                    ..q.clone()
+                },
+                "ns",
+            ),
+            (
+                ChangeQuery {
+                    aws_account: Some("123456789012".into()),
+                    ..q.clone()
+                },
+                "acct",
+            ),
+            (
+                ChangeQuery {
+                    actor: Some("dana".into()),
+                    ..q.clone()
+                },
+                "actor",
+            ),
+            (
+                ChangeQuery {
+                    resource: Some("arn:aws:ec2:eu-west-1:1:security-group/sg-1".into()),
+                    ..q.clone()
+                },
+                "res",
+            ),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                refs(store.changes(&query).await.unwrap()),
+                [expected],
+                "{query:?}"
+            );
+        }
+        let by_source = ChangeQuery {
+            source: Some(Source::Gitlab),
+            ..q.clone()
+        };
+        assert_eq!(refs(store.changes(&by_source).await.unwrap()), ["actor"]);
+        let by_cluster = ChangeQuery {
+            cluster: Some("prod-eu-1".into()),
+            ..q
+        };
+        assert_eq!(store.changes(&by_cluster).await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn changes_sort_by_occurred_at_not_arrival() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![at(incoming(Source::Kubernetes, "newer", None), 2, 0)],
+                NOW,
+            )
+            .await
+            .unwrap();
+        store
+            .ingest(
+                vec![at(
+                    incoming(Source::Cloudtrail, "older-but-late", None),
+                    1,
+                    0,
+                )],
+                NOW + time::Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = store
+            .changes(&window())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["newer", "older-but-late"]);
+    }
+
+    #[tokio::test]
+    async fn respects_time_window_and_limit() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    at(incoming(Source::Kubernetes, "a", None), 1, 0),
+                    at(incoming(Source::Kubernetes, "b", None), 2, 0),
+                    at(incoming(Source::Kubernetes, "c", None), 3, 0),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let until_c = ChangeQuery {
+            until: datetime!(2026-12-30 03:00:00 UTC),
+            ..window()
+        };
+        let refs: Vec<_> = store
+            .changes(&until_c)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["b", "a"]);
+
+        let newest_two = ChangeQuery {
+            limit: 2,
+            ..window()
+        };
+        let refs: Vec<_> = store
+            .changes(&newest_two)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["c", "b"]);
+    }
+
+    #[tokio::test]
+    async fn round_trips_every_field() {
+        let store = memory_store().await;
+        let mut full = incoming(Source::Cloudtrail, "ct:full", Some("rev-9"));
+        full.target.resource_type = Some("security-group".into());
+        full.target.name = Some("sg-1".into());
+        full.target.aws_account = Some("123456789012".into());
+        full.target.region = Some("eu-west-1".into());
+        full.target.arn = Some("arn:aws:ec2:eu-west-1:123456789012:security-group/sg-1".into());
+        full.diff = Some(json!({"ingress": {"removed": [5432]}}));
+        full.links = vec!["https://console.aws.amazon.com/cloudtrail".into()];
+        store.ingest(vec![full.clone()], NOW).await.unwrap();
+
+        let stored = store.changes(&window()).await.unwrap().remove(0);
+        let expected = ChangeEvent::from_incoming(full, stored.id, NOW, stored.change_set_id);
+        assert_eq!(stored, expected);
+        assert_eq!(store.change(stored.id).await.unwrap(), Some(expected));
+        assert_eq!(store.change(Ulid::nil()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_changes_older_than_cutoff() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    at(incoming(Source::Kubernetes, "old", None), 1, 0),
+                    at(incoming(Source::Kubernetes, "new", None), 3, 0),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let deleted = store
+            .delete_older_than(datetime!(2026-12-30 02:00:00 UTC))
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 1);
+        let refs: Vec<_> = store
+            .changes(&window())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["new"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_ingests_on_a_file_database_all_succeed() {
+        let path = std::env::temp_dir().join(format!("tidemark-{}.db", Ulid::generate()));
+        let store = Store::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let store = store.clone();
+            // Pairs share a revision, so both racers try to start its change set.
+            let change = incoming(
+                Source::Kubernetes,
+                &format!("k8s:{i}"),
+                Some(&format!("rev-{}", i / 2)),
+            );
+            tasks.push(tokio::spawn(async move {
+                store.ingest(vec![change], NOW).await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        // The same change from two racers is stored once.
+        let same = incoming(Source::Gitlab, "gl:race", None);
+        let (a, b) = tokio::join!(
+            store.ingest(vec![same.clone()], NOW),
+            store.ingest(vec![same], NOW)
+        );
+        let outcomes = [a.unwrap(), b.unwrap()];
+        assert_eq!(outcomes.iter().map(|o| o.accepted).sum::<usize>(), 1);
+
+        let distinct: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT change_set_id) FROM change_events WHERE revision IS NOT NULL",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(distinct, 20);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_blank_raw_ref() {
+        let store = memory_store().await;
+        let err = store
+            .ingest(vec![incoming(Source::Kubernetes, "  ", None)], NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, IngestError::Invalid(msg) if msg == "change 1: raw_ref is empty"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_revision_never_joins_a_change_set() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    incoming(Source::Kubernetes, "a", Some("")),
+                    incoming(Source::Gitlab, "b", Some(" ")),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let ids = change_set_ids(&store).await;
+        assert_ne!(ids[0].1, ids[1].1);
+        assert_eq!(stored_by_ref(&store, "a").await.revision, None);
+    }
+}

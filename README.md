@@ -12,8 +12,8 @@ Tidemark is in early development and nothing here is ready to run against a real
 
 | Path | What it is |
 | --- | --- |
-| `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into |
-| `crates/tidemark-server` | The server binary, `tidemark`. It serves `/healthz` so far |
+| `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
+| `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
 | `web` | React web UI. It will be embedded in the server binary |
 | `docs` | Design doc and logo |
 
@@ -29,7 +29,26 @@ just web      # UI on localhost:5173, proxying API calls to the server
 just check    # everything CI runs
 ```
 
-Set `TIDEMARK_LISTEN` or pass `--listen` to use another address. Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
+## Server settings
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, until the read API has authentication |
+| `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
+| `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
+
+Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
+
+## API
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /v1/events` | Takes a JSON array of 1 to 1000 changes with `Authorization: Bearer <ingest token>`. Credentials are masked before storage. A change already stored under the same source and `raw_ref` counts as a duplicate, so agents can resend. Answers `202 {"accepted": n, "duplicates": m}` |
+| `GET /v1/changes` | Changes newest first. Filters: `since` (`2h` or RFC 3339, default `2h`), `until`, `source`, `cluster`, `namespace`, `service`, `aws_account`, `resource` (name or ARN), `actor`, `limit` (1 to 1000, default 200) |
+| `GET /v1/changes/{id}` | One change |
+
+Errors are JSON: `{"error": "..."}`.
 
 ## License
 
