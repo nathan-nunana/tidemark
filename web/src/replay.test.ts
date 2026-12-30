@@ -238,3 +238,52 @@ describe('layOut', () => {
     expect(at(place)).toEqual({ x: [1, 0], y: [1, 1], 'from-x': [2, 0], 'from-y': [2, 1] });
   });
 });
+
+describe('replayFromChanges with alerts', () => {
+  const replay = replayFromChanges(
+    [change({ id: 'a', service: 'checkout', occurred_at: '2026-12-30T03:00:00Z' })],
+    ms('2026-12-30T04:00:00Z'),
+    undefined,
+    [],
+    [
+      {
+        name: 'Later',
+        summary: 'Checkout errors above 5%',
+        service: 'checkout',
+        started_at: '2026-12-30T03:40:00Z',
+      },
+      {
+        name: 'OrdersDown',
+        summary: 'Orders is down',
+        service: 'orders',
+        started_at: '2026-12-30T03:10:00Z',
+        ended_at: '2026-12-30T03:30:00Z',
+      },
+      { name: 'Nowhere', summary: 'No service named', started_at: '2026-12-30T03:05:00Z' },
+    ],
+  );
+
+  it('keeps alerts that name a service, oldest first, titled by their summary', () => {
+    expect(replay.alerts).toEqual([
+      {
+        service: 'orders',
+        title: 'Orders is down',
+        fired_at: '2026-12-30T03:10:00Z',
+        resolved_at: '2026-12-30T03:30:00Z',
+      },
+      { service: 'checkout', title: 'Checkout errors above 5%', fired_at: '2026-12-30T03:40:00Z' },
+    ]);
+  });
+
+  it('adds a node for a service only an alert names', () => {
+    expect(replay.services.map((s) => [s.id, s.kind])).toEqual([
+      ['checkout', 'Kubernetes'],
+      ['orders', 'Named in an alert'],
+    ]);
+  });
+
+  it('finds the alert firing at a moment', () => {
+    expect(alertAt(replay, ms('2026-12-30T03:20:00Z'))?.service).toBe('orders');
+    expect(alertAt(replay, ms('2026-12-30T03:35:00Z'))).toBeUndefined();
+  });
+});

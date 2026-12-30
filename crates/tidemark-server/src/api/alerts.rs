@@ -1,0 +1,499 @@
+//! `POST /v1/alerts`, where Alertmanager and Grafana send alerts, and
+//! `GET /v1/alerts`, the alerts firing in a window, for the Replay screen.
+//!
+//! Grafana's webhook sends Alertmanager's format with a few more fields, so
+//! one shape reads both. Only the labels ranking reads are kept.
+
+use std::collections::BTreeMap;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{
+        DefaultBodyLimit, Query, Request, State, rejection::JsonRejection,
+        rejection::QueryRejection,
+    },
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use super::{ApiError, changes::window, ingest::bearer_matches};
+use crate::{
+    app::AppState,
+    auth::{self, Reader},
+    store::Alert,
+    teams::Scope,
+};
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_ALERTS: usize = 1000;
+pub(super) const MAX_NAME_BYTES: usize = 253;
+pub(super) const MAX_SUMMARY_CHARS: usize = 1024;
+const MAX_URL_BYTES: usize = 2048;
+/// Labels that can name the service an alert is about, in order.
+const SERVICE_LABELS: [&str; 3] = ["service", "app_kubernetes_io_name", "app"];
+
+/// `POST /v1/alerts`, which the intake listener serves too.
+pub fn receive_routes(state: &AppState) -> Router<AppState> {
+    Router::new().route("/v1/alerts", receive(state))
+}
+
+/// `GET /v1/alerts` for readers, and `POST` as on the intake listener.
+pub fn routes(state: &AppState) -> Router<AppState> {
+    Router::new().route(
+        "/v1/alerts",
+        get(list)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_reader,
+            ))
+            .merge(receive(state)),
+    )
+}
+
+fn receive(state: &AppState) -> axum::routing::MethodRouter<AppState> {
+    post(record)
+        .layer::<_, std::convert::Infallible>(middleware::from_fn_with_state(
+            state.clone(),
+            require_alert_token,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+async fn require_alert_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let Some(expected) = &state.alert_token else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "alerts are off; start the server with --alert-token",
+        ));
+    };
+    if bearer_matches(request.headers(), expected) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong alert token",
+        ))
+    }
+}
+
+/// An Alertmanager or Grafana webhook notification.
+#[derive(Debug, Deserialize)]
+struct Notification {
+    alerts: Vec<Incoming>,
+    /// Only Grafana sends it.
+    #[serde(rename = "orgId")]
+    org_id: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Incoming {
+    status: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+    #[serde(with = "time::serde::rfc3339")]
+    starts_at: OffsetDateTime,
+    /// Firing alerts carry a zero time or one in the future.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    ends_at: Option<OffsetDateTime>,
+    #[serde(rename = "generatorURL")]
+    generator_url: Option<String>,
+    fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Recorded {
+    stored: u64,
+}
+
+async fn record(
+    State(state): State<AppState>,
+    body: Result<Json<Notification>, JsonRejection>,
+) -> Result<(StatusCode, Json<Recorded>), ApiError> {
+    let Json(notification) =
+        body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
+    if notification.alerts.is_empty() || notification.alerts.len() > MAX_ALERTS {
+        return Err(ApiError::bad_request(format!(
+            "a notification holds 1 to {MAX_ALERTS} alerts, got {}",
+            notification.alerts.len()
+        )));
+    }
+    let source = if notification.org_id.is_some() {
+        "grafana"
+    } else {
+        "alertmanager"
+    };
+    let alerts = notification
+        .alerts
+        .into_iter()
+        .enumerate()
+        .map(|(index, incoming)| {
+            alert(&state, source, incoming)
+                .map_err(|err| ApiError::bad_request(format!("alert {}: {err}", index + 1)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored = state.store.record_alerts(&alerts).await?;
+    Ok((StatusCode::ACCEPTED, Json(Recorded { stored })))
+}
+
+/// The stored form of an alert: names masked as a change's target is, free
+/// text masked and cut, and every other label dropped.
+fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, String> {
+    if incoming.fingerprint.is_empty() || incoming.fingerprint.len() > 64 {
+        return Err("fingerprint must be 1 to 64 bytes".into());
+    }
+    if incoming.status != "firing" && incoming.status != "resolved" {
+        return Err(format!(
+            "status must be firing or resolved, not {:?}",
+            incoming.status
+        ));
+    }
+    let name_of = |value: &String| -> Result<String, String> {
+        if value.trim().is_empty() || value.len() > MAX_NAME_BYTES {
+            return Err(format!("labels must be 1 to {MAX_NAME_BYTES} bytes"));
+        }
+        Ok(state.redactor.redact_identifier(value).into_owned())
+    };
+    let label = |key: &str| incoming.labels.get(key).map(name_of).transpose();
+    let name = label("alertname")?.unwrap_or_else(|| "Unnamed alert".to_owned());
+    let summary = ["summary", "description"]
+        .iter()
+        .find_map(|key| incoming.annotations.get(*key))
+        .filter(|text| !text.trim().is_empty())
+        .map_or_else(
+            || name.clone(),
+            |text| masked_text(state, text, MAX_SUMMARY_CHARS),
+        );
+    let service = SERVICE_LABELS
+        .iter()
+        .find_map(|key| incoming.labels.get(*key))
+        .map(name_of)
+        .transpose()?;
+    // A start dated ahead counts from now, so retention still reaches it.
+    let started_at = incoming.starts_at.min(OffsetDateTime::now_utc());
+    let url = web_address(state, incoming.generator_url);
+    Ok(Alert {
+        source: source.to_owned(),
+        fingerprint: incoming.fingerprint,
+        severity: label("severity")?,
+        cluster: label("cluster")?,
+        namespace: label("namespace")?,
+        aws_account: label("aws_account")?,
+        service,
+        url,
+        name,
+        summary,
+        ended_at: (incoming.status == "resolved")
+            .then_some(incoming.ends_at)
+            .flatten()
+            .map(|ended| ended.max(started_at)),
+        started_at,
+    })
+}
+
+/// Free text with credentials masked, trimmed and cut to `max` characters.
+pub(super) fn masked_text(state: &AppState, text: &str, max: usize) -> String {
+    state
+        .redactor
+        .redact_str(text.trim())
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// A link back to the alerting tool. The page links to it, so only web
+/// addresses are kept.
+pub(super) fn web_address(state: &AppState, url: Option<String>) -> Option<String> {
+    url.filter(|url| {
+        url.len() <= MAX_URL_BYTES && (url.starts_with("https://") || url.starts_with("http://"))
+    })
+    .map(|url| state.redactor.redact_str(&url).into_owned())
+}
+
+#[derive(Debug, Deserialize)]
+struct ListParams {
+    since: Option<String>,
+    until: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Listed {
+    source: String,
+    name: String,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aws_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Serialize)]
+struct AlertList {
+    alerts: Vec<Listed>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+    params: Result<Query<ListParams>, QueryRejection>,
+) -> Result<Json<AlertList>, ApiError> {
+    let Query(params) = params.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let (since, until) = window(
+        params.since.as_deref(),
+        params.until.as_deref(),
+        OffsetDateTime::now_utc(),
+    )?;
+    let scope = reader.scope();
+    let alerts = state
+        .store
+        .alerts_between(since, until)
+        .await?
+        .into_iter()
+        .filter(|alert| visible(scope, alert))
+        .map(|alert| Listed {
+            source: alert.source,
+            name: alert.name,
+            summary: alert.summary,
+            severity: alert.severity,
+            cluster: alert.cluster,
+            namespace: alert.namespace,
+            service: alert.service,
+            aws_account: alert.aws_account,
+            url: alert.url,
+            started_at: alert.started_at,
+            ended_at: alert.ended_at,
+        })
+        .collect();
+    Ok(Json(AlertList { alerts }))
+}
+
+/// Whether the reader's teams cover an alert, by its cluster and namespace
+/// or its AWS account. An alert with neither is for those who see all.
+fn visible(scope: &Scope, alert: &Alert) -> bool {
+    match (&alert.cluster, &alert.namespace, &alert.aws_account) {
+        _ if matches!(scope, Scope::All) => true,
+        (Some(cluster), Some(namespace), _) => scope.sees_namespace(cluster, namespace),
+        (Some(cluster), None, _) => scope.sees_whole_cluster(cluster),
+        (None, _, Some(account)) => scope.sees_aws_account(account),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        api::testing::send,
+        auth::tests::{offline, session_cookie},
+        store::tests::memory_store,
+        teams::Teams,
+    };
+
+    async fn state() -> AppState {
+        let mut state = AppState::new(memory_store().await, Some("dev".into()));
+        state.alert_token = Some("alerts".into());
+        state
+    }
+
+    fn incoming(status: &str, labels: &Value) -> Value {
+        json!({
+            "status": status,
+            "labels": labels,
+            "annotations": {"summary": "Orders is failing its health check"},
+            "startsAt": "2026-12-30T10:00:00Z",
+            "endsAt": if status == "resolved" { "2026-12-30T10:20:00Z" } else { "0001-01-01T00:00:00Z" },
+            "generatorURL": "http://prometheus:9090/graph?g0.expr=up",
+            "fingerprint": "c0ffee",
+        })
+    }
+
+    fn post(token: Option<&str>, body: &Value) -> Request<Body> {
+        let mut request =
+            Request::post("/v1/alerts").header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn listed(state: AppState, cookie: Option<String>) -> Vec<Value> {
+        let mut request =
+            Request::get("/v1/alerts?since=2026-12-30T00:00:00Z&until=2026-12-31T00:00:00Z");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let (status, body) = send(state, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["alerts"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn alertmanager_fires_then_resolves_one_alert() {
+        let state = state().await;
+        let labels = json!({"alertname": "OrdersDown", "severity": "critical",
+            "cluster": "prod", "namespace": "shop", "app_kubernetes_io_name": "orders"});
+        let firing = json!({"version": "4", "status": "firing",
+            "alerts": [incoming("firing", &labels)]});
+        let (status, body) = send(state.clone(), post(Some("alerts"), &firing)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["stored"], 1);
+        send(state.clone(), post(Some("alerts"), &firing)).await;
+
+        let alerts = listed(state.clone(), None).await;
+        assert_eq!(alerts.len(), 1, "a repeat is stored once");
+        assert_eq!(alerts[0]["source"], "alertmanager");
+        assert_eq!(alerts[0]["name"], "OrdersDown");
+        assert_eq!(alerts[0]["service"], "orders");
+        assert_eq!(alerts[0]["severity"], "critical");
+        assert!(
+            alerts[0].get("ended_at").is_none(),
+            "a zero endsAt is still firing"
+        );
+        assert!(alerts[0].get("fingerprint").is_none());
+
+        let resolved = json!({"status": "resolved", "alerts": [incoming("resolved", &labels)]});
+        send(state.clone(), post(Some("alerts"), &resolved)).await;
+        let alerts = listed(state, None).await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["ended_at"], "2026-12-30T10:20:00Z");
+    }
+
+    #[tokio::test]
+    async fn grafana_is_told_apart_and_text_is_masked() {
+        let state = state().await;
+        let mut alert = incoming(
+            "firing",
+            &json!({"alertname": "Latency", "service": "glpat-abcdefghijklmnopqrst"}),
+        );
+        alert["annotations"] = json!({"description": "token glpat-abcdefghijklmnopqrst leaked"});
+        alert["generatorURL"] = json!("javascript:alert(1)");
+        let notification = json!({"orgId": 1, "title": "[FIRING:1]", "alerts": [alert]});
+        let (status, body) = send(state.clone(), post(Some("alerts"), &notification)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let alerts = listed(state, None).await;
+        assert_eq!(alerts[0]["source"], "grafana");
+        let text = alerts[0].to_string();
+        assert!(!text.contains("glpat-abcdefghij"), "{text}");
+        assert!(
+            alerts[0].get("url").is_none(),
+            "only web addresses are linked"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_alert_token_is_required_and_bad_alerts_are_refused() {
+        let body = json!({"alerts": [incoming("firing", &json!({"alertname": "A"}))]});
+        let off = AppState::new(memory_store().await, Some("dev".into()));
+        assert_eq!(
+            send(off, post(Some("dev"), &body)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let state = state().await;
+        assert_eq!(
+            send(state.clone(), post(None, &body)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(state.clone(), post(Some("dev"), &body)).await.0,
+            StatusCode::UNAUTHORIZED,
+            "the ingest token is not the alert token"
+        );
+        let empty = json!({"alerts": []});
+        assert_eq!(
+            send(state.clone(), post(Some("alerts"), &empty)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut odd = incoming("pending", &json!({}));
+        let (status, _) = send(
+            state.clone(),
+            post(Some("alerts"), &json!({"alerts": [odd.clone()]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        odd["status"] = json!("firing");
+        odd["fingerprint"] = json!("");
+        let (status, _) = send(
+            state.clone(),
+            post(Some("alerts"), &json!({"alerts": [odd]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn alerts_follow_the_readers_teams() {
+        let mut state = state().await;
+        let teams: Teams = serde_norway::from_str(
+            "teams:\n  - {name: payments, groups: [payments-eng], clusters: {prod: [payments]}, aws_accounts: ['111122223333']}\n",
+        )
+        .unwrap();
+        state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
+        let cases = [
+            ("Mine", json!({"cluster": "prod", "namespace": "payments"})),
+            (
+                "OtherNamespace",
+                json!({"cluster": "prod", "namespace": "search"}),
+            ),
+            ("WholeCluster", json!({"cluster": "prod"})),
+            ("MyAccount", json!({"aws_account": "111122223333"})),
+            ("OtherAccount", json!({"aws_account": "999999999999"})),
+            ("Nowhere", json!({})),
+        ];
+        let alerts: Vec<Value> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (name, labels))| {
+                let mut labels = labels.clone();
+                labels["alertname"] = json!(name);
+                let mut alert = incoming("firing", &labels);
+                alert["fingerprint"] = json!(format!("f{i}"));
+                alert
+            })
+            .collect();
+        send(
+            state.clone(),
+            post(Some("alerts"), &json!({"alerts": alerts})),
+        )
+        .await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let seen: Vec<String> = listed(state, Some(cookie))
+            .await
+            .iter()
+            .map(|a| a["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(seen, ["Mine", "MyAccount"]);
+    }
+}

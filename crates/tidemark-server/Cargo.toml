@@ -20,6 +20,7 @@ aws-sdk-cloudtrail.workspace = true
 aws-sdk-sqs.workspace = true
 axum.workspace = true
 clap.workspace = true
+hmac.workspace = true
 openidconnect.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true

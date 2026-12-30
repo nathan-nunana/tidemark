@@ -240,6 +240,21 @@ impl Scope {
         }
     }
 
+    /// Whether the scope covers a whole cluster, as cluster-wide objects need.
+    pub fn sees_whole_cluster(&self, cluster: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Limited(grants) => matches!(grants.clusters.get(cluster), Some(None)),
+        }
+    }
+
+    pub fn sees_aws_account(&self, account: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Limited(grants) => grants.aws_accounts.contains(account),
+        }
+    }
+
     /// Whether the scope names a cluster, so its agent's gaps may be shown.
     pub fn sees_cluster(&self, cluster: &str) -> bool {
         match self {

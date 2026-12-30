@@ -46,6 +46,17 @@ gitlab:
   existingSecret: ""
   key: webhook-secret
 
+# Alertmanager and Grafana webhooks. Secret holding the bearer token they
+# send to /v1/alerts.
+alerts:
+  existingSecret: ""
+  key: token
+
+# PagerDuty webhooks. Secret holding the subscription's signing secret.
+pagerduty:
+  existingSecret: ""
+  key: webhook-secret
+
 cloudtrail:
   # The SQS queue the Terraform module in deploy/terraform/cloudtrail creates.
   queueUrl: ""
@@ -61,7 +72,7 @@ service:
   type: ClusterIP
   # UI and read API; only in the Service when OIDC is on.
   port: 7800
-  # Agents and GitLab webhooks.
+  # Agents, GitLab and PagerDuty webhooks, and alerts.
   intakePort: 7801
 
 resources: {}

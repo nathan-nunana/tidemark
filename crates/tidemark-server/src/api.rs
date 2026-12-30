@@ -1,11 +1,13 @@
 //! The `/v1` HTTP API. Errors are JSON: `{"error": "..."}`.
 
 mod agents;
+mod alerts;
 mod audit;
 mod changes;
 mod demo;
 mod health;
 mod ingest;
+mod pagerduty;
 mod services;
 mod sources;
 mod webhooks;
@@ -32,6 +34,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(audit::routes(state))
         .merge(sources::routes(state))
         .merge(services::routes(state))
+        .merge(alerts::routes(state))
         .merge(demo::routes())
 }
 
@@ -42,6 +45,8 @@ pub fn intake_routes(state: &AppState) -> Router<AppState> {
         .merge(ingest::routes(state))
         .merge(agents::heartbeat_routes(state))
         .merge(health::report_routes(state))
+        .merge(alerts::receive_routes(state))
+        .merge(pagerduty::routes())
         .merge(webhooks::routes(state))
 }
 
@@ -118,10 +123,22 @@ pub(crate) mod testing {
     use serde_json::Value;
     use tower::ServiceExt;
 
-    use crate::app::{AppState, router};
+    use crate::app::{AppState, intake_router, router};
 
     pub(crate) async fn send(state: AppState, request: Request<Body>) -> (StatusCode, Value) {
-        let response = router(state).oneshot(request).await.unwrap();
+        respond(router(state), request).await
+    }
+
+    /// As `send`, on the intake listener.
+    pub(crate) async fn send_intake(
+        state: AppState,
+        request: Request<Body>,
+    ) -> (StatusCode, Value) {
+        respond(intake_router(state), request).await
+    }
+
+    async fn respond(router: axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = router.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

@@ -4122,6 +4122,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "hmac",
  "openidconnect",
  "reqwest",
  "rust-embed",

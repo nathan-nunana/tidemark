@@ -55,6 +55,20 @@ const workloadFields = {
   text: z.string(),
 };
 
+const alertListSchema = z.object({
+  alerts: z.array(
+    z.object({
+      name: z.string(),
+      summary: z.string(),
+      service: z.string().optional(),
+      started_at: iso,
+      ended_at: iso.optional(),
+    }),
+  ),
+});
+
+export type RecordedAlert = z.infer<typeof alertListSchema>['alerts'][number];
+
 const healthListSchema = z.object({
   spans: z.array(
     z.object({
@@ -186,31 +200,44 @@ async function fetchLinks(init: RequestInit): Promise<ServiceLink[]> {
   return linkListSchema.parse(await response.json()).links;
 }
 
+/** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
+async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
+  const response = await fetch('/v1/alerts?since=2h', init);
+  if (!response.ok) return [];
+  return alertListSchema.parse(await response.json()).alerts;
+}
+
 /**
- * The last 2 hours as recorded: changes, workload health from agents, and
- * the links the services file names.
+ * The last 2 hours as recorded: changes, workload health from agents, alerts,
+ * and the links the services file names.
  */
 async function recorded(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps, health, links] = await Promise.all([
+  const [response, gaps, health, links, alerts] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
     fetchHealth(init),
     fetchLinks(init),
+    fetchAlerts(init),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
   }
   const { changes } = changeListSchema.parse(await response.json());
-  if (changes.length === 0 && health.workloads.length === 0 && health.spans.length === 0) {
+  if (
+    changes.length === 0 &&
+    health.workloads.length === 0 &&
+    health.spans.length === 0 &&
+    alerts.length === 0
+  ) {
     return {
       state: 'unavailable',
       reason:
-        'No changes in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
+        'No changes or alerts in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
     };
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now(), health, links),
+    replay: replayFromChanges(changes, Date.now(), health, links, alerts),
     changes,
     gaps,
     health: health.workloads.length > 0 || health.spans.length > 0,
@@ -284,18 +311,20 @@ const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform
  * for each target when a change names no service, and for each workload an
  * agent reported health for. Workloads are named by service, as changes are.
  * Each link the services file names joins two nodes, adding any it names
- * that nothing else did. It has no alerts, because nothing records those yet.
+ * that nothing else did. An alert that names a service gets a node too; one
+ * that names none isn't drawn.
  */
 export function replayFromChanges(
   changes: readonly Change[],
   now: number,
   health: HealthList = noHealth,
   links: readonly ServiceLink[] = [],
+  alerts: readonly RecordedAlert[] = [],
 ): Replay {
   const nodes = new Map<
     string,
     // No source: only the services file names it.
-    { service?: string; resource?: string; source?: Change['source']; count: number }
+    { service?: string; resource?: string; source?: Change['source'] | 'alert'; count: number }
   >();
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
     const id = change.service ?? change.target?.name;
@@ -313,6 +342,13 @@ export function replayFromChanges(
     if (!nodes.has(workload.service))
       nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
   }
+  const placed = alerts.flatMap((alert) =>
+    alert.service === undefined ? [] : [{ ...alert, service: alert.service }],
+  );
+  for (const alert of placed) {
+    if (!nodes.has(alert.service))
+      nodes.set(alert.service, { service: alert.service, source: 'alert', count: 0 });
+  }
   for (const id of links.flatMap((link) => [link.from, link.to])) {
     if (!nodes.has(id)) nodes.set(id, { service: id, count: 0 });
   }
@@ -326,7 +362,9 @@ export function replayFromChanges(
   // service depends on, then the service.
   const flow = links.map((link): [string, string] => [link.to, link.from]);
   const outside = new Set(
-    [...nodes].filter(([, node]) => node.source && OUTSIDE.has(node.source)).map(([id]) => id),
+    [...nodes]
+      .filter(([, node]) => node.source && node.source !== 'alert' && OUTSIDE.has(node.source))
+      .map(([id]) => id),
   );
   const place = layOut([...nodes.keys()], outside, flow);
   const services = [...nodes.entries()].map(([id, node]): MapService => {
@@ -334,7 +372,12 @@ export function replayFromChanges(
     return {
       id,
       name: id,
-      kind: node.source ? sourceLabels[node.source] : 'Named in the services file',
+      kind:
+        node.source === 'alert'
+          ? 'Named in an alert'
+          : node.source
+            ? sourceLabels[node.source]
+            : 'Named in the services file',
       column,
       row,
       ...(node.service === undefined ? {} : { service: node.service }),
@@ -349,7 +392,12 @@ export function replayFromChanges(
               : `${String(node.count)} changes`,
         ]
           .filter((part) => part !== undefined)
-          .join(' · ') || (node.source ? 'No problems reported' : 'Nothing recorded'),
+          .join(' · ') ||
+        (node.source === 'alert'
+          ? 'Named in an alert'
+          : node.source
+            ? 'No problems reported'
+            : 'Nothing recorded'),
     };
   });
   return {
@@ -364,7 +412,14 @@ export function replayFromChanges(
       status: span.status,
       text: span.text,
     })),
-    alerts: [],
+    alerts: placed
+      .sort((a, b) => ms(a.started_at) - ms(b.started_at))
+      .map((alert) => ({
+        service: alert.service,
+        title: alert.summary,
+        fired_at: alert.started_at,
+        ...(alert.ended_at === undefined ? {} : { resolved_at: alert.ended_at }),
+      })),
   };
 }
 

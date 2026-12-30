@@ -49,8 +49,10 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
-| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
+| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
+| `--alert-token` | `TIDEMARK_ALERT_TOKEN` | None. The bearer token Alertmanager and Grafana send to `POST /v1/alerts`. Without it, alerts answer 503 |
+| `--pagerduty-webhook-secret` | `TIDEMARK_PAGERDUTY_WEBHOOK_SECRET` | None. The secret PagerDuty signs its webhooks with. Needs `--intake-listen`; without it, PagerDuty webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
 | `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map. See `deploy/services.example.yaml`. Read at startup |
@@ -130,6 +132,9 @@ The agent also reports each workload's health from its ready, desired and update
 | `POST /v1/health-reports` | Agents send 1 to 1000 `{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "at"}` with the ingest token when a workload's health moves. `status` is `healthy`, `affected`, `failing` or `gone`. Credentials in `text` are masked, and a report that repeats the latest is skipped. Answers `202 {"stored": n}` |
 | `GET /v1/health-spans` | Workload health overlapping `since` and `until` (as for changes): `{"spans": [{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "from", "to"}], "workloads": [{..., "status", "text", "since"}]}`. `to` is left out while a span is current. `workloads` is each workload's state now. Scoped to the reader's namespaces |
 | `GET /v1/service-links` | What the services file says each service depends on: `{"links": [{"from", "to"}]}`, sorted. Empty without `--services-file`. Every reader whose teams cover anything sees the whole file; someone in no team sees no links |
+| `POST /v1/alerts` | Alertmanager's or Grafana's webhook, with `Authorization: Bearer <alert token>`. 1 to 1000 alerts. Keeps each alert's name, summary, severity, cluster, namespace, service, AWS account, generator URL, start and end, with credentials masked. A repeat is stored once. Answers `202 {"stored": n}` |
+| `POST /v1/alerts/pagerduty` | PagerDuty's V3 webhook, signed in `X-PagerDuty-Signature`. Intake listener only. An incident that triggers, resolves or reopens is stored as an alert; other events answer `202 {"stored": 0}` |
+| `GET /v1/alerts` | Alerts firing between `since` and `until` (as for changes): `{"alerts": [{"source", "name", "summary", "severity", "cluster", "namespace", "service", "aws_account", "url", "started_at", "ended_at"}]}`, oldest first. Labels an alert lacks are left out, and so is `ended_at` while it fires. Scoped to the reader's teams |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 
