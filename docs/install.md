@@ -1,0 +1,249 @@
+# Install Tidemark on EKS
+
+This guide installs the Tidemark server and an agent on one EKS cluster, then connects CloudTrail, GitLab and sign-in. A last section adds a second cluster. Each step ends with a way to check it worked, so stop at the first one that doesn't.
+
+By the end you have:
+
+- the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume;
+- an agent that watches the cluster and names who made each change from the EKS audit log;
+- AWS write calls from CloudTrail, and GitLab merges, pipelines and deployments;
+- sign-in through your OIDC provider, with each team seeing only its own clusters, namespaces, accounts and projects.
+
+The examples use the cluster `prod-eu-1` in account `111122223333`, region `eu-west-1`, and the hostnames `tidemark.example.com` and `intake.tidemark.example.com`. Replace them with your own.
+
+## Before you start
+
+You need:
+
+- `kubectl` pointed at the cluster, with rights to create namespaces, ClusterRoles and Secrets;
+- Helm 3.8 or later, the AWS CLI, `eksctl`, Terraform 1.5 or later, and `openssl`;
+- an IAM OIDC provider for the cluster, so pods can take IAM roles (`eksctl utils associate-iam-oidc-provider --cluster prod-eu-1 --approve`);
+- the [AWS Load Balancer Controller](https://kubernetes-sigs.github.io/aws-load-balancer-controller/) and an ACM certificate for both hostnames, for the sign-in step;
+- a default StorageClass, such as `gp3` from the EBS CSI driver.
+
+The charts are in this repository, not in a chart repository, so check out the release you install:
+
+```bash
+git clone --branch v0.1.0 https://github.com/nathan-nunana/tidemark.git
+cd tidemark
+export TIDEMARK_VERSION=0.1.0
+```
+
+Each `vX.Y.Z` tag publishes `ghcr.io/nathan-nunana/tidemark:X.Y.Z` and `ghcr.io/nathan-nunana/tidemark-agent:X.Y.Z`. While the repository is private, so are the images. In that case, build both from the checkout and push them to ECR in the cluster's account, where the nodes can pull them:
+
+```bash
+export REGISTRY=111122223333.dkr.ecr.eu-west-1.amazonaws.com
+aws ecr create-repository --repository-name tidemark
+aws ecr create-repository --repository-name tidemark-agent
+aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+docker build --platform linux/amd64 --target server -t "$REGISTRY/tidemark:$TIDEMARK_VERSION" --push .
+docker build --platform linux/amd64 --target agent -t "$REGISTRY/tidemark-agent:$TIDEMARK_VERSION" --push .
+```
+
+Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` and `image.tag` on every install; with the public images, use `ghcr.io/nathan-nunana` as `REGISTRY`.
+
+## 1. Secrets
+
+The agents prove who they are to the server with an ingest token, and hash ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values:
+
+```bash
+kubectl create namespace tidemark
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$(openssl rand -hex 32)"
+kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+```
+
+Keep the HMAC key the same for as long as the agent runs. A new key makes every ConfigMap look changed once.
+
+## 2. The server
+
+```bash
+helm install tidemark deploy/helm/tidemark -n tidemark --wait \
+  --set image.repository="$REGISTRY/tidemark",image.tag="$TIDEMARK_VERSION" \
+  --set ingestToken.existingSecret=tidemark-ingest
+```
+
+The server runs as one pod. Without sign-in it serves the UI on the pod's loopback address only, because anyone who reaches it reads every change. Agents and webhooks reach it on the intake port, 7801, which takes changes and serves nothing that reads.
+
+Check it: open the UI through a port-forward and browse to http://localhost:7800. The Changes screen is empty.
+
+```bash
+kubectl -n tidemark port-forward statefulset/tidemark 7800
+```
+
+## 3. The agent and the audit log
+
+The agent reads the audit log from CloudWatch Logs to name who made each change. EKS writes its audit log nowhere else. Turn it on, which costs CloudWatch ingestion and storage for the log:
+
+```bash
+aws eks update-cluster-config --name prod-eu-1 \
+  --logging '{"clusterLogging":[{"types":["audit"],"enabled":true}]}'
+```
+
+Give the agent's service account a role that may read that one log group:
+
+```bash
+cat > agent-logs.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "logs:FilterLogEvents",
+    "Resource": "arn:aws:logs:eu-west-1:111122223333:log-group:/aws/eks/prod-eu-1/cluster:*"
+  }]
+}
+EOF
+aws iam create-policy --policy-name tidemark-agent-prod-eu-1 --policy-document file://agent-logs.json
+eksctl create iamserviceaccount --cluster prod-eu-1 --namespace tidemark --name tidemark-agent \
+  --role-name tidemark-agent-prod-eu-1 --role-only --approve \
+  --attach-policy-arn arn:aws:iam::111122223333:policy/tidemark-agent-prod-eu-1
+```
+
+`--role-only` creates the role and leaves the service account to the chart. Install the agent:
+
+```bash
+helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
+  --set image.repository="$REGISTRY/tidemark-agent",image.tag="$TIDEMARK_VERSION" \
+  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
+  --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
+  --set auditLogGroup=/aws/eks/prod-eu-1/cluster \
+  --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
+```
+
+The chart gives the agent get, list and watch on the seven types it watches, and nothing else: no Secrets, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
+
+Check it: on the Sources screen, `Kubernetes prod-eu-1` says **Yes** under "Names who", with "Audit log from CloudWatch Logs", and no warning. Then make a change and find it on the Changes screen with your IAM identity as the actor, usually within a minute:
+
+```bash
+kubectl -n default create deployment tidemark-check --image=registry.k8s.io/pause:3.10
+kubectl -n default scale deployment tidemark-check --replicas=2
+kubectl -n default delete deployment tidemark-check
+```
+
+The audit log reaches CloudWatch a little after the change, so the actor can show `unknown` for a few seconds before it fills in.
+
+## 4. CloudTrail
+
+The server reads AWS write calls from an SQS queue that an EventBridge rule fills. The account needs a CloudTrail trail that is logging, because EventBridge only sees API calls while one is. Copy [`deploy/terraform/cloudtrail/example`](../deploy/terraform/cloudtrail/example/main.tf), set the home region to the cluster's region, add a `forward` module for every other region you use (include us-east-1, where IAM calls arrive), and apply it:
+
+```bash
+terraform init && terraform apply
+aws iam create-policy --policy-name tidemark-cloudtrail \
+  --policy-document "$(terraform output -raw reader_policy_json)"
+eksctl create iamserviceaccount --cluster prod-eu-1 --namespace tidemark --name tidemark \
+  --role-name tidemark-server --role-only --approve \
+  --attach-policy-arn arn:aws:iam::111122223333:policy/tidemark-cloudtrail
+```
+
+The policy allows receive and delete on that queue and nothing else. The server takes its region from the pod, which IRSA sets to the cluster's region, so keep the queue there. Give the server the queue and the role:
+
+```bash
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set cloudtrail.queueUrl="$(terraform output -raw queue_url)" \
+  --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-server
+```
+
+To load the last 90 days of history at startup as well, add `cloudtrail:LookupEvents` from the module's `backfill_policy_json` output to the role, and set `cloudtrail.backfillRegions={eu-west-1,us-east-1}`.
+
+Check it: tag any resource, such as `aws s3api put-bucket-tagging`, and the call shows up on the Changes screen within a minute with your ARN as the actor. The Sources screen lists the account.
+
+## 5. Sign-in and teams
+
+Register Tidemark with your OIDC provider as a web application with the redirect URI `https://tidemark.example.com/auth/callback`, and ask it for the `groups` claim. Okta and Dex send groups only when the `groups` scope is asked for.
+
+Write a teams file that maps your groups to what they may read, starting from [`deploy/teams.example.yaml`](../deploy/teams.example.yaml). Cluster names are the agents' `cluster` values. Anyone in no team sees nothing, and `admins` see everything, including the read audit log.
+
+```bash
+kubectl -n tidemark create secret generic tidemark-oidc --from-literal=client-secret='<client secret>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set oidc.enabled=true,oidc.issuer=https://login.example.com/,oidc.clientId=tidemark \
+  --set oidc.existingSecret=tidemark-oidc,oidc.publicUrl=https://tidemark.example.com/ \
+  --set oidc.scopes='openid\,email\,profile\,groups' \
+  --set-file oidc.teams=teams.yaml
+```
+
+With sign-in on, the server listens on all addresses and the Service gains an `http` port. Put the UI behind TLS with an Ingress. This one also exposes the intake on its own hostname, for other clusters and for GitLab:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tidemark
+  namespace: tidemark
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:eu-west-1:111122223333:certificate/<id>
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/healthcheck-port: "7801"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: tidemark.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: tidemark, port: { name: http } }
+    - host: intake.tidemark.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: tidemark, port: { name: intake } }
+```
+
+`internal` keeps both on your network. GitLab.com can't reach an internal load balancer; if you use it, put the intake on a separate Ingress with `scheme: internet-facing`, and leave the UI internal. The intake only takes changes with the ingest token or the webhook secret, and serves nothing that reads. Point DNS for both hostnames at the load balancer.
+
+Check it: browse to https://tidemark.example.com, sign in, and your name shows in the header. A user in a team limited to some namespaces sees only those on the Changes and Sources screens.
+
+## 6. GitLab
+
+Create a secret token for webhooks and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-gitlab --from-literal=webhook-secret="$(openssl rand -hex 32)"
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set gitlab.existingSecret=tidemark-gitlab
+kubectl -n tidemark get secret tidemark-gitlab -o jsonpath='{.data.webhook-secret}' | base64 -d
+```
+
+In GitLab, add a webhook to each group or project you want, under **Settings → Webhooks**, with:
+
+- URL `https://intake.tidemark.example.com/v1/webhooks/gitlab`;
+- the secret token from the last command;
+- the triggers **Merge request events**, **Pipeline events** and **Deployment events**.
+
+Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
+
+## Another cluster
+
+Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:
+
+```bash
+kubectl create namespace tidemark
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token='<the same ingest token>'
+kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
+  --set image.repository="$REGISTRY/tidemark-agent",image.tag="$TIDEMARK_VERSION" \
+  --set cluster=prod-us-1,serverUrl=https://intake.tidemark.example.com \
+  --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
+  --set auditLogGroup=/aws/eks/prod-us-1/cluster \
+  --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-us-1
+```
+
+The cluster's nodes must reach the intake's load balancer, through VPC peering or a transit gateway when the load balancer is internal. Add the cluster to the teams that should see it, and upgrade the server with the new teams file.
+
+Check it: the Sources screen lists `Kubernetes prod-us-1` and doesn't call its agent offline.
+
+## When something is wrong
+
+| What you see | What to look at |
+| --- | --- |
+| A cluster's row says "Agent offline since …" | The agent's log: `kubectl -n tidemark logs deployment/tidemark-agent`. It retries until the server answers, and says why each try failed |
+| A cluster says **No** under "Names who" | `auditLogGroup` is unset. With it set and actors still `unknown`, look for "could not read audit events" in the agent's log, which gives AWS's reason, and check the cluster's audit log type is on |
+| A cluster's row lists permissions the agent can also use | A ClusterRoleBinding gives its service account more than the chart does. `kubectl auth can-i --list --as=system:serviceaccount:tidemark:tidemark-agent` shows what it has |
+| No CloudTrail changes | The server's log, for queue errors. Messages that fail 5 times land in the dead-letter queue, whose URL the Terraform module outputs |
+| A signed-in user sees nothing | They are in no team. Check the groups your provider sends against the teams file. Admins can read who asked for what at `GET /v1/audit` |

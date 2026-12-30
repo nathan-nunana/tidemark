@@ -58,7 +58,7 @@ Slice 5 ships in two parts, and both are built. The first has the server's SQS r
 
 Slice 6 ships in two parts, and both are built. The first has OIDC sign-in, team scopes from a teams file, the read audit log, and the end of the loopback-only rule when sign-in is set up. The second adds per-source retention and the Sources screen, whose "can name who" for a cluster comes from the agent's heartbeat.
 
-Slice 7 ships in two parts. The first has the two images, the two Helm charts and a CI job that installs them in kind. Agents send to the server's intake listener, which never reads, so a cluster install works before sign-in is set up. The second adds the broader-permission check and the install guide.
+Slice 7 ships in two parts, and both are built. The first has the two images, the two Helm charts and a CI job that installs them in kind. Agents send to the server's intake listener, which never reads, so a cluster install works before sign-in is set up. The second adds the broader-permission check and the EKS install guide. The agent asks the API server about writes on what it watches and reads on Secrets, and its heartbeat carries the answer to the Sources screen. The guide hasn't been followed on a real EKS cluster yet, which the done-when asks for.
 
 **Gate:** 3 teams keep v0.1 running for a month.
 
