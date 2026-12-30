@@ -276,7 +276,7 @@ mod tests {
             risk: Risk::try_from(40).unwrap(),
             links: Vec::new(),
             raw_ref: format!("k8s:test/{n}"),
-            revision: None,
+            revisions: Vec::new(),
             found_late: false,
         }
     }

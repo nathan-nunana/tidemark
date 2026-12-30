@@ -245,7 +245,7 @@ impl<K: Watched> Tracker<K> {
                 &object.resource_version().unwrap_or_default(),
                 action == "delete",
             ),
-            revision: object.revision(),
+            revisions: object.revision().into_iter().collect(),
             found_late: false,
         }
     }

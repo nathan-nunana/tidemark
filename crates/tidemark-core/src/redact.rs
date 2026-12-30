@@ -25,7 +25,7 @@ const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[
 /// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
 const NAMING_KEYS: [&str; 3] = ["name", "key", "path"];
 
-/// `raw_ref` or `revision` looks like it carries a credential. Those fields
+/// `raw_ref` or a revision looks like it carries a credential. Those fields
 /// identify a change, so masking could merge two different changes; the
 /// change is rejected instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ impl std::error::Error for CredentialInField {}
 pub struct Redactor {
     /// For free text: summaries, actions, links and diff values.
     rules: Vec<(Regex, &'static str)>,
-    /// For fields that name things: target fields, service, `raw_ref`, revision.
+    /// For fields that name things: target fields, service, `raw_ref`, revisions.
     identifier_rules: Vec<(Regex, &'static str)>,
     sensitive_name: Regex,
 }
@@ -153,7 +153,7 @@ impl Redactor {
     /// `actor` is left alone: it names who made the change.
     pub fn redact(&self, change: &mut IncomingChange) -> Result<(), CredentialInField> {
         self.check_identity("raw_ref", &change.raw_ref)?;
-        if let Some(revision) = &change.revision {
+        for revision in &change.revisions {
             self.check_identity("revision", revision)?;
         }
         self.redact_in_place(&mut change.summary);
@@ -453,7 +453,7 @@ mod tests {
         );
 
         let mut change = change_with(&Value::Null, &[]);
-        change.revision = Some("token=abc".into());
+        change.revisions = vec!["token=abc".into()];
         let err = redactor.redact(&mut change).unwrap_err();
         assert_eq!(err, CredentialInField("revision"));
         assert!(

@@ -30,8 +30,10 @@ pub struct IncomingChange {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
     pub raw_ref: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    /// Exact IDs this change shares with related ones: a commit SHA, an
+    /// image digest (`sha256:...`) or a pipeline (`gitlab-pipeline:<host>/<id>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<String>,
     /// The collector found the change after the fact, for example when it
     /// came back online, so `occurred_at` may be only when it was found.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -77,7 +79,7 @@ impl ChangeEvent {
             risk: incoming.risk,
             links: incoming.links,
             raw_ref: incoming.raw_ref,
-            revision: incoming.revision,
+            revisions: incoming.revisions,
             found_late: incoming.found_late,
             change_set_id,
         }

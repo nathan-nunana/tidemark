@@ -127,10 +127,10 @@ pub struct ChangeEvent {
     pub links: Vec<String>,
     /// Pointer to the original event; Tidemark does not keep a copy.
     pub raw_ref: String,
-    /// Commit SHA, image digest or pipeline ID. Events that share one join the
-    /// same change set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    /// Commit SHAs, image digests or pipeline IDs. Events that share any one
+    /// join the same change set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<String>,
     /// Found after the fact, so `occurred_at` may be only when it was found.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub found_late: bool,
@@ -172,7 +172,7 @@ mod tests {
             risk: Risk::try_from(80).unwrap(),
             links: vec![],
             raw_ref: "cloudtrail:0f1e2d3c".into(),
-            revision: None,
+            revisions: Vec::new(),
             found_late: false,
             change_set_id: Ulid::nil(),
         }

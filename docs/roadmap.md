@@ -52,6 +52,8 @@ Slice 2 ships in two parts, and both are built. The first has the demo fixture, 
 
 Slice 3 ships in three parts. The first has the agent crate, its watches and diffs, ConfigMap hashing, pushing with retries, the RBAC manifest and the kind test. The second adds resync after an outage, with "found late" and gap marks. Restarts are covered by heartbeats: the server says when it last heard from the agent, and the agent reports what was written since, without a diff. The third adds the optional audit log reader for actors and Secret changes. EKS keeps its control-plane audit log only in CloudWatch Logs, so the agent reads it there, and self-managed clusters can post audit events to the agent as a webhook instead. Kubernetes Events describe health rather than spec changes, so they move to a later slice that records health: pod readiness and Events. Until then, Replay shows real changes without health.
 
+Slice 4 ships in two parts. The first lets a change carry several revisions and merges change sets that a change bridges. The second adds GitLab webhooks on a webhook-only listener, the `Collector` trait with GitLab as its first collector, and the rollout's link to its commit: a `tidemark.dev/revision` annotation or an image tag that is a full commit SHA.
+
 **Gate:** 3 teams keep v0.1 running for a month.
 
 ## v0.2: Explain alerts
