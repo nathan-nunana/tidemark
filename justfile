@@ -19,6 +19,11 @@ web-check:
     cd web && pnpm test
     cd web && pnpm build
 
+# Build the web UI, then a release server binary with the UI embedded
+build:
+    cd web && pnpm install --frozen-lockfile && pnpm build
+    cargo build --release --locked -p tidemark-server
+
 # Run the server on 127.0.0.1:7800
 server:
     cargo run -p tidemark-server

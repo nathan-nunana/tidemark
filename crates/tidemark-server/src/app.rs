@@ -4,7 +4,7 @@ use axum::{Json, Router, routing::get};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
-use crate::{api, store::Store};
+use crate::{api, store::Store, ui};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(api::routes(&state))
+        .fallback(get(ui::serve))
         .with_state(state)
 }
 

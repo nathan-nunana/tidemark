@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod demo;
 mod store;
+mod ui;
 
 use std::{fmt, net::SocketAddr};
 
