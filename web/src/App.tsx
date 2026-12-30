@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
 
@@ -43,8 +44,14 @@ export function App() {
         ))}
       </nav>
 
-      <main className="bg-panel text-t3 flex items-center justify-center rounded-2xl">
-        No changes recorded yet. Connect a source to start the timeline.
+      <main className="bg-panel min-h-0 overflow-auto rounded-2xl">
+        {screen === 'changes' ? (
+          <ChangesScreen />
+        ) : (
+          <div className="text-t3 flex h-full items-center justify-center p-6">
+            {current.label} is not built yet.
+          </div>
+        )}
       </main>
     </div>
   );
@@ -55,7 +62,11 @@ function HealthBadge({ health }: { health: ServerHealth }) {
     case 'checking':
       return <span className="text-secondary text-t3">Checking server</span>;
     case 'reachable':
-      return <span className="text-secondary text-t3">Server v{health.version}</span>;
+      return (
+        <span className="text-secondary text-t3">
+          {health.demo && 'Sample data · '}Server v{health.version}
+        </span>
+      );
     case 'unreachable':
       return (
         <span role="status" className="text-secondary text-failing">

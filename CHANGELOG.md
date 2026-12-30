@@ -12,3 +12,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - SQLite change store. Changes that share a revision are grouped into one change set, and changes older than 90 days are deleted.
 - `POST /v1/events` for agents, behind a bearer token, with credential masking and safe resends.
 - `GET /v1/changes` and `GET /v1/changes/{id}`.
+- `--demo` starts the server with a built-in checkout outage in an in-memory database.
+- The web UI is served by the server binary at `/`, and `just build` builds both.
+- Changes screen: change sets newest first, source filters, "Outside CI" and late-arrival labels.

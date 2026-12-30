@@ -1,0 +1,173 @@
+[
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:02:00Z",
+      "source": "gitlab",
+      "kind": "deploy",
+      "action": "merge",
+      "actor": "dev@example.com",
+      "target": { "resource_type": "merge_request", "name": "shop/payments!482" },
+      "service": "payments",
+      "summary": "payments 1.43 merged",
+      "diff": [
+        { "op": "test", "path": "/version", "value": "1.42" },
+        { "op": "replace", "path": "/version", "value": "1.43" }
+      ],
+      "risk": 40,
+      "links": ["https://gitlab.example.com/shop/payments/-/merge_requests/482"],
+      "raw_ref": "demo:gitlab/merge_request/482",
+      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:04:00Z",
+      "source": "gitlab",
+      "kind": "deploy",
+      "action": "pipeline_succeeded",
+      "actor": "dev@example.com",
+      "target": { "resource_type": "pipeline", "name": "shop/payments#9107" },
+      "service": "payments",
+      "summary": "Pipeline passed and pushed payments:1.43",
+      "risk": 30,
+      "links": ["https://gitlab.example.com/shop/payments/-/pipelines/9107"],
+      "raw_ref": "demo:gitlab/pipeline/9107",
+      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:05:00Z",
+      "source": "argocd",
+      "kind": "deploy",
+      "action": "sync",
+      "actor": "argocd",
+      "target": { "cluster": "prod-eu-1", "namespace": "argocd", "resource_type": "Application", "name": "payments" },
+      "service": "payments",
+      "summary": "Synced payments to the merged commit",
+      "risk": 40,
+      "raw_ref": "demo:argocd/payments/sync/2041",
+      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:06:00Z",
+      "source": "kubernetes",
+      "kind": "deploy",
+      "action": "update",
+      "actor": "argocd",
+      "target": { "cluster": "prod-eu-1", "namespace": "shop", "resource_type": "Deployment", "name": "payments" },
+      "service": "payments",
+      "summary": "Rollout finished, image payments:1.42 → payments:1.43, 3 of 3 pods ready",
+      "diff": [
+        { "op": "test", "path": "/spec/template/spec/containers/0/image", "value": "payments:1.42" },
+        { "op": "replace", "path": "/spec/template/spec/containers/0/image", "value": "payments:1.43" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:kubernetes/prod-eu-1/shop/deployment/payments/rev-18",
+      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:06:00Z",
+      "source": "terraform",
+      "kind": "infra",
+      "action": "apply",
+      "actor": "gitlab-ci, pipeline 9113",
+      "target": { "aws_account": "111122223333", "region": "eu-west-1", "resource_type": "aws_s3_bucket_lifecycle_configuration", "name": "reports" },
+      "service": "reports",
+      "summary": "Apply: 1 to add, 0 to change, 0 to destroy",
+      "diff": [{ "op": "add", "path": "/rule/0/expiration/days", "value": 90 }],
+      "risk": 50,
+      "links": ["https://gitlab.example.com/platform/infra/-/pipelines/9113"],
+      "raw_ref": "demo:terraform/platform-infra/apply/9113",
+      "revision": "9113"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:07:00Z",
+      "source": "cloudtrail",
+      "kind": "infra",
+      "action": "PutBucketLifecycle",
+      "actor": "arn:aws:sts::111122223333:assumed-role/terraform-ci/pipeline-9113",
+      "target": { "aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::S3::Bucket", "name": "reports", "arn": "arn:aws:s3:::reports" },
+      "service": "reports",
+      "summary": "PutBucketLifecycle on the reports bucket",
+      "risk": 50,
+      "raw_ref": "demo:cloudtrail/3f6b1c2d-0a4e-4b7f-9c1d-5e2a8b9c0d11",
+      "revision": "9113"
+    },
+    "received_at": "2026-12-30T02:11:00Z"
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:09:00Z",
+      "source": "kubernetes",
+      "kind": "scale",
+      "action": "update",
+      "actor": "system:serviceaccount:kube-system:horizontal-pod-autoscaler",
+      "target": { "cluster": "prod-eu-1", "namespace": "shop", "resource_type": "HorizontalPodAutoscaler", "name": "web" },
+      "service": "web",
+      "summary": "HPA web: replicas 3 → 5",
+      "diff": [
+        { "op": "test", "path": "/spec/replicas", "value": 3 },
+        { "op": "replace", "path": "/spec/replicas", "value": 5 }
+      ],
+      "risk": 10,
+      "raw_ref": "demo:kubernetes/prod-eu-1/shop/hpa/web/rv-88213"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:11:00Z",
+      "source": "cloudtrail",
+      "kind": "network",
+      "action": "RevokeSecurityGroupIngress",
+      "actor": "arn:aws:sts::111122223333:assumed-role/platform-admin/console",
+      "target": { "aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::EC2::SecurityGroup", "name": "orders-db-sg", "arn": "arn:aws:ec2:eu-west-1:111122223333:security-group/sg-0a1b2c3d4e5f60718" },
+      "service": "orders-db",
+      "summary": "RevokeSecurityGroupIngress on orders-db-sg, tcp 5432 from cluster-nodes",
+      "diff": [{ "op": "remove", "path": "/ingress/tcp-5432-cluster-nodes" }],
+      "risk": 80,
+      "raw_ref": "demo:cloudtrail/8c2e4a6b-1d3f-4e5a-9b7c-2d4e6f8a0b13"
+    },
+    "received_at": "2026-12-30T02:17:00Z"
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:12:00Z",
+      "source": "kubernetes",
+      "kind": "config",
+      "action": "update",
+      "actor": "dev@example.com",
+      "target": { "cluster": "prod-eu-1", "namespace": "shop", "resource_type": "ConfigMap", "name": "search-config" },
+      "service": "search",
+      "summary": "ConfigMap search-config: cache_ttl 60s → 120s",
+      "diff": [
+        { "op": "test", "path": "/data/cache_ttl", "value": "60s" },
+        { "op": "replace", "path": "/data/cache_ttl", "value": "120s" }
+      ],
+      "risk": 50,
+      "raw_ref": "demo:kubernetes/prod-eu-1/shop/configmap/search-config/rv-88240"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:24:00Z",
+      "source": "cloudtrail",
+      "kind": "network",
+      "action": "AuthorizeSecurityGroupIngress",
+      "actor": "arn:aws:sts::111122223333:assumed-role/platform-admin/console",
+      "target": { "aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::EC2::SecurityGroup", "name": "orders-db-sg", "arn": "arn:aws:ec2:eu-west-1:111122223333:security-group/sg-0a1b2c3d4e5f60718" },
+      "service": "orders-db",
+      "summary": "AuthorizeSecurityGroupIngress on orders-db-sg, tcp 5432 from cluster-nodes",
+      "diff": [{ "op": "add", "path": "/ingress/tcp-5432-cluster-nodes", "value": "allow tcp 5432 from cluster-nodes" }],
+      "risk": 80,
+      "raw_ref": "demo:cloudtrail/5a7c9e1b-3d5f-4a6b-8c9d-0e1f2a3b4c15"
+    },
+    "received_at": "2026-12-30T02:27:00Z"
+  }
+]

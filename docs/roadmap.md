@@ -2,7 +2,7 @@
 
 This turns the milestones in the [design doc](design.md#milestones) into phases and slices of work. The design doc decides what Tidemark does. This file decides the order to build it in. Update both when the order or scope changes.
 
-Each phase ends at a gate from the design doc. The next phase starts only once its gate is met. Each slice ends in something you can run, and gets its own task plan in `docs/superpowers/plans/` just before work on it starts.
+Each phase ends at a gate from the design doc. The next phase starts only once its gate is met. Each slice ends in something you can run, and gets its own task plan in `docs/superpowers/plans/` just before work on it starts. A large slice can ship in parts, each of which runs on its own.
 
 ## Approach
 
@@ -47,6 +47,8 @@ These are open questions from the design doc. They decide whether, and how, the 
 | 5. AWS CloudTrail | SQS consumer, a Terraform module for the EventBridge rule and queue, mapping of write events to kinds, and `LookupEvents` backfill at setup | A security group edit appears within about 5 minutes, with the role that made it |
 | 6. Security | OIDC sign-in, team scopes on clusters, namespaces and AWS accounts, an audit log of reads, and per-source retention. Lift the loopback-only listen check and Host guard once reads need a sign-in. Sources screen with "can name who" and last event | A user scoped to one namespace can't see another's changes |
 | 7. Packaging | Docker image, Helm chart for server and agent, install guide. The install checks for broader permissions and warns | A fresh install on EKS works by following the guide alone |
+
+Slice 2 ships in two parts. The first has the demo fixture, `--demo`, the embedded UI and the Changes screen. The second has the Replay screen and `GET /v1/demo/replay`, which serves the demo's service map and health timeline until the Kubernetes agent reports real health.
 
 **Gate:** 3 teams keep v0.1 running for a month.
 

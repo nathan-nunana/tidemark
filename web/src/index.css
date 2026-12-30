@@ -11,6 +11,8 @@
 
   --color-page: #f0f0f4;
   --color-panel: #ffffff;
+  --color-surface: #f4f4f7;
+  --color-well: #eeeef3;
   --color-hover: #e6e6ec;
   --color-line: rgb(60 60 67 / 0.15);
   --color-t1: #1c1c1e;
@@ -28,6 +30,8 @@
   :root {
     --color-page: #111113;
     --color-panel: #19191c;
+    --color-surface: #232327;
+    --color-well: #121214;
     --color-hover: #303035;
     --color-line: rgb(255 255 255 / 0.09);
     --color-t1: #f5f5f7;

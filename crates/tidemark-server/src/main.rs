@@ -1,6 +1,8 @@
 mod api;
 mod app;
+mod demo;
 mod store;
+mod ui;
 
 use std::{fmt, net::SocketAddr};
 
@@ -20,6 +22,7 @@ struct Args {
     /// Database to store changes in.
     #[arg(
         long,
+        conflicts_with = "demo",
         env = "TIDEMARK_DATABASE_URL",
         default_value = "sqlite://tidemark.db?mode=rwc"
     )]
@@ -37,6 +40,11 @@ struct Args {
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     retention_days: u16,
+
+    /// Start with a sample incident in a throwaway in-memory database, so the
+    /// UI has something to show before any source is connected.
+    #[arg(long, env = "TIDEMARK_DEMO")]
+    demo: bool,
 }
 
 // Written by hand so the ingest token never reaches a log line.
@@ -47,6 +55,7 @@ impl fmt::Debug for Args {
             .field("database_url", &self.database_url)
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
             .field("retention_days", &self.retention_days)
+            .field("demo", &self.demo)
             .finish()
     }
 }
@@ -68,28 +77,38 @@ async fn main() -> anyhow::Result<()> {
                 args.listen
             )
         })?;
-    let store = store::Store::connect(&args.database_url)
+    let database_url = if args.demo {
+        "sqlite::memory:"
+    } else {
+        &args.database_url
+    };
+    let store = store::Store::connect(database_url)
         .await
         .with_context(|| {
             format!(
-                "could not open the database at {}; check --database-url or TIDEMARK_DATABASE_URL",
-                args.database_url
+                "could not open the database at {database_url}; check --database-url or TIDEMARK_DATABASE_URL"
             )
         })?;
-    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = args.ingest_token.is_some(), "listening");
+    let mut state = app::AppState::new(store.clone(), args.ingest_token);
+    state.demo = args.demo;
+    if args.demo {
+        let loaded = demo::load(&store, &state.redactor, time::OffsetDateTime::now_utc()).await?;
+        tracing::info!(
+            changes = loaded,
+            "loaded the demo incident into an in-memory database"
+        );
+    }
+    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), demo = args.demo, "listening");
 
     tokio::spawn(expire_old_changes(
         store.clone(),
         time::Duration::days(args.retention_days.into()),
     ));
 
-    axum::serve(
-        listener,
-        app::router(app::AppState::new(store, args.ingest_token)),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server stopped unexpectedly")
+    axum::serve(listener, app::router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("server stopped unexpectedly")
 }
 
 /// The read API has no authentication until the security work lands, so the
@@ -156,6 +175,15 @@ mod tests {
         let args = Args::parse_from(["tidemark"]);
         assert_eq!(args.retention_days, 90);
         assert!(Args::try_parse_from(["tidemark", "--retention-days", "0"]).is_err());
+    }
+
+    #[test]
+    fn demo_conflicts_with_database_url() {
+        assert!(Args::parse_from(["tidemark", "--demo"]).demo);
+        assert!(
+            Args::try_parse_from(["tidemark", "--demo", "--database-url", "sqlite://x.db"])
+                .is_err()
+        );
     }
 
     #[test]

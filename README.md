@@ -14,7 +14,7 @@ Tidemark is in early development and nothing here is ready to run against a real
 | --- | --- |
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
 | `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
-| `web` | React web UI. It will be embedded in the server binary |
+| `web` | React web UI, embedded in the server binary by release builds |
 | `docs` | Design doc and logo |
 
 The per-cluster agent, the `tm` CLI and the collectors will get their own crates when work on them starts.
@@ -24,10 +24,19 @@ The per-cluster agent, the `tm` CLI and the collectors will get their own crates
 You need Rust 1.98 (`rust-toolchain.toml` installs it through rustup), Node 24, pnpm 10, [just](https://github.com/casey/just) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 
 ```bash
-just server   # API on 127.0.0.1:7800
-just web      # UI on localhost:5173, proxying API calls to the server
+just server   # API and UI on 127.0.0.1:7800
+just web      # UI with hot reload on localhost:5173, proxying API calls to the server
 just check    # everything CI runs
+just build    # release binary at target/release/tidemark, with the UI embedded
 ```
+
+To see Tidemark with data before any source is connected, start it with the built-in demo incident, a 30-minute checkout outage that ends when the server starts:
+
+```bash
+cargo run -p tidemark-server -- --demo
+```
+
+Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it never touches `tidemark.db`. Debug builds serve the UI from `web/dist`, so run `pnpm build` in `web` first.
 
 ## Server settings
 
@@ -37,6 +46,7 @@ just check    # everything CI runs
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
+| `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
 
@@ -47,6 +57,7 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 | `POST /v1/events` | Takes a JSON array of 1 to 1000 changes with `Authorization: Bearer <ingest token>`. Credentials are masked before storage. A change already stored under the same source and `raw_ref` counts as a duplicate, so agents can resend. Answers `202 {"accepted": n, "duplicates": m}` |
 | `GET /v1/changes` | Changes newest first. Filters: `since` (`2h` or RFC 3339, default `2h`), `until`, `source`, `cluster`, `namespace`, `service`, `aws_account`, `resource` (name or ARN), `actor`, `limit` (1 to 1000, default 200) |
 | `GET /v1/changes/{id}` | One change |
+| `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 
 Errors are JSON: `{"error": "..."}`.
 
