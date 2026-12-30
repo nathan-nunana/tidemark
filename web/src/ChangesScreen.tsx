@@ -2,7 +2,9 @@ import { type ReactNode, useState } from 'react';
 import {
   type Change,
   type ChangeSet,
+  type Gap,
   type Source,
+  describeGap,
   formatClock,
   groupChangeSets,
   isLate,
@@ -32,9 +34,14 @@ export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => 
       );
     case 'loaded':
       return changes.changes.length === 0 ? (
-        <Message>No changes in the last 2 hours.</Message>
+        <Message>
+          <div className="text-center">
+            <p className="m-0">No changes in the last 2 hours.</p>
+            <Gaps gaps={changes.gaps} />
+          </div>
+        </Message>
       ) : (
-        <ChangeList changes={changes.changes} onReplay={onReplay} />
+        <ChangeList changes={changes.changes} gaps={changes.gaps} onReplay={onReplay} />
       );
   }
 }
@@ -43,11 +50,22 @@ function Message({ children }: { children: ReactNode }) {
   return <div className="text-t3 flex h-full items-center justify-center p-6">{children}</div>;
 }
 
+/** Times an agent was offline, when changes may be missing. */
+function Gaps({ gaps }: { gaps: Gap[] }) {
+  return gaps.map((gap) => (
+    <p key={gap.cluster + gap.from} className="text-t2 mt-1 mb-0">
+      {describeGap(gap)} Changes made then may be missing or found late.
+    </p>
+  ));
+}
+
 function ChangeList({
   changes,
+  gaps,
   onReplay,
 }: {
   changes: Change[];
+  gaps: Gap[];
   onReplay: (start: ReplayStart) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
@@ -69,9 +87,11 @@ function ChangeList({
       <h2 className="text-heading m-0 font-semibold">
         {plural(changes.length, 'event', 'events')}, {plural(sets.length, 'change', 'changes')}
       </h2>
-      <p className="text-t2 mt-1 mb-4 max-w-[64ch]">
+      <p className="text-t2 mt-1 mb-0 max-w-[64ch]">
         Events that share a commit, image or pipeline are shown as one change.
       </p>
+      <Gaps gaps={gaps} />
+      <div className="mb-4" />
 
       <div role="group" aria-label="Filter by source" className="mb-3.5 flex flex-wrap gap-2">
         {filters.map((f) => (
@@ -130,6 +150,7 @@ function ChangeSetRow({
           <span className="block font-semibold">{set.title}</span>
           <span className="text-t3 block break-all">{set.actor}</span>
         </span>
+        {set.foundLate && <span className="text-secondary text-t3">Found late</span>}
         {set.outsideCi && <span className="text-secondary text-affected">Outside CI</span>}
         <span className="text-t2 flex-[0_0_72px] text-right">
           {plural(set.events.length, 'event', 'events')}
@@ -146,8 +167,15 @@ function ChangeSetRow({
               <span className="flex-[0_0_86px] font-semibold">{sourceLabels[e.source]}</span>
               <span className="text-t2 flex-[1_1_260px]">
                 {e.summary}
-                {isLate(e) && (
-                  <span className="text-t3"> Received at {formatClock(e.observed_at)}.</span>
+                {e.found_late === true ? (
+                  <span className="text-t3">
+                    {' '}
+                    Found later: the agent wasn&apos;t watching then.
+                  </span>
+                ) : (
+                  isLate(e) && (
+                    <span className="text-t3"> Received at {formatClock(e.observed_at)}.</span>
+                  )
                 )}
               </span>
             </li>

@@ -32,6 +32,10 @@ pub struct IncomingChange {
     pub raw_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// The collector found the change after the fact, for example when it
+    /// came back online, so `occurred_at` may be only when it was found.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found_late: bool,
 }
 
 fn utc_rfc3339<'de, D: Deserializer<'de>>(deserializer: D) -> Result<OffsetDateTime, D::Error> {
@@ -74,6 +78,7 @@ impl ChangeEvent {
             links: incoming.links,
             raw_ref: incoming.raw_ref,
             revision: incoming.revision,
+            found_late: incoming.found_late,
             change_set_id,
         }
     }
@@ -121,6 +126,14 @@ mod tests {
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["occurred_at"], "2026-12-30T02:14:07Z");
         assert_eq!(json["observed_at"], "2026-12-30T02:20:00Z");
+    }
+
+    #[test]
+    fn found_late_defaults_to_false() {
+        let incoming: IncomingChange = serde_json::from_str(PAYLOAD).unwrap();
+        assert!(!incoming.found_late);
+        let json = serde_json::to_value(&incoming).unwrap();
+        assert!(json.get("found_late").is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { groupChangeSets, isLate, isOutsideCi } from './changes.ts';
+import { describeGap, formatClock, groupChangeSets, isLate, isOutsideCi } from './changes.ts';
 import { change } from './test-changes.ts';
 
 describe('groupChangeSets', () => {
@@ -49,5 +49,33 @@ describe('isLate', () => {
   it('flags events received two minutes or more after they happened', () => {
     expect(isLate(change({ id: 'a', observed_at: '2026-12-30T02:01:59Z' }))).toBe(false);
     expect(isLate(change({ id: 'a', observed_at: '2026-12-30T02:02:00Z' }))).toBe(true);
+  });
+});
+
+describe('found late', () => {
+  it('marks a change set found late when any of its events is', () => {
+    const [late, onTime] = groupChangeSets([
+      change({ id: 'a', found_late: true, occurred_at: '2026-12-30T02:05:00Z' }),
+      change({ id: 'b', occurred_at: '2026-12-30T02:00:00Z' }),
+    ]);
+    expect(late?.foundLate).toBe(true);
+    expect(onTime?.foundLate).toBe(false);
+  });
+});
+
+describe('describeGap', () => {
+  const from = '2026-12-30T02:02:00Z';
+  const to = '2026-12-30T02:09:00Z';
+
+  it('names the cluster and both ends of a closed gap', () => {
+    expect(describeGap({ cluster: 'kind', from, to })).toBe(
+      `The agent for kind was offline from ${formatClock(from)} to ${formatClock(to)}.`,
+    );
+  });
+
+  it('says an agent still offline has been since the gap began', () => {
+    expect(describeGap({ cluster: 'kind', from })).toBe(
+      `The agent for kind has been offline since ${formatClock(from)}.`,
+    );
   });
 });

@@ -4,7 +4,7 @@ mod object;
 mod push;
 mod watch;
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
@@ -13,10 +13,19 @@ use k8s_openapi::api::{
     autoscaling::v2::HorizontalPodAutoscaler,
     core::v1::{ConfigMap, Node, Service},
 };
+use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 
-use crate::{configmap::Hasher, object::Watched, push::Buffer};
+use crate::{
+    configmap::Hasher,
+    object::Watched,
+    push::{Buffer, SendError},
+};
+
+/// How often the agent tells the server it is running. The server counts
+/// two minutes without one as a gap.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 
 /// Tidemark agent: watches one Kubernetes cluster and pushes its changes to
 /// the Tidemark server. It only reads, and it never reads Secrets.
@@ -78,16 +87,29 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let cluster: Arc<str> = args.cluster.into();
+    // Wait for the server before watching: its answer says which changes
+    // this agent may have missed.
+    let offline_since = tokio::select! {
+        previous = first_heartbeat(&server, &cluster) => previous?,
+        _ = tokio::signal::ctrl_c() => return Ok(()),
+    };
+    tracing::info!(
+        offline_since = offline_since.map(|t| t.to_string()),
+        "reached the server"
+    );
+
     let buffer = Buffer::default();
     let mut tasks = JoinSet::new();
-    let mut watch = |task: fn(kube::Client, Arc<str>, Hasher, Buffer) -> _| {
-        tasks.spawn(task(
-            client.clone(),
-            cluster.clone(),
-            hasher.clone(),
-            buffer.clone(),
-        ));
-    };
+    let mut watch =
+        |task: fn(kube::Client, Arc<str>, Hasher, Option<OffsetDateTime>, Buffer) -> _| {
+            tasks.spawn(task(
+                client.clone(),
+                cluster.clone(),
+                hasher.clone(),
+                offline_since,
+                buffer.clone(),
+            ));
+        };
     watch(watch_type::<Deployment>);
     watch(watch_type::<StatefulSet>);
     watch(watch_type::<DaemonSet>);
@@ -95,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     watch(watch_type::<ConfigMap>);
     watch(watch_type::<HorizontalPodAutoscaler>);
     watch(watch_type::<Node>);
+    tasks.spawn(heartbeats(server.clone(), cluster.clone()));
     tasks.spawn(push::run(buffer, move |batch| {
         let server = server.clone();
         async move { server.send(batch).await }
@@ -110,13 +133,58 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends the first heartbeat, retrying with backoff until the server
+/// answers, and returns when the server last heard from this cluster's agent.
+async fn first_heartbeat(
+    server: &push::Server,
+    cluster: &str,
+) -> anyhow::Result<Option<OffsetDateTime>> {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match server.heartbeat(cluster).await {
+            Ok(previous) => return Ok(previous),
+            Err(SendError::Rejected(reason)) => {
+                anyhow::bail!("the server refused this agent's heartbeat: {reason}")
+            }
+            Err(SendError::Retry(reason)) => {
+                tracing::warn!(retry_in = ?delay, reason, "could not reach the server");
+                tokio::time::sleep(delay).await;
+                delay = push::next_retry(delay);
+            }
+        }
+    }
+}
+
+/// Sends a heartbeat every 30 seconds after the first, so the server can
+/// tell when this agent stops.
+async fn heartbeats(server: push::Server, cluster: Arc<str>) {
+    let mut every = tokio::time::interval(HEARTBEAT_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every.tick().await;
+    loop {
+        every.tick().await;
+        if let Err(SendError::Retry(reason) | SendError::Rejected(reason)) =
+            server.heartbeat(&cluster).await
+        {
+            tracing::warn!(reason, "could not send a heartbeat");
+        }
+    }
+}
+
 fn watch_type<K: Watched>(
     client: kube::Client,
     cluster: Arc<str>,
     hasher: Hasher,
+    offline_since: Option<OffsetDateTime>,
     buffer: Buffer,
 ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(watch::run::<K>(client, cluster, hasher, buffer))
+    Box::pin(watch::run::<K>(
+        client,
+        cluster,
+        hasher,
+        offline_since,
+        buffer,
+    ))
 }
 
 #[cfg(test)]

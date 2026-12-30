@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import { type Change, formatClock, groupChangeSets } from './changes.ts';
+import { type Change, type Gap, describeGap, formatClock, groupChangeSets } from './changes.ts';
 import {
   type HealthStatus,
   type MapService,
@@ -57,6 +57,7 @@ export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
         <Replayer
           replay={replay.replay}
           changes={replay.changes}
+          gaps={replay.gaps}
           health={replay.health}
           start={start}
         />
@@ -77,11 +78,13 @@ function Message({ children }: { children: ReactNode }) {
 function Replayer({
   replay,
   changes,
+  gaps,
   health,
   start,
 }: {
   replay: Replay;
   changes: Change[];
+  gaps: Gap[];
   /** False when only changes are known, outside the demo. */
   health: boolean;
   start: ReplayStart | undefined;
@@ -133,6 +136,7 @@ function Replayer({
       <TimeSlider
         replay={replay}
         changes={changes}
+        gaps={gaps}
         t={t}
         running={running}
         onPlay={() => {
@@ -377,6 +381,7 @@ function ThenAndNow({
 function TimeSlider({
   replay,
   changes,
+  gaps,
   t,
   running,
   onPlay,
@@ -384,6 +389,7 @@ function TimeSlider({
 }: {
   replay: Replay;
   changes: Change[];
+  gaps: Gap[];
   t: number;
   running: boolean;
   onPlay: () => void;
@@ -454,6 +460,21 @@ function TimeSlider({
           {lanes.map((s) => (
             <Lane key={s.id} replay={replay} service={s} pct={pct} />
           ))}
+          {gaps.map((gap) => {
+            const from = Math.max(begin, ms(gap.from));
+            const to = Math.min(end, gap.to === undefined ? end : ms(gap.to));
+            const label = describeGap(gap);
+            return (
+              <div
+                key={gap.cluster + gap.from}
+                role="img"
+                aria-label={label}
+                title={label}
+                style={{ left: pct(from), width: pct(begin + to - from) }}
+                className="gap-hatch absolute top-6 h-[34px] rounded"
+              />
+            );
+          })}
           <div
             className="bg-panel/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}

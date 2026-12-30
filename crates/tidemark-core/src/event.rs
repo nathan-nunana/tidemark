@@ -131,6 +131,9 @@ pub struct ChangeEvent {
     /// same change set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// Found after the fact, so `occurred_at` may be only when it was found.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found_late: bool,
     pub change_set_id: Ulid,
 }
 
@@ -170,6 +173,7 @@ mod tests {
             links: vec![],
             raw_ref: "cloudtrail:0f1e2d3c".into(),
             revision: None,
+            found_late: false,
             change_set_id: Ulid::nil(),
         }
     }

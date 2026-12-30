@@ -17,6 +17,24 @@ use ulid::Ulid;
 
 const MAX_SUMMARY_BYTES: usize = 4096;
 
+/// An agent that hasn't sent a heartbeat for this long counts as offline, so
+/// changes in that time may be missing. Agents send one every 30 seconds.
+pub const GAP_AFTER: time::Duration = time::Duration::minutes(2);
+
+/// A time when an agent wasn't heard from. `to` is `None` while it still
+/// isn't.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub cluster: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub from: OffsetDateTime,
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -163,12 +181,102 @@ impl Store {
     }
 
     /// Deletes changes that happened before `cutoff`, and returns how many.
+    /// Gaps that ended before it, and agents last seen before it, go too.
     pub async fn delete_older_than(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
+        let cutoff = unix_millis(cutoff);
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM change_events WHERE occurred_at < ?")
-            .bind(unix_millis(cutoff))
-            .execute(&self.pool)
+            .bind(cutoff)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM gaps WHERE ended_at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM agents WHERE last_seen < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
+    }
+
+    /// Records a heartbeat from the agent for `cluster` and returns the one
+    /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
+    /// the time between them as a gap.
+    pub async fn heartbeat(
+        &self,
+        cluster: &str,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Option<OffsetDateTime>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous: Option<i64> =
+            sqlx::query_scalar("SELECT last_seen FROM agents WHERE cluster = ?")
+                .bind(cluster)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let previous = previous.map(from_unix_millis).transpose()?;
+        sqlx::query(
+            "INSERT INTO agents (cluster, last_seen) VALUES (?, ?) \
+             ON CONFLICT (cluster) DO UPDATE SET last_seen = excluded.last_seen",
+        )
+        .bind(cluster)
+        .bind(unix_millis(now))
+        .execute(&mut *tx)
+        .await?;
+        if let Some(previous) = previous.filter(|p| now - *p > GAP_AFTER) {
+            sqlx::query("INSERT INTO gaps (cluster, started_at, ended_at) VALUES (?, ?, ?)")
+                .bind(cluster)
+                .bind(unix_millis(previous))
+                .bind(unix_millis(now))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(previous)
+    }
+
+    /// Gaps that overlap `since..until`, oldest first. A cluster not heard
+    /// from for more than [`GAP_AFTER`] before `now` has an open gap.
+    pub async fn gaps(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Vec<Gap>> {
+        let closed: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT cluster, started_at, ended_at FROM gaps \
+             WHERE started_at < ? AND ended_at > ?",
+        )
+        .bind(unix_millis(until))
+        .bind(unix_millis(since))
+        .fetch_all(&self.pool)
+        .await?;
+        let open: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT cluster, last_seen FROM agents WHERE last_seen < ? AND last_seen < ?",
+        )
+        .bind(unix_millis(now - GAP_AFTER))
+        .bind(unix_millis(until))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut gaps = Vec::with_capacity(closed.len() + open.len());
+        for (cluster, from, to) in closed {
+            gaps.push(Gap {
+                cluster,
+                from: from_unix_millis(from)?,
+                to: Some(from_unix_millis(to)?),
+            });
+        }
+        for (cluster, from) in open {
+            gaps.push(Gap {
+                cluster,
+                from: from_unix_millis(from)?,
+                to: None,
+            });
+        }
+        gaps.sort_by(|a, b| (a.from, &a.cluster).cmp(&(b.from, &b.cluster)));
+        Ok(gaps)
     }
 }
 
@@ -206,6 +314,7 @@ fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
             .unwrap_or_default(),
         raw_ref: row.try_get("raw_ref")?,
         revision: row.try_get("revision")?,
+        found_late: row.try_get::<i64, _>("found_late")? != 0,
         change_set_id: Ulid::from_str(&row.try_get::<String, _>("change_set_id")?)?,
     })
 }
@@ -256,8 +365,8 @@ async fn insert(
     let result = sqlx::query(
         "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
          cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
-         diff, risk, links, raw_ref, revision, change_set_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         diff, risk, links, raw_ref, revision, found_late, change_set_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (source, raw_ref) DO NOTHING",
     )
     .bind(event.id.to_string())
@@ -285,6 +394,7 @@ async fn insert(
     )
     .bind(&event.raw_ref)
     .bind(&event.revision)
+    .bind(i64::from(event.found_late))
     .bind(event.change_set_id.to_string())
     .execute(&mut **tx)
     .await?;
@@ -387,6 +497,18 @@ pub(crate) mod tests {
                 duplicates: 1
             }
         );
+    }
+
+    #[tokio::test]
+    async fn found_late_round_trips_through_the_store() {
+        let store = memory_store().await;
+        let mut late = incoming(Source::Kubernetes, "k8s:late", None);
+        late.found_late = true;
+        let on_time = incoming(Source::Kubernetes, "k8s:on-time", None);
+        store.ingest(vec![late, on_time], NOW).await.unwrap();
+
+        assert!(stored_by_ref(&store, "k8s:late").await.found_late);
+        assert!(!stored_by_ref(&store, "k8s:on-time").await.found_late);
     }
 
     #[tokio::test]
@@ -710,6 +832,100 @@ pub(crate) mod tests {
             .map(|e| e.raw_ref)
             .collect();
         assert_eq!(refs, ["new"]);
+    }
+
+    #[tokio::test]
+    async fn retention_deletes_old_gaps_and_agents() {
+        let store = memory_store().await;
+        store
+            .heartbeat("old", datetime!(2026-12-30 00:00 UTC))
+            .await
+            .unwrap();
+        store
+            .heartbeat("old", datetime!(2026-12-30 01:00 UTC))
+            .await
+            .unwrap();
+        store
+            .heartbeat("new", datetime!(2026-12-30 03:00 UTC))
+            .await
+            .unwrap();
+
+        store
+            .delete_older_than(datetime!(2026-12-30 02:00 UTC))
+            .await
+            .unwrap();
+
+        let gaps = store
+            .gaps(
+                datetime!(2026-12-29 00:00 UTC),
+                datetime!(2026-12-30 03:01 UTC),
+                datetime!(2026-12-30 03:01 UTC),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gaps, []);
+    }
+
+    #[tokio::test]
+    async fn first_heartbeat_has_no_previous() {
+        let store = memory_store().await;
+        assert_eq!(store.heartbeat("prod", NOW).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn late_heartbeat_records_a_gap() {
+        let store = memory_store().await;
+        let first = datetime!(2026-12-30 02:00 UTC);
+        let late = datetime!(2026-12-30 02:09 UTC);
+        store.heartbeat("prod", first).await.unwrap();
+
+        assert_eq!(store.heartbeat("prod", late).await.unwrap(), Some(first));
+
+        let gaps = store.gaps(first, late, late).await.unwrap();
+        assert_eq!(
+            gaps,
+            [Gap {
+                cluster: "prod".into(),
+                from: first,
+                to: Some(late),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_heartbeat_records_no_gap() {
+        let store = memory_store().await;
+        let first = datetime!(2026-12-30 02:00 UTC);
+        let next = datetime!(2026-12-30 02:00:30 UTC);
+        store.heartbeat("prod", first).await.unwrap();
+        store.heartbeat("prod", next).await.unwrap();
+
+        assert_eq!(store.gaps(first, next, next).await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn silent_cluster_shows_an_open_gap() {
+        let store = memory_store().await;
+        let last = datetime!(2026-12-30 02:00 UTC);
+        let now = datetime!(2026-12-30 02:05 UTC);
+        store.heartbeat("prod", last).await.unwrap();
+        store
+            .heartbeat("staging", datetime!(2026-12-30 02:04:30 UTC))
+            .await
+            .unwrap();
+
+        let gaps = store
+            .gaps(datetime!(2026-12-30 01:00 UTC), now, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            gaps,
+            [Gap {
+                cluster: "prod".into(),
+                from: last,
+                to: None,
+            }]
+        );
     }
 
     #[tokio::test]

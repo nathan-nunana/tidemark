@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
-import { type Change, changeListSchema, sourceLabels } from './changes.ts';
+import {
+  type Change,
+  type Gap,
+  HttpError,
+  changeListSchema,
+  fetchGaps,
+  sourceLabels,
+} from './changes.ts';
 
 const iso = z.iso.datetime();
 
@@ -118,7 +125,7 @@ export function diffLines(diff: unknown): { sign: '-' | '+'; text: string }[] {
 
 export type ReplayState =
   | { state: 'loading' }
-  | { state: 'loaded'; replay: Replay; changes: Change[]; health: boolean }
+  | { state: 'loaded'; replay: Replay; changes: Change[]; gaps: Gap[]; health: boolean }
   | { state: 'unavailable'; reason: string }
   | { state: 'failed'; reason: string };
 
@@ -127,7 +134,10 @@ const WINDOW_MS = 2 * 60 * 60 * 1000;
 
 /** Nothing records health yet, so outside the demo Replay shows changes alone. */
 async function changesOnly(init: RequestInit): Promise<ReplayState> {
-  const response = await fetch('/v1/changes?since=2h&limit=1000', init);
+  const [response, gaps] = await Promise.all([
+    fetch('/v1/changes?since=2h&limit=1000', init),
+    fetchGaps('since=2h', init),
+  ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
   }
@@ -143,6 +153,7 @@ async function changesOnly(init: RequestInit): Promise<ReplayState> {
     state: 'loaded',
     replay: replayFromChanges(changes, Date.now()),
     changes,
+    gaps,
     health: false,
   };
 }
@@ -213,13 +224,18 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
     // `until` is exclusive, so ask for one millisecond past the end.
     const until = new Date(ms(replay.end) + 1).toISOString();
     const query = new URLSearchParams({ since: replay.start, until, limit: '1000' });
-    const changesResponse = await fetch(`/v1/changes?${query.toString()}`, init);
+    const window = new URLSearchParams({ since: replay.start, until });
+    const [changesResponse, gaps] = await Promise.all([
+      fetch(`/v1/changes?${query.toString()}`, init),
+      fetchGaps(window.toString(), init),
+    ]);
     if (!changesResponse.ok) {
       return { state: 'failed', reason: `The server answered ${String(changesResponse.status)}` };
     }
     const { changes } = changeListSchema.parse(await changesResponse.json());
-    return { state: 'loaded', replay, changes, health: true };
+    return { state: 'loaded', replay, changes, gaps, health: true };
   } catch (error) {
+    if (error instanceof HttpError) return { state: 'failed', reason: error.message };
     if (error instanceof z.ZodError) {
       return { state: 'failed', reason: 'The server sent a replay in an unexpected shape' };
     }

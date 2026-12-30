@@ -22,7 +22,7 @@ const SUMMARY_FIELDS: usize = 3;
 const SUMMARY_VALUE_CHARS: usize = 60;
 
 pub trait Watched:
-    Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Send + Sync + 'static
+    Resource<DynamicType = ()> + Clone + Debug + Default + DeserializeOwned + Send + Sync + 'static
 {
     /// The part of the object whose changes count. Status and most metadata
     /// change constantly and are left out.

@@ -9,7 +9,9 @@ use std::{
 };
 
 use reqwest::{StatusCode, header};
+use serde_json::Value;
 use tidemark_core::IncomingChange;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Notify;
 
 /// Changes held while the server is unreachable. Past this, new changes are
@@ -131,11 +133,11 @@ where
     }
 }
 
-/// Posts batches to the server's ingest endpoint.
+/// Talks to the server: posts batches of changes and heartbeats.
 #[derive(Clone)]
 pub struct Server {
     client: reqwest::Client,
-    url: String,
+    base_url: String,
     token: Arc<str>,
 }
 
@@ -143,7 +145,7 @@ pub struct Server {
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
-            .field("url", &self.url)
+            .field("base_url", &self.base_url)
             .finish_non_exhaustive()
     }
 }
@@ -156,34 +158,59 @@ impl Server {
             .build()?;
         Ok(Self {
             client,
-            url: format!("{}/v1/events", base_url.trim_end_matches('/')),
+            base_url: base_url.trim_end_matches('/').to_owned(),
             token: token.into(),
         })
     }
 
     pub async fn send(&self, batch: Vec<IncomingChange>) -> Result<(), SendError> {
+        self.post("/v1/events", &batch).await.map(drop)
+    }
+
+    /// Tells the server this agent is running, and returns when it last
+    /// heard from it before this.
+    pub async fn heartbeat(&self, cluster: &str) -> Result<Option<OffsetDateTime>, SendError> {
+        let reply = self
+            .post("/v1/heartbeat", &serde_json::json!({ "cluster": cluster }))
+            .await?;
+        let invalid = || SendError::Retry(format!("unexpected heartbeat reply: {reply}"));
+        match &reply["previous"] {
+            Value::Null => Ok(None),
+            Value::String(previous) => OffsetDateTime::parse(previous, &Rfc3339)
+                .map(Some)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        }
+    }
+
+    async fn post<T: k8s_openapi::serde::Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<Value, SendError> {
+        let url = format!("{}{path}", self.base_url);
         let response = self
             .client
-            .post(&self.url)
+            .post(&url)
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
-            .json(&batch)
+            .json(body)
             .send()
             .await
-            .map_err(|err| SendError::Retry(format!("no response from {}: {err}", self.url)))?;
+            .map_err(|err| SendError::Retry(format!("no response from {url}: {err}")))?;
         let status = response.status();
+        let text = response.text().await.unwrap_or_default();
         if status.is_success() {
-            return Ok(());
+            return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
         }
-        let body = response.text().await.unwrap_or_default();
         match status {
             StatusCode::BAD_REQUEST
             | StatusCode::UNPROCESSABLE_ENTITY
             | StatusCode::PAYLOAD_TOO_LARGE => {
-                Err(SendError::Rejected(format!("{status}: {body}")))
+                Err(SendError::Rejected(format!("{status}: {text}")))
             }
             // A wrong token or ingest switched off is fixed on the server, so
             // keep the changes and try again.
-            _ => Err(SendError::Retry(format!("{status}: {body}"))),
+            _ => Err(SendError::Retry(format!("{status}: {text}"))),
         }
     }
 }
@@ -212,6 +239,7 @@ mod tests {
             links: Vec::new(),
             raw_ref: format!("k8s:test/{n}"),
             revision: None,
+            found_late: false,
         }
     }
 
@@ -274,6 +302,6 @@ mod tests {
         let server = Server::new("http://127.0.0.1:7800/", "s3cr3t-token").unwrap();
         let debug = format!("{server:?}");
         assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains("http://127.0.0.1:7800/v1/events"), "{debug}");
+        assert!(debug.contains("http://127.0.0.1:7800"), "{debug}");
     }
 }

@@ -39,12 +39,32 @@ export const changeSchema = z.object({
   summary: z.string(),
   diff: z.unknown().optional(),
   revision: z.string().optional(),
+  /** The collector found it after the fact, so `occurred_at` may be late. */
+  found_late: z.boolean().optional(),
   change_set_id: z.string(),
 });
 
 export type Change = z.infer<typeof changeSchema>;
 
 export const changeListSchema = z.object({ changes: z.array(changeSchema) });
+
+/** A time an agent wasn't heard from, so changes may be missing. */
+export const gapSchema = z.object({
+  cluster: z.string(),
+  from: z.iso.datetime(),
+  /** Absent while the agent still isn't heard from. */
+  to: z.iso.datetime().optional(),
+});
+
+export type Gap = z.infer<typeof gapSchema>;
+
+export const gapListSchema = z.object({ gaps: z.array(gapSchema) });
+
+export function describeGap(gap: Gap): string {
+  return gap.to === undefined
+    ? `The agent for ${gap.cluster} has been offline since ${formatClock(gap.from)}.`
+    : `The agent for ${gap.cluster} was offline from ${formatClock(gap.from)} to ${formatClock(gap.to)}.`;
+}
 
 export interface ChangeSet {
   id: string;
@@ -54,6 +74,8 @@ export interface ChangeSet {
   startedAt: string;
   sources: Source[];
   outsideCi: boolean;
+  /** Some event was found after the fact. */
+  foundLate: boolean;
   /** Oldest first. */
   events: Change[];
 }
@@ -101,6 +123,7 @@ export function groupChangeSets(changes: readonly Change[]): ChangeSet[] {
         startedAt: first.occurred_at,
         sources: [...new Set(events.map((e) => e.source))],
         outsideCi: isOutsideCi(events),
+        foundLate: events.some((e) => e.found_late === true),
         events,
       };
     })
@@ -120,17 +143,35 @@ export function formatClock(iso: string): string {
 
 export type ChangesState =
   | { state: 'loading' }
-  | { state: 'loaded'; changes: Change[] }
+  | { state: 'loaded'; changes: Change[]; gaps: Gap[] }
   | { state: 'failed'; reason: string };
 
+/** Gaps in a window, as `since` and `until` query parameters. */
+export async function fetchGaps(query: string, init: RequestInit): Promise<Gap[]> {
+  const response = await fetch(`/v1/gaps?${query}`, init);
+  if (!response.ok) throw new HttpError(response.status);
+  return gapListSchema.parse(await response.json()).gaps;
+}
+
+/** A response that wasn't a success, with the reason in words. */
+export class HttpError extends Error {
+  constructor(status: number) {
+    super(`The server answered ${String(status)}`);
+  }
+}
+
 export async function fetchChanges(signal?: AbortSignal): Promise<ChangesState> {
+  const init = signal ? { signal } : {};
   try {
-    const response = await fetch('/v1/changes?since=2h&limit=1000', signal ? { signal } : {});
-    if (!response.ok) {
-      return { state: 'failed', reason: `The server answered ${String(response.status)}` };
-    }
-    return { state: 'loaded', changes: changeListSchema.parse(await response.json()).changes };
+    const [response, gaps] = await Promise.all([
+      fetch('/v1/changes?since=2h&limit=1000', init),
+      fetchGaps('since=2h', init),
+    ]);
+    if (!response.ok) throw new HttpError(response.status);
+    const { changes } = changeListSchema.parse(await response.json());
+    return { state: 'loaded', changes, gaps };
   } catch (error) {
+    if (error instanceof HttpError) return { state: 'failed', reason: error.message };
     if (error instanceof z.ZodError) {
       return { state: 'failed', reason: 'The server sent changes in an unexpected shape' };
     }

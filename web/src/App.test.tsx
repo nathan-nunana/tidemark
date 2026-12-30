@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
+import { type Gap, formatClock } from './changes.ts';
 import { ms } from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
@@ -71,12 +72,14 @@ describe('Changes screen', () => {
     }),
   ];
 
-  function stubRoutes(changes: Response | Error) {
+  function stubRoutes(changes: Response | Error, gaps: Gap[] = []) {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0' }));
+        if (url.startsWith('/v1/gaps') && !(changes instanceof Error))
+          return Promise.resolve(Response.json({ gaps }));
         return changes instanceof Error
           ? Promise.reject(changes)
           : Promise.resolve(changes.clone());
@@ -120,6 +123,35 @@ describe('Changes screen', () => {
     expect(screen.queryByText(/Received at/)).not.toBeInTheDocument();
   });
 
+  it('labels changes found late and says when the agent was offline', async () => {
+    const late = change({
+      id: 'late',
+      summary: 'Deployment shop/cart: changed while the agent was offline',
+      found_late: true,
+      occurred_at: '2026-12-30T02:03:00Z',
+    });
+    const gap = { cluster: 'kind', from: '2026-12-30T02:01:00Z', to: '2026-12-30T02:08:00Z' };
+    stubRoutes(Response.json({ changes: [late] }), [gap]);
+    openChanges();
+    expect(
+      await screen.findByText(
+        `The agent for kind was offline from ${formatClock(gap.from)} to ${formatClock(gap.to)}. Changes made then may be missing or found late.`,
+      ),
+    ).toBeInTheDocument();
+    const row = screen.getByRole('button', { name: /changed while the agent was offline/ });
+    expect(row).toHaveTextContent('Found late');
+    fireEvent.click(row);
+    expect(screen.getByText(/Found later: the agent wasn.t watching then/)).toBeInTheDocument();
+  });
+
+  it('shows gaps even when there are no changes', async () => {
+    stubRoutes(Response.json({ changes: [] }), [{ cluster: 'kind', from: '2026-12-30T02:01:00Z' }]);
+    openChanges();
+    expect(
+      await screen.findByText(/^The agent for kind has been offline since/),
+    ).toBeInTheDocument();
+  });
+
   it('says in words when changes cannot be loaded', async () => {
     stubRoutes(new TypeError('Failed to fetch'));
     openChanges();
@@ -143,13 +175,14 @@ describe('Replay screen', () => {
     observed_at: '2026-12-30T02:17:00Z',
   });
 
-  function stubReplay(replay: Response, changes = [revoke]) {
+  function stubReplay(replay: Response, changes = [revoke], gaps: Gap[] = []) {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
+        if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         return Promise.resolve(Response.json({ changes }));
       }),
     );
@@ -197,6 +230,17 @@ describe('Replay screen', () => {
       "Health isn't collected yet",
     );
     expect(screen.getByRole('button', { name: /^orders-db/ })).toHaveTextContent('1 change');
+  });
+
+  it('draws agent gaps on the changes row', async () => {
+    const gap = { cluster: 'kind', from: '2026-12-30T02:12:00Z', to: '2026-12-30T02:14:00Z' };
+    stubReplay(Response.json(testReplay), [revoke], [gap]);
+    render(<App />);
+    expect(
+      await screen.findByRole('img', {
+        name: `The agent for kind was offline from ${formatClock(gap.from)} to ${formatClock(gap.to)}.`,
+      }),
+    ).toBeInTheDocument();
   });
 
   it('says there is nothing to replay when there are no changes and no demo', async () => {
