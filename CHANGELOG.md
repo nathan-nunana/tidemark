@@ -32,3 +32,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - CloudTrail write calls read from an SQS queue (`--cloudtrail-queue-url`), each with a kind from its service and the caller's ARN as actor.
 - Terraform module for the CloudTrail queue, its EventBridge rule and forwarding from other regions.
 - `--cloudtrail-backfill-regions` loads up to 90 days of CloudTrail write calls from the event history at startup, once per region.
+
+### Fixed
+
+- The agent's audit webhook intake serves HTTPS (`--audit-tls-cert`, `--audit-tls-key`). Over plain HTTP the API server sent no token, so every audit batch was refused and no actor was ever named.
+- The agent logs refused and unreadable audit batches instead of dropping them silently.
