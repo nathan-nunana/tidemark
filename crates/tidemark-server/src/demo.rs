@@ -2,13 +2,14 @@
 //! product mock replays. A new install has no history, so `--demo` loads it.
 
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tidemark_core::{IncomingChange, Redactor};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use crate::store::Store;
 
 const FIXTURE: &str = include_str!("../demo/checkout-outage.json");
+const REPLAY_FIXTURE: &str = include_str!("../demo/checkout-outage-replay.json");
 
 /// When the incident starts in the fixture. Loading shifts every time so the
 /// incident ends at `now`, which keeps it inside the API's default window.
@@ -25,16 +26,109 @@ struct DemoChange {
     received_at: Option<OffsetDateTime>,
 }
 
+/// What the Replay screen draws besides changes: the service map, when each
+/// service was unhealthy, and the alert. Nothing collects health yet, so only
+/// the demo has one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replay {
+    #[serde(with = "time::serde::rfc3339")]
+    pub start: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub end: OffsetDateTime,
+    pub services: Vec<MapService>,
+    /// Pairs of service ids the map draws a line between.
+    pub links: Vec<[String; 2]>,
+    pub health: Vec<HealthSpan>,
+    pub alerts: Vec<Alert>,
+}
+
+/// A node on the service map. Changes land on it by target name when
+/// `resource` is set, otherwise by service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapService {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub column: u8,
+    pub row: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// Status text while no health span covers the time.
+    pub healthy: String,
+}
+
+/// A service was unhealthy from `from` up to, not including, `to`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthSpan {
+    pub service: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub to: OffsetDateTime,
+    pub status: HealthStatus,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Affected,
+    Failing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alert {
+    pub service: String,
+    pub title: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub fired_at: OffsetDateTime,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved_at: Option<OffsetDateTime>,
+}
+
+fn shift(now: OffsetDateTime) -> Duration {
+    now - LENGTH - FIXTURE_START
+}
+
+/// The demo replay, shifted by the same amount as [`load_changes`] shifts the
+/// changes when given the same `now`.
+pub fn replay(now: OffsetDateTime) -> anyhow::Result<Replay> {
+    let mut replay: Replay =
+        serde_json::from_str(REPLAY_FIXTURE).context("the demo replay fixture is not valid")?;
+    let shift = shift(now);
+    replay.start += shift;
+    replay.end += shift;
+    for span in &mut replay.health {
+        span.from += shift;
+        span.to += shift;
+    }
+    for alert in &mut replay.alerts {
+        alert.fired_at += shift;
+        alert.resolved_at = alert.resolved_at.map(|at| at + shift);
+    }
+    Ok(replay)
+}
+
 /// Redacts and stores the demo changes the way agent data is stored, each with
 /// its own arrival time. Returns how many were new.
-pub async fn load(
+pub async fn load_changes(
     store: &Store,
     redactor: &Redactor,
     now: OffsetDateTime,
 ) -> anyhow::Result<usize> {
     let demo: Vec<DemoChange> =
         serde_json::from_str(FIXTURE).context("the demo fixture is not valid")?;
-    let shift = now - LENGTH - FIXTURE_START;
+    let shift = shift(now);
 
     let mut stored = 0;
     for DemoChange {
@@ -69,7 +163,9 @@ mod tests {
 
     async fn loaded() -> (Store, Vec<ChangeEvent>) {
         let store = memory_store().await;
-        load(&store, &Redactor::builtin(), NOW).await.unwrap();
+        load_changes(&store, &Redactor::builtin(), NOW)
+            .await
+            .unwrap();
         let changes = store
             .changes(&ChangeQuery {
                 since: NOW - Duration::hours(2),
@@ -119,6 +215,65 @@ mod tests {
     #[tokio::test]
     async fn loading_twice_stores_nothing_new() {
         let (store, _) = loaded().await;
-        assert_eq!(load(&store, &Redactor::builtin(), NOW).await.unwrap(), 0);
+        assert_eq!(
+            load_changes(&store, &Redactor::builtin(), NOW)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_window_matches_demo_changes() {
+        let (_, changes) = loaded().await;
+        let replay = replay(NOW).unwrap();
+        assert_eq!(replay.end, NOW);
+        assert_eq!(replay.start, NOW - LENGTH);
+        assert!(
+            changes
+                .iter()
+                .all(|c| (replay.start..replay.end).contains(&c.occurred_at))
+        );
+        let revoke = changes
+            .iter()
+            .find(|c| c.action == "RevokeSecurityGroupIngress")
+            .unwrap();
+        let closed = replay
+            .health
+            .iter()
+            .find(|s| s.service == "orders-db-sg")
+            .unwrap();
+        assert_eq!(closed.from, revoke.occurred_at);
+    }
+
+    #[test]
+    fn replay_fixture_refers_only_to_known_services() {
+        let replay = replay(NOW).unwrap();
+        let ids: HashSet<_> = replay.services.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids.len(), replay.services.len(), "service ids are unique");
+        let referenced = replay
+            .links
+            .iter()
+            .flatten()
+            .chain(replay.health.iter().map(|s| &s.service))
+            .chain(replay.alerts.iter().map(|a| &a.service));
+        for id in referenced {
+            assert!(ids.contains(id.as_str()), "unknown service {id}");
+        }
+        for service in &replay.services {
+            assert!(
+                service.column <= 2 && service.row <= 3,
+                "{} is off the map",
+                service.id
+            );
+        }
+    }
+
+    #[test]
+    fn health_spans_sit_inside_the_window() {
+        let replay = replay(NOW).unwrap();
+        for span in &replay.health {
+            assert!(replay.start <= span.from && span.from < span.to && span.to <= replay.end);
+        }
     }
 }
