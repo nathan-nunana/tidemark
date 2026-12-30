@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use time::{OffsetDateTime, UtcOffset};
 use ulid::Ulid;
 
@@ -9,7 +9,12 @@ use crate::{ChangeEvent, Kind, Risk, Source, Target};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IncomingChange {
-    #[serde(with = "time::serde::rfc3339")]
+    /// Always UTC. Converted when parsed, so a far-future offset fails here
+    /// rather than overflowing later.
+    #[serde(
+        serialize_with = "time::serde::rfc3339::serialize",
+        deserialize_with = "utc_rfc3339"
+    )]
     pub occurred_at: OffsetDateTime,
     pub source: Source,
     pub kind: Kind,
@@ -29,8 +34,23 @@ pub struct IncomingChange {
     pub revision: Option<String>,
 }
 
+fn utc_rfc3339<'de, D: Deserializer<'de>>(deserializer: D) -> Result<OffsetDateTime, D::Error> {
+    let parsed = time::serde::rfc3339::deserialize(deserializer)?;
+    // RFC 3339 can only write years 0000 to 9999, so a UTC time outside that
+    // range could be stored but never served back.
+    parsed
+        .checked_to_offset(UtcOffset::UTC)
+        .filter(|utc| (0..=9999).contains(&utc.year()))
+        .ok_or_else(|| {
+            D::Error::custom(format!(
+                "{parsed} is outside the supported range once converted to UTC"
+            ))
+        })
+}
+
 impl ChangeEvent {
-    /// Accepts a collector's change, with both timestamps converted to UTC.
+    /// Accepts a collector's change. `observed_at` is the server's clock and is
+    /// converted to UTC; `occurred_at` already is.
     #[must_use]
     pub fn from_incoming(
         incoming: IncomingChange,
@@ -40,7 +60,7 @@ impl ChangeEvent {
     ) -> Self {
         Self {
             id,
-            occurred_at: incoming.occurred_at.to_offset(UtcOffset::UTC),
+            occurred_at: incoming.occurred_at,
             observed_at: observed_at.to_offset(UtcOffset::UTC),
             source: incoming.source,
             kind: incoming.kind,
@@ -109,5 +129,23 @@ mod tests {
             PAYLOAD.replacen('{', r#"{"change_set_id": "01JH0000000000000000000000","#, 1);
         let err = serde_json::from_str::<IncomingChange>(&with_server_field).unwrap_err();
         assert!(err.to_string().contains("change_set_id"), "{err}");
+    }
+    #[test]
+    fn rejects_timestamps_outside_utc_range() {
+        for ts in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
+            let payload = PAYLOAD.replace("2026-12-30T03:14:07+01:00", ts);
+            let err = serde_json::from_str::<IncomingChange>(&payload).unwrap_err();
+            assert!(
+                err.to_string().contains("outside the supported range"),
+                "{ts}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stores_occurred_at_in_utc_on_parse() {
+        let incoming: IncomingChange = serde_json::from_str(PAYLOAD).unwrap();
+        assert_eq!(incoming.occurred_at, datetime!(2026-12-30 02:14:07 UTC));
+        assert!(incoming.occurred_at.offset().is_utc());
     }
 }

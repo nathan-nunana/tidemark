@@ -19,6 +19,9 @@ pub struct Redactor {
 }
 
 impl Redactor {
+    /// # Panics
+    ///
+    /// Never in practice: the patterns are fixed and covered by tests.
     #[must_use]
     pub fn builtin() -> Self {
         let rules = [
@@ -135,7 +138,7 @@ mod tests {
         assert!(matches!(redactor.redact_str(text), Cow::Borrowed(t) if t == text));
     }
 
-    fn change_with(diff: Value, links: Vec<String>) -> IncomingChange {
+    fn change_with(diff: &Value, links: &[&str]) -> IncomingChange {
         serde_json::from_value(json!({
             "occurred_at": "2026-12-30T02:14:07Z",
             "source": "kubernetes",
@@ -155,8 +158,8 @@ mod tests {
     #[test]
     fn redacts_nested_diff_strings() {
         let mut change = change_with(
-            json!({"spec": {"env": [{"name": "API_KEY", "value": "token: s3cr3t"}]}}),
-            vec![],
+            &json!({"spec": {"env": [{"name": "API_KEY", "value": "token: s3cr3t"}]}}),
+            &[],
         );
         Redactor::builtin().redact(&mut change);
         assert_eq!(
@@ -168,8 +171,8 @@ mod tests {
     #[test]
     fn redacts_tokens_in_link_query() {
         let mut change = change_with(
-            Value::Null,
-            vec!["https://ci.example.com/run?token=abc123&page=2".into()],
+            &Value::Null,
+            &["https://ci.example.com/run?token=abc123&page=2"],
         );
         Redactor::builtin().redact(&mut change);
         assert_eq!(
@@ -180,7 +183,7 @@ mod tests {
 
     #[test]
     fn redacts_summary() {
-        let mut change = change_with(Value::Null, vec![]);
+        let mut change = change_with(&Value::Null, &[]);
         change.summary = "rotated glpat-abcdefghij0123456789".into();
         Redactor::builtin().redact(&mut change);
         assert_eq!(change.summary, "rotated [redacted]");
