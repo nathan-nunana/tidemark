@@ -4,5 +4,7 @@
 //! cross-source timelines and correlation possible.
 
 mod event;
+mod incoming;
 
 pub use event::{ChangeEvent, Kind, Risk, RiskOutOfRange, Source, Target};
+pub use incoming::IncomingChange;

@@ -1,0 +1,113 @@
+use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, UtcOffset};
+use ulid::Ulid;
+
+use crate::{ChangeEvent, Kind, Risk, Source, Target};
+
+/// A change as a collector sends it. The server sets `id`, `observed_at` and
+/// `change_set_id`, so a payload that carries them is rejected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingChange {
+    #[serde(with = "time::serde::rfc3339")]
+    pub occurred_at: OffsetDateTime,
+    pub source: Source,
+    pub kind: Kind,
+    pub action: String,
+    pub actor: String,
+    pub target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<serde_json::Value>,
+    pub risk: Risk,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    pub raw_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+impl ChangeEvent {
+    /// Accepts a collector's change, with both timestamps converted to UTC.
+    #[must_use]
+    pub fn from_incoming(
+        incoming: IncomingChange,
+        id: Ulid,
+        observed_at: OffsetDateTime,
+        change_set_id: Ulid,
+    ) -> Self {
+        Self {
+            id,
+            occurred_at: incoming.occurred_at.to_offset(UtcOffset::UTC),
+            observed_at: observed_at.to_offset(UtcOffset::UTC),
+            source: incoming.source,
+            kind: incoming.kind,
+            action: incoming.action,
+            actor: incoming.actor,
+            target: incoming.target,
+            service: incoming.service,
+            summary: incoming.summary,
+            diff: incoming.diff,
+            risk: incoming.risk,
+            links: incoming.links,
+            raw_ref: incoming.raw_ref,
+            revision: incoming.revision,
+            change_set_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    const PAYLOAD: &str = r#"{
+        "occurred_at": "2026-12-30T03:14:07+01:00",
+        "source": "kubernetes",
+        "kind": "deploy",
+        "action": "update",
+        "actor": "unknown",
+        "target": {"cluster": "prod-eu-1", "namespace": "shop"},
+        "summary": "image web:1.42 → web:1.43",
+        "risk": 40,
+        "raw_ref": "k8s:shop/deployment/web@812"
+    }"#;
+
+    #[test]
+    fn deserialises_agent_payload() {
+        let incoming: IncomingChange = serde_json::from_str(PAYLOAD).unwrap();
+        assert_eq!(incoming.source, Source::Kubernetes);
+        assert_eq!(incoming.kind, Kind::Deploy);
+        assert_eq!(incoming.actor, "unknown");
+        assert_eq!(incoming.target.cluster.as_deref(), Some("prod-eu-1"));
+        assert_eq!(incoming.target.namespace.as_deref(), Some("shop"));
+        assert_eq!(incoming.risk.get(), 40);
+        assert!(incoming.diff.is_none());
+        assert!(incoming.links.is_empty());
+    }
+
+    #[test]
+    fn normalises_occurred_at_to_utc() {
+        let incoming: IncomingChange = serde_json::from_str(PAYLOAD).unwrap();
+        let event = ChangeEvent::from_incoming(
+            incoming,
+            Ulid::nil(),
+            datetime!(2026-12-30 03:20:00 +01:00),
+            Ulid::nil(),
+        );
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["occurred_at"], "2026-12-30T02:14:07Z");
+        assert_eq!(json["observed_at"], "2026-12-30T02:20:00Z");
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let with_server_field =
+            PAYLOAD.replacen('{', r#"{"change_set_id": "01JH0000000000000000000000","#, 1);
+        let err = serde_json::from_str::<IncomingChange>(&with_server_field).unwrap_err();
+        assert!(err.to_string().contains("change_set_id"), "{err}");
+    }
+}
