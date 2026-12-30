@@ -31,7 +31,8 @@ pub struct IncomingChange {
     pub links: Vec<String>,
     pub raw_ref: String,
     /// Exact IDs this change shares with related ones: a commit SHA, an
-    /// image digest (`sha256:...`) or a pipeline (`gitlab-pipeline:<host>/<id>`).
+    /// image digest (`sha256:...`), a pipeline (`gitlab-pipeline:<host>/<id>`)
+    /// or an Argo CD sync (`argocd-sync:<cluster>/<namespace>/<app>/<started>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
     /// The collector found the change after the fact, for example when it

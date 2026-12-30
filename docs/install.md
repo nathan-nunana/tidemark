@@ -109,7 +109,7 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
 ```
 
-The chart gives the agent get, list and watch on the seven types it watches and on Events, which explain why a workload is unhealthy, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
+The chart gives the agent get, list and watch on the seven types it watches, on Argo CD's Applications for syncs, and on Events, which explain why a workload is unhealthy, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
 
 Check it: on the Sources screen, `Kubernetes prod-eu-1` says **Yes** under "Names who", with "Audit log from CloudWatch Logs", and no warning. Then make a change and find it on the Changes screen with your IAM identity as the actor, usually within a minute:
 
@@ -218,7 +218,13 @@ In GitLab, add a webhook to each group or project you want, under **Settings →
 
 Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
-## 7. Terraform
+## 7. Argo CD
+
+The agent watches Argo CD's Applications on its own when the cluster serves them, and logs `Argo CD's Applications aren't served here` when it doesn't. A finished sync shows as a change in the namespace the app deploys to. Argo CD's tracking label or annotation on each resource it manages, which it adds by default, names the app, so a rollout that Argo CD wrote while a sync ran joins that sync. An agent started before Argo CD was installed finds it at its next restart.
+
+Check it: sync an app, and the Changes screen shows `Synced <app> to <commit>` with the rollout it caused in the same change.
+
+## 8. Terraform
 
 CI posts each plan it applies, right after the apply succeeds. Create a token for CI and give it to the server:
 
@@ -243,7 +249,7 @@ terraform show -json plan.tfplan | curl --fail --silent --show-error \
 
 Check it: the request answers 202 with `"accepted": 1`, and the apply shows on the Changes screen with the pipeline that ran it.
 
-## 8. Service links
+## 9. Service links
 
 To draw what each service depends on as lines on the Replay map, and to let ranking favour changes to what an alerting service depends on, write a services file starting from [`deploy/services.example.yaml`](../deploy/services.example.yaml) and give it to the chart:
 
@@ -256,7 +262,7 @@ Names are the ones the map shows: a workload's `app.kubernetes.io/name` label, e
 
 A workload or AWS resource without an `app.kubernetes.io/name` label or a service tag can still count towards its service: list its name or ARN under that service's `resources`.
 
-## 9. Alerts
+## 10. Alerts
 
 To mark alerts on the Replay screen, create a token for Alertmanager or Grafana and give it to the server:
 
@@ -294,7 +300,7 @@ PagerDuty incidents carry no cluster or namespace, so only users who see everyth
 
 Tidemark reads the labels `cluster`, `namespace`, `service` (or `app_kubernetes_io_name`, or `app`), `aws_account` and `severity`. Add `cluster` with Prometheus's `external_labels`, because an alert without it is shown only to users who see everything. Check it: fire a test alert, and it shows on the Replay slider at its start time.
 
-## 10. Ranking
+## 11. Ranking
 
 While an alert fires, the Replay screen lists the changes most likely to have caused it, with the points each rule gave. The defaults need no setup. To tune them, start from [`deploy/ranking.example.yaml`](../deploy/ranking.example.yaml), add your CI roles to `automation_actors` so their changes don't count as a person's, and give it to the chart:
 

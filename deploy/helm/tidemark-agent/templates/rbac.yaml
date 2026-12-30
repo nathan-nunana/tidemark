@@ -1,5 +1,6 @@
 # What the agent may read: get, list and watch on the seven types it watches,
-# and on Events for why workloads fail, and nothing else. It has no access to
+# on Argo CD's Applications for syncs, and on Events for why workloads fail,
+# and nothing else. It has no access to
 # Secrets and no write access.
 apiVersion: v1
 kind: ServiceAccount
@@ -28,6 +29,9 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["events"]

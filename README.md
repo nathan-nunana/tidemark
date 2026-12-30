@@ -102,7 +102,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 
 ## Kubernetes agent
 
-`tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HorizontalPodAutoscalers and Nodes, and posts their spec changes to the server. It starts with a list of what exists and reports only what changes after that. It reads its cluster from the pod's service account or from `KUBECONFIG`.
+`tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HorizontalPodAutoscalers and Nodes, and posts their spec changes to the server. It also watches Argo CD's Applications when the cluster serves them, and posts each finished sync. It starts with a list of what exists and reports only what changes after that. It reads its cluster from the pod's service account or from `KUBECONFIG`.
 
 | Flag | Environment variable | What it is |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | `--audit-tls-cert` | `TIDEMARK_AUDIT_TLS_CERT` | PEM certificate chain the audit intake serves; the webhook kubeconfig's `certificate-authority` must trust it |
 | `--audit-tls-key` | `TIDEMARK_AUDIT_TLS_KEY` | PEM private key for `--audit-tls-cert` |
 
-The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types and on Events, with no access to Secrets or Pods and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or read on Secrets it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, on Argo CD's Applications and on Events, with no access to Secrets or Pods and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or on Applications, or read on Secrets, it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
 
 The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy, a certificate and the webhook config. The intake serves HTTPS only, because the API server reads the webhook config as a kubeconfig and client-go sends a kubeconfig's token only over TLS: with an `http://` server, every batch arrives without its token and is refused. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. A `kubectl scale` also has to match the replica count it asked for, because Kubernetes records no write time for a scale. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 

@@ -1,3 +1,4 @@
+mod argocd;
 mod audit;
 mod audit_source;
 mod configmap;
@@ -158,17 +159,18 @@ async fn main() -> anyhow::Result<()> {
     let buffer = Buffer::default();
     let mut tasks = JoinSet::new();
     let health = spawn_health(&mut tasks, &client, &server, &cluster);
-    let mut watch =
-        |task: fn(kube::Client, Arc<str>, Hasher, Option<OffsetDateTime>, Buffer, Health) -> _| {
-            tasks.spawn(task(
-                client.clone(),
-                cluster.clone(),
-                hasher.clone(),
-                offline_since,
-                buffer.clone(),
-                health.clone(),
-            ));
-        };
+    let syncs = spawn_argocd(&mut tasks, &client, &cluster, offline_since, &buffer).await;
+    let mut watch = |task: fn(Watch) -> _| {
+        tasks.spawn(task(Watch {
+            client: client.clone(),
+            cluster: cluster.clone(),
+            hasher: hasher.clone(),
+            offline_since,
+            syncs: syncs.clone(),
+            buffer: buffer.clone(),
+            health: health.clone(),
+        }));
+    };
     watch(watch_type::<Deployment>);
     watch(watch_type::<StatefulSet>);
     watch(watch_type::<DaemonSet>);
@@ -234,6 +236,30 @@ fn spawn_health(
         async move { server.report_health(batch).await }
     }));
     health
+}
+
+/// Watches Argo CD's Applications, when the cluster serves them. Returns the
+/// syncs the workload watchers join their changes to.
+async fn spawn_argocd(
+    tasks: &mut JoinSet<()>,
+    client: &kube::Client,
+    cluster: &Arc<str>,
+    offline_since: Option<OffsetDateTime>,
+    buffer: &Buffer,
+) -> argocd::Syncs {
+    let syncs = argocd::Syncs::default();
+    if argocd::installed(client).await {
+        tasks.spawn(argocd::run(
+            client.clone(),
+            cluster.clone(),
+            offline_since,
+            syncs.clone(),
+            buffer.clone(),
+        ));
+    } else {
+        tracing::info!("Argo CD's Applications aren't served here; not watching syncs");
+    }
+    syncs
 }
 
 /// The audit log readers that are on, by the names heartbeats use.
@@ -312,21 +338,26 @@ async fn heartbeats(server: push::Server, beat: Beat) {
     }
 }
 
-fn watch_type<K: Watched>(
+/// What each type's watcher shares.
+struct Watch {
     client: kube::Client,
     cluster: Arc<str>,
     hasher: Hasher,
     offline_since: Option<OffsetDateTime>,
+    syncs: argocd::Syncs,
     buffer: Buffer,
     health: Health,
-) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+}
+
+fn watch_type<K: Watched>(w: Watch) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(watch::run::<K>(
-        client,
-        cluster,
-        hasher,
-        offline_since,
-        buffer,
-        health,
+        w.client,
+        w.cluster,
+        w.hasher,
+        w.offline_since,
+        w.syncs,
+        w.buffer,
+        w.health,
     ))
 }
 
