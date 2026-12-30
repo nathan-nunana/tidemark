@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { alertAt, diffLines, ms, nodeFor, statusAt } from './replay.ts';
+import { alertAt, diffLines, ms, nodeFor, replayFromChanges, statusAt } from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -58,5 +58,40 @@ describe('diffLines', () => {
       { sign: '+', text: 'data.cache_ttl: 120s' },
     ]);
     expect(diffLines(undefined)).toEqual([]);
+  });
+});
+
+describe('replayFromChanges', () => {
+  const now = ms('2026-12-30T04:00:00Z');
+  const replay = replayFromChanges(
+    [
+      change({ id: 'a', service: 'payments', occurred_at: '2026-12-30T03:10:00Z' }),
+      change({ id: 'b', service: 'payments', occurred_at: '2026-12-30T03:20:00Z' }),
+      change({ id: 'c', target: { name: 'search-config' }, occurred_at: '2026-12-30T03:30:00Z' }),
+      change({
+        id: 'd',
+        source: 'cloudtrail',
+        service: 'orders-db',
+        target: { name: 'orders-db-sg' },
+        occurred_at: '2026-12-30T03:40:00Z',
+      }),
+    ],
+    now,
+  );
+
+  it('covers the last 2 hours with no health, alerts or links', () => {
+    expect(replay.start).toBe('2026-12-30T02:00:00.000Z');
+    expect(replay.end).toBe('2026-12-30T04:00:00.000Z');
+    expect([replay.health, replay.alerts, replay.links]).toEqual([[], [], []]);
+  });
+
+  it('draws one node per service, or per target without one', () => {
+    expect(replay.services.map((s) => [s.id, s.column, s.row, s.healthy])).toEqual([
+      ['payments', 1, 0, '2 changes'],
+      ['search-config', 2, 0, '1 change'],
+      ['orders-db', 0, 0, '1 change'],
+    ]);
+    const searchChange = change({ id: 'e', target: { name: 'search-config' } });
+    expect(nodeFor(replay, searchChange)?.id).toBe('search-config');
   });
 });

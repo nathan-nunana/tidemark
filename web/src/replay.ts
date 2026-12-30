@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
-import { type Change, changeListSchema } from './changes.ts';
+import { type Change, changeListSchema, sourceLabels } from './changes.ts';
 
 const iso = z.iso.datetime();
 
@@ -9,7 +9,7 @@ const mapServiceSchema = z.object({
   name: z.string(),
   kind: z.string(),
   column: z.number().int().min(0).max(2),
-  row: z.number().int().min(0).max(3),
+  row: z.number().int().min(0),
   service: z.string().optional(),
   resource: z.string().optional(),
   healthy: z.string(),
@@ -118,22 +118,93 @@ export function diffLines(diff: unknown): { sign: '-' | '+'; text: string }[] {
 
 export type ReplayState =
   | { state: 'loading' }
-  | { state: 'loaded'; replay: Replay; changes: Change[] }
+  | { state: 'loaded'; replay: Replay; changes: Change[]; health: boolean }
   | { state: 'unavailable'; reason: string }
   | { state: 'failed'; reason: string };
 
-const errorSchema = z.object({ error: z.string() });
+/** How far back Replay looks when there is no demo to play. */
+const WINDOW_MS = 2 * 60 * 60 * 1000;
+
+/** Nothing records health yet, so outside the demo Replay shows changes alone. */
+async function changesOnly(init: RequestInit): Promise<ReplayState> {
+  const response = await fetch('/v1/changes?since=2h&limit=1000', init);
+  if (!response.ok) {
+    return { state: 'failed', reason: `The server answered ${String(response.status)}` };
+  }
+  const { changes } = changeListSchema.parse(await response.json());
+  if (changes.length === 0) {
+    return {
+      state: 'unavailable',
+      reason:
+        'No changes in the last 2 hours. Replay shows changes until Tidemark collects health; start the server with --demo to see a sample incident',
+    };
+  }
+  return {
+    state: 'loaded',
+    replay: replayFromChanges(changes, Date.now()),
+    changes,
+    health: false,
+  };
+}
+
+/** Sources whose changes happen outside the cluster, drawn in the first column. */
+const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform']);
+
+/**
+ * A replay of the last 2 hours with a node for each service that changed, or
+ * for each target when a change names no service. It has no health spans,
+ * alerts or links, because nothing records those yet.
+ */
+export function replayFromChanges(changes: readonly Change[], now: number): Replay {
+  const nodes = new Map<
+    string,
+    { service?: string; resource?: string; source: Change['source']; count: number }
+  >();
+  for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
+    const id = change.service ?? change.target?.name;
+    if (id === undefined) continue;
+    const node = nodes.get(id);
+    if (node) node.count += 1;
+    else
+      nodes.set(id, {
+        ...(change.service === undefined ? { resource: id } : { service: id }),
+        source: change.source,
+        count: 1,
+      });
+  }
+  const rows = [0, 0, 0];
+  let inside = 0;
+  const services = [...nodes.entries()].map(([id, node]): MapService => {
+    const column = OUTSIDE.has(node.source) ? 0 : 1 + (inside++ % 2);
+    const row = rows[column] ?? 0;
+    rows[column] = row + 1;
+    return {
+      id,
+      name: id,
+      kind: sourceLabels[node.source],
+      column,
+      row,
+      ...(node.service === undefined ? {} : { service: node.service }),
+      ...(node.resource === undefined ? {} : { resource: node.resource }),
+      healthy: node.count === 1 ? '1 change' : `${String(node.count)} changes`,
+    };
+  });
+  return {
+    start: new Date(now - WINDOW_MS).toISOString(),
+    end: new Date(now).toISOString(),
+    services,
+    links: [],
+    health: [],
+    alerts: [],
+  };
+}
 
 export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
   const init = signal ? { signal } : {};
   try {
     const response = await fetch('/v1/demo/replay', init);
     if (response.status === 404) {
-      const body = errorSchema.safeParse(await response.json().catch(() => null));
-      return {
-        state: 'unavailable',
-        reason: body.success ? body.data.error : 'There is nothing to replay yet',
-      };
+      return await changesOnly(init);
     }
     if (!response.ok) {
       return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -147,7 +218,7 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
       return { state: 'failed', reason: `The server answered ${String(changesResponse.status)}` };
     }
     const { changes } = changeListSchema.parse(await changesResponse.json());
-    return { state: 'loaded', replay, changes };
+    return { state: 'loaded', replay, changes, health: true };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { state: 'failed', reason: 'The server sent a replay in an unexpected shape' };
