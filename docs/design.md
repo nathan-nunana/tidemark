@@ -133,11 +133,11 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 | links | list of URLs | PR, pipeline run, CloudTrail event, Argo app |
 | raw_ref | string | Pointer to the original event, not a copy |
 | observed_at | timestamp (UTC) | When Tidemark received it; shows late events |
-| revision | string, optional | Commit SHA, image digest or pipeline ID |
+| revisions | list of strings, up to 8 | Exact IDs: a commit SHA, an image digest (`sha256:…`) or a pipeline (`gitlab-pipeline:<host>/<id>`) |
 | found_late | bool | The collector found it after the fact, so `occurred_at` may be only when it was found |
 | change_set_id | ULID | The change set this event belongs to |
 
-**Change sets.** Events join one change set when they share a commit SHA, image digest, pipeline ID or Argo CD revision. Events that only look related, such as the same service within 10 minutes, are labelled “possibly related” and never merged silently.
+**Change sets.** Events join one change set when they share any one revision: a commit SHA, image digest, pipeline ID or Argo CD revision. An event can carry several, such as a pipeline’s commit and pipeline ID, so an event that shares revisions with two change sets merges them into the older one. Events that only look related, such as the same service within 10 minutes, are labelled “possibly related” and never merged silently.
 
 **Service mapping and dependencies.** Tidemark reads `app.kubernetes.io/name` labels and AWS tags first, then a `services.yaml` file for the rest. That file also lists what each service depends on, such as `checkout` depending on `orders-db`, because the cause is often upstream.
 
