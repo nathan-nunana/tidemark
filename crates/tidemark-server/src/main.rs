@@ -1,8 +1,5 @@
 mod api;
 mod app;
-// Queries and retention are wired in by later changes; until then only
-// their tests use them.
-#[cfg_attr(not(test), expect(dead_code))]
 mod store;
 
 use std::{fmt, net::SocketAddr};
@@ -31,6 +28,15 @@ struct Args {
     /// Bearer token agents must send to POST /v1/events. Ingest is off without it.
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
+
+    /// Days to keep changes, counted from when each change happened.
+    #[arg(
+        long,
+        env = "TIDEMARK_RETENTION_DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    retention_days: u16,
 }
 
 // Written by hand so the ingest token never reaches a log line.
@@ -40,6 +46,7 @@ impl fmt::Debug for Args {
             .field("listen", &self.listen)
             .field("database_url", &self.database_url)
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
+            .field("retention_days", &self.retention_days)
             .finish()
     }
 }
@@ -70,6 +77,11 @@ async fn main() -> anyhow::Result<()> {
         })?;
     tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = args.ingest_token.is_some(), "listening");
 
+    tokio::spawn(expire_old_changes(
+        store.clone(),
+        time::Duration::days(args.retention_days.into()),
+    ));
+
     axum::serve(
         listener,
         app::router(app::AppState::new(store, args.ingest_token)),
@@ -77,6 +89,20 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .context("server stopped unexpectedly")
+}
+
+/// Deletes changes past retention at startup and then every hour.
+async fn expire_old_changes(store: store::Store, retention: time::Duration) {
+    let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
+    loop {
+        every_hour.tick().await;
+        let cutoff = time::OffsetDateTime::now_utc() - retention;
+        match store.delete_older_than(cutoff).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "expired old changes"),
+            Err(err) => tracing::error!(error = format!("{err:#}"), "could not expire old changes"),
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -111,5 +137,12 @@ mod tests {
     fn args_debug_hides_ingest_token() {
         let args = Args::parse_from(["tidemark", "--ingest-token", "abc"]);
         assert!(!format!("{args:?}").contains("abc"), "{args:?}");
+    }
+
+    #[test]
+    fn retention_defaults_to_90_days_and_rejects_zero() {
+        let args = Args::parse_from(["tidemark"]);
+        assert_eq!(args.retention_days, 90);
+        assert!(Args::try_parse_from(["tidemark", "--retention-days", "0"]).is_err());
     }
 }
