@@ -50,9 +50,14 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
+| `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
+
+## Sources screen
+
+The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, and GitLab. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. Signed-in users only see the rows their teams cover.
 
 ## Sign-in and teams
 

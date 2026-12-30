@@ -225,3 +225,10 @@ if curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m" | grep -q kind-test-s
   fail "a Secret value reached the server"
 fi
 echo "PASS: the Secret change reached the server without its value"
+
+# The agent's heartbeats say it reads the audit log, so its cluster names who.
+names_who=$(curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, sys
+rows = [r for r in json.load(sys.stdin)["sources"] if r["source"] == "kubernetes"]
+print(" ".join("%s=%s" % (r.get("name"), r["names_who"]) for r in rows))')
+[[ $names_who == *"=True"* ]] || fail "the Sources list doesn't say the cluster names who: $names_who"
+echo "PASS: the Sources list says the cluster names who"

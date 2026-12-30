@@ -56,7 +56,7 @@ Slice 4 ships in two parts. The first lets a change carry several revisions and 
 
 Slice 5 ships in two parts, and both are built. The first has the server's SQS reader, the mapping of write calls to kinds, and a Terraform module for one account across regions. The second adds the `LookupEvents` backfill at setup. Many accounts arrive with packaging.
 
-Slice 6 ships in two parts. The first has OIDC sign-in, team scopes from a teams file, the read audit log, and the end of the loopback-only rule when sign-in is set up. The second adds per-source retention and the Sources screen.
+Slice 6 ships in two parts, and both are built. The first has OIDC sign-in, team scopes from a teams file, the read audit log, and the end of the loopback-only rule when sign-in is set up. The second adds per-source retention and the Sources screen, whose "can name who" for a cluster comes from the agent's heartbeat.
 
 **Gate:** 3 teams keep v0.1 running for a month.
 

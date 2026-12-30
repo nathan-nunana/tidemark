@@ -36,6 +36,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - Team scopes from a teams file (`--teams-file`): each user sees only the clusters, namespaces, AWS accounts and GitLab paths their OIDC groups cover.
 - The read audit log records every signed-in API request. Admins read it at `GET /v1/audit`.
 - `GET /v1/me`, and the signed-in user's name and a sign-out button in the UI.
+- `--source-retention` keeps changes from each source for its own number of days.
+- Sources screen and `GET /v1/sources`: each cluster, AWS account and GitLab, with whether it names who, its last event, its retention and any offline agent.
+- Agent heartbeats say which audit log readers are on.
 
 ### Fixed
 
