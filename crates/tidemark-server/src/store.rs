@@ -329,6 +329,15 @@ pub(crate) mod tests {
         Store::connect("sqlite::memory:").await.unwrap()
     }
 
+    pub(crate) async fn stored_by_ref(store: &Store, raw_ref: &str) -> ChangeEvent {
+        let row = sqlx::query("SELECT * FROM change_events WHERE raw_ref = ?")
+            .bind(raw_ref)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        row_to_event(&row).unwrap()
+    }
+
     async fn change_set_ids(store: &Store) -> Vec<(String, String)> {
         sqlx::query_as("SELECT raw_ref, change_set_id FROM change_events ORDER BY raw_ref")
             .fetch_all(&store.pool)
