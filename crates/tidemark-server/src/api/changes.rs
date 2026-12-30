@@ -131,14 +131,32 @@ fn to_query(params: ListParams, now: OffsetDateTime) -> Result<ChangeQuery, ApiE
     })
 }
 
-/// A duration back from `now`, such as `2h` or `30m`, or an RFC 3339 time.
+/// A duration back from `now`, such as `90s`, `30m`, `2h` or `7d`, or an
+/// RFC 3339 time.
 fn parse_since(since: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
-    if let Ok(ago) = humantime::parse_duration(since) {
-        return time::Duration::try_from(ago)
-            .ok()
-            .and_then(|ago| now.checked_sub(ago));
+    if let Some(ago) = parse_duration(since) {
+        return now.checked_sub(ago);
     }
     OffsetDateTime::parse(since, &Rfc3339).ok()
+}
+
+fn parse_duration(text: &str) -> Option<time::Duration> {
+    let split = text.len().checked_sub(1)?;
+    let (amount, unit) = text.split_at(split);
+    if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let amount: i64 = amount.parse().ok()?;
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    amount
+        .checked_mul(seconds_per_unit)
+        .map(time::Duration::seconds)
 }
 
 #[cfg(test)]
@@ -274,5 +292,26 @@ mod tests {
             body["error"],
             "reads are only served to localhost until the read API has authentication"
         );
+    }
+
+    #[test]
+    fn parses_since_units_and_rejects_others() {
+        let now = OffsetDateTime::now_utc();
+        let cases = [
+            ("90s", 90),
+            ("30m", 30 * 60),
+            ("2h", 2 * 3600),
+            ("7d", 7 * 86_400),
+        ];
+        for (since, seconds) in cases {
+            assert_eq!(
+                super::parse_since(since, now),
+                Some(now - Duration::seconds(seconds)),
+                "{since}"
+            );
+        }
+        for bad in ["2x", "h", "", "-1h", "1.5h", "99999999999999999999d"] {
+            assert_eq!(super::parse_since(bad, now), None, "{bad}");
+        }
     }
 }
