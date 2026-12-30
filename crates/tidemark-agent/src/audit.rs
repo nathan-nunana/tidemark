@@ -316,7 +316,7 @@ pub(crate) mod tests {
             },
             "responseStatus": {"code": 200},
             "requestObject": {"spec": {"template": {"spec": {"containers": [
-                {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
+                {"name": "app", "env": [{"name": "DB_HOST", "value": "test-only-marker"}]}
             ]}}}},
             "responseObject": {
                 "metadata": {
@@ -328,7 +328,7 @@ pub(crate) mod tests {
                     ]
                 },
                 "spec": {"template": {"spec": {"containers": [
-                    {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
+                    {"name": "app", "env": [{"name": "DB_HOST", "value": "test-only-marker"}]}
                 ]}}}
             },
             "requestReceivedTimestamp": "2026-12-30T02:14:06.900000Z",
@@ -349,9 +349,9 @@ pub(crate) mod tests {
     #[test]
     fn audit_event_keeps_no_body_fields() {
         let parsed = event(&json!({}));
-        assert!(!format!("{parsed:?}").contains("hunter2"));
+        assert!(!format!("{parsed:?}").contains("test-only-marker"));
         let found = read(parsed, "kind").unwrap();
-        assert!(!format!("{found:?}").contains("hunter2"));
+        assert!(!format!("{found:?}").contains("test-only-marker"));
     }
 
     #[test]
@@ -392,7 +392,7 @@ pub(crate) mod tests {
             "level": "Metadata",
             "verb": "update",
             "objectRef": {"resource": "secrets", "namespace": "shop", "name": "db", "apiVersion": "v1"},
-            "requestObject": {"data": {"password": "aHVudGVyMg=="}},
+            "requestObject": {"data": {"db-host": "dGVzdC1vbmx5LW1hcmtlcg=="}},
             "responseObject": null
         }));
         let Some(Found::Secret(change)) = read(secret, "kind") else {
@@ -408,7 +408,7 @@ pub(crate) mod tests {
         assert_eq!(change.occurred_at.unix_timestamp(), 1_798_596_847);
         assert!(change.diff.is_none());
         let json = serde_json::to_string(&change).unwrap();
-        assert!(!json.contains("aHVudGVyMg"), "{json}");
+        assert!(!json.contains("dGVzdC1vbmx5"), "{json}");
     }
 
     #[test]
