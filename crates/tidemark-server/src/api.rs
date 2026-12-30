@@ -4,6 +4,7 @@ mod agents;
 mod changes;
 mod demo;
 mod ingest;
+mod webhooks;
 
 use axum::{
     Json, Router,
@@ -22,6 +23,12 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(agents::routes(state))
         .merge(changes::routes())
         .merge(demo::routes())
+}
+
+/// The only routes the webhook listener serves. It may listen beyond
+/// loopback, so nothing here reads stored changes.
+pub fn webhook_routes(state: &AppState) -> Router<AppState> {
+    webhooks::routes(state)
 }
 
 #[derive(Debug)]
