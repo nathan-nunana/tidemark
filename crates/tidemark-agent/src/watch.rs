@@ -136,6 +136,7 @@ impl<K: Watched> Tracker<K> {
                 if action == "delete" { "/deleted" } else { "" },
             ),
             revision: object.revision(),
+            found_late: false,
         }
     }
 }

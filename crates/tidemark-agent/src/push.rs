@@ -212,6 +212,7 @@ mod tests {
             links: Vec::new(),
             raw_ref: format!("k8s:test/{n}"),
             revision: None,
+            found_late: false,
         }
     }
 

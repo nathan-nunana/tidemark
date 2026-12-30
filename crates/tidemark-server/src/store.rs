@@ -206,6 +206,7 @@ fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
             .unwrap_or_default(),
         raw_ref: row.try_get("raw_ref")?,
         revision: row.try_get("revision")?,
+        found_late: row.try_get::<i64, _>("found_late")? != 0,
         change_set_id: Ulid::from_str(&row.try_get::<String, _>("change_set_id")?)?,
     })
 }
@@ -256,8 +257,8 @@ async fn insert(
     let result = sqlx::query(
         "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
          cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
-         diff, risk, links, raw_ref, revision, change_set_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         diff, risk, links, raw_ref, revision, found_late, change_set_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (source, raw_ref) DO NOTHING",
     )
     .bind(event.id.to_string())
@@ -285,6 +286,7 @@ async fn insert(
     )
     .bind(&event.raw_ref)
     .bind(&event.revision)
+    .bind(i64::from(event.found_late))
     .bind(event.change_set_id.to_string())
     .execute(&mut **tx)
     .await?;
@@ -387,6 +389,18 @@ pub(crate) mod tests {
                 duplicates: 1
             }
         );
+    }
+
+    #[tokio::test]
+    async fn found_late_round_trips_through_the_store() {
+        let store = memory_store().await;
+        let mut late = incoming(Source::Kubernetes, "k8s:late", None);
+        late.found_late = true;
+        let on_time = incoming(Source::Kubernetes, "k8s:on-time", None);
+        store.ingest(vec![late, on_time], NOW).await.unwrap();
+
+        assert!(stored_by_ref(&store, "k8s:late").await.found_late);
+        assert!(!stored_by_ref(&store, "k8s:on-time").await.found_late);
     }
 
     #[tokio::test]
