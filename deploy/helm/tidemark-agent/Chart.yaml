@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tidemark-agent
+description: Tidemark agent, which watches one Kubernetes cluster and sends its changes to the Tidemark server
+type: application
+version: 0.1.0
+appVersion: "0.0.0"

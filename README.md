@@ -16,8 +16,8 @@ Tidemark is in early development and nothing here is ready to run against a real
 | `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
 | `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
 | `web` | React web UI, embedded in the server binary by release builds |
-| `deploy/kubernetes` | RBAC for the agent |
-| `scripts` | The kind integration test |
+| `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
+| `scripts` | The kind integration test and the Helm install test |
 | `docs` | Design doc and logo |
 
 The `tm` CLI and the other collectors will get their own crates when work on them starts.
@@ -49,6 +49,8 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
+| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/webhooks/gitlab`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
+| `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
@@ -76,6 +78,22 @@ Then `--listen` may be any address, and every page and read needs a sign-in. Ses
 
 Every signed-in request under `/v1` is written to the read audit log with the user, path and status. Admins read it at `GET /v1/audit`. It expires with `--retention-days`. `--demo` can't be combined with sign-in.
 
+## Install with Helm
+
+There are two images, `ghcr.io/nathan-nunana/tidemark` and `ghcr.io/nathan-nunana/tidemark-agent`, published for each `vX.Y.Z` tag, and a chart for each in `deploy/helm`. The server runs once; an agent runs in every cluster you watch. Both charts take tokens from Secrets you create, never from values.
+
+```bash
+kubectl create namespace tidemark
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key=$(openssl rand -hex 32)
+helm install tidemark deploy/helm/tidemark -n tidemark --set ingestToken.existingSecret=tidemark-ingest
+helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
+  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
+  --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
+```
+
+Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidemark port-forward statefulset/tidemark 7800` and open http://localhost:7800. Set `oidc.*` in the server chart to serve it to your team. `just helm-test` installs both charts in a kind cluster with images built from this checkout.
+
 ## Kubernetes agent
 
 `tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HorizontalPodAutoscalers and Nodes, and posts their spec changes to the server. It starts with a list of what exists and reports only what changes after that. It reads its cluster from the pod's service account or from `KUBECONFIG`.
@@ -92,7 +110,7 @@ Every signed-in request under `/v1` is written to the read audit log with the us
 | `--audit-tls-cert` | `TIDEMARK_AUDIT_TLS_CERT` | PEM certificate chain the audit intake serves; the webhook kubeconfig's `certificate-authority` must trust it |
 | `--audit-tls-key` | `TIDEMARK_AUDIT_TLS_KEY` | PEM private key for `--audit-tls-cert` |
 
-`deploy/kubernetes/agent.yaml` creates its namespace, ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
 
 The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy, a certificate and the webhook config. The intake serves HTTPS only, because the API server reads the webhook config as a kubeconfig and client-go sends a kubeconfig's token only over TLS: with an `http://` server, every batch arrives without its token and is refused. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. A `kubectl scale` also has to match the replica count it asked for, because Kubernetes records no write time for a scale. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 

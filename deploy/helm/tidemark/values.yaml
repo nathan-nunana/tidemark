@@ -1,0 +1,65 @@
+image:
+  repository: ghcr.io/nathan-nunana/tidemark
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Secret holding the bearer token agents send. Required. Create it with:
+#   kubectl create secret generic tidemark-ingest --from-literal=token=$(openssl rand -hex 32)
+ingestToken:
+  existingSecret: ""
+  key: token
+
+# Days to keep changes, and overrides per source such as "kubernetes=30,cloudtrail=180".
+retentionDays: 90
+sourceRetention: ""
+
+# SQLite lives on this volume. The server runs as one replica.
+persistence:
+  size: 10Gi
+  storageClass: ""
+
+# Without OIDC the UI and read API answer only on the pod's loopback address:
+# reach them with `kubectl port-forward`. With OIDC every read needs a sign-in
+# and the UI is served on the `http` port of the Service.
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: ""
+  # Secret holding the client secret.
+  existingSecret: ""
+  key: client-secret
+  # Where users reach Tidemark, ending in /. Must be HTTPS.
+  publicUrl: ""
+  scopes: "openid,email,profile"
+  # The teams file: which OIDC groups read which clusters, namespaces, AWS
+  # accounts and GitLab paths. See deploy/teams.example.yaml.
+  teams: ""
+
+# GitLab webhooks. Secret holding the webhook's secret token.
+gitlab:
+  existingSecret: ""
+  key: webhook-secret
+
+cloudtrail:
+  # The SQS queue the Terraform module in deploy/terraform/cloudtrail creates.
+  queueUrl: ""
+  backfillRegions: []
+  backfillDays: 90
+
+# Annotate it for IRSA or Pod Identity when CloudTrail is on, such as
+# eks.amazonaws.com/role-arn.
+serviceAccount:
+  annotations: {}
+
+service:
+  type: ClusterIP
+  # UI and read API; only in the Service when OIDC is on.
+  port: 7800
+  # Agents and GitLab webhooks.
+  intakePort: 7801
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

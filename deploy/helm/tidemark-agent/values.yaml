@@ -1,0 +1,39 @@
+image:
+  repository: ghcr.io/nathan-nunana/tidemark-agent
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The name this cluster is shown under, such as prod-eu-1. Required.
+cluster: ""
+
+# The server's intake address, such as http://tidemark.tidemark:7801. Required.
+serverUrl: ""
+
+# Secret holding the server's ingest token. Required. The same token as the
+# server's ingestToken secret.
+ingestToken:
+  existingSecret: ""
+  key: token
+
+# Secret holding the key ConfigMap values are hashed with: 32 bytes or more,
+# kept the same across restarts. Required. Create it with:
+#   kubectl create secret generic tidemark-hmac --from-literal=key=$(openssl rand -hex 32)
+hmacKey:
+  existingSecret: ""
+  key: key
+
+# EKS: the cluster's CloudWatch Logs group, such as /aws/eks/prod/cluster,
+# so changes name who made them. Needs the cluster's audit log type on, and
+# logs:FilterLogEvents on the group through IRSA or Pod Identity.
+auditLogGroup: ""
+
+# Annotate it for IRSA when auditLogGroup is set, such as
+# eks.amazonaws.com/role-arn.
+serviceAccount:
+  annotations: {}
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

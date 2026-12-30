@@ -3,7 +3,7 @@ default:
     @just --list
 
 # Run every check CI runs
-check: rust-check web-check terraform-check
+check: rust-check web-check terraform-check helm-check
 
 rust-check:
     cargo fmt --all --check
@@ -23,6 +23,10 @@ terraform-check:
     terraform fmt -check -recursive deploy/terraform
     cd deploy/terraform/cloudtrail/example && terraform init -backend=false -input=false > /dev/null && terraform validate
 
+helm-check:
+    helm lint deploy/helm/tidemark --set ingestToken.existingSecret=x
+    helm lint deploy/helm/tidemark-agent --set cluster=c,serverUrl=http://x,ingestToken.existingSecret=x,hmacKey.existingSecret=x
+
 # Build the web UI, then a release server binary with the UI embedded
 build:
     cd web && pnpm install --frozen-lockfile && pnpm build
@@ -31,6 +35,10 @@ build:
 # Run the agent against a throwaway kind cluster (needs kind and docker)
 kind-test:
     scripts/kind-test.sh
+
+# Install the Helm charts with locally built images in a throwaway kind cluster
+helm-test:
+    scripts/helm-test.sh
 
 # Run the server on 127.0.0.1:7800
 server:

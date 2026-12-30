@@ -21,22 +21,25 @@ use crate::{
 /// longer in practice.
 const MAX_CLUSTER_BYTES: usize = 253;
 
+/// `POST /v1/heartbeat`, which the intake listener serves too.
+pub fn heartbeat_routes(state: &AppState) -> Router<AppState> {
+    Router::new().route(
+        "/v1/heartbeat",
+        post(heartbeat).layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_ingest_token,
+        )),
+    )
+}
+
 pub fn routes(state: &AppState) -> Router<AppState> {
-    Router::new()
-        .route(
-            "/v1/heartbeat",
-            post(heartbeat).layer(middleware::from_fn_with_state(
-                state.clone(),
-                require_ingest_token,
-            )),
-        )
-        .route(
-            "/v1/gaps",
-            get(gaps).layer(middleware::from_fn_with_state(
-                state.clone(),
-                auth::require_reader,
-            )),
-        )
+    Router::new().route(
+        "/v1/gaps",
+        get(gaps).layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_reader,
+        )),
+    )
 }
 
 #[derive(Debug, Deserialize)]

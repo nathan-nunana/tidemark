@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tidemark-agent.name" . }}
+  labels:
+    {{- include "tidemark-agent.labels" . | nindent 4 }}
+spec:
+  # One agent per cluster; a second would send every change twice.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "tidemark-agent.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tidemark-agent.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "tidemark-agent.name" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tidemark-agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --cluster={{ required "cluster is required" .Values.cluster }}
+            - --server-url={{ required "serverUrl is required" .Values.serverUrl }}
+            {{- with .Values.auditLogGroup }}
+            - --audit-log-group={{ . }}
+            {{- end }}
+          env:
+            - name: TIDEMARK_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "ingestToken.existingSecret is required" .Values.ingestToken.existingSecret }}
+                  key: {{ .Values.ingestToken.key }}
+            - name: TIDEMARK_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hmacKey.existingSecret is required" .Values.hmacKey.existingSecret }}
+                  key: {{ .Values.hmacKey.key }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
