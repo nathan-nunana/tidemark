@@ -1,0 +1,313 @@
+# Tidemark: open-source change intelligence
+
+Design doc · Draft · 2026-12-30 · Nathan
+
+This copy of the design doc lives with the code. Change it in the same pull request as the behaviour it describes.
+
+## Summary
+
+Tidemark is an open-source tool that shows **what changed outside your cluster and what it broke inside**. It connects AWS, GitLab and Terraform changes to Kubernetes, groups related events into one change, and replays the result on a time slider. It works next to any monitoring stack and lets AI agents ask the same questions through MCP.
+
+Tidemark is a working name. Several GitHub projects already use it, so the final name is still open.
+
+## Problem and why now
+
+During an incident, engineers spend the first stretch of time working out what changed. The answer is spread across places that don’t talk to each other:
+
+- **Kubernetes:** rollouts, ConfigMap and Secret edits, scaling, and node changes. Events expire after about an hour by default.
+- **AWS:** IAM, security groups, WAF rules and RDS parameters in CloudTrail. The console keeps 90 days of management events and has no per-resource timeline.
+- **Helm and GitOps:** releases and Argo CD or Flux syncs.
+- **Git and CI:** merges, pipeline runs and image tags.
+
+Kubernetes changes alone are well covered: Radar already shows a timeline with diffs. The harder question crosses the boundary, such as a security group edit or a Terraform apply that makes pods fail minutes later. Paid platforms cover parts of this. Among open-source tools, changefeed is the closest, and it is only weeks old.
+
+Why now: AI agents are moving into incident response, and “what changed in the last two hours?” is one of the first things they need answered.
+
+## Goals and non-goals
+
+**Goals**
+
+1. Connect changes in AWS, GitLab and Terraform to their effect in Kubernetes.
+2. Show one release as one change, not as a separate merge, pipeline, sync and rollout.
+3. Make the time slider the main screen: drag back to the minute before it broke and press play.
+4. For any alert, rank the changes before it and explain each score.
+5. Start with one server and one small agent per cluster, with no extra database.
+6. Let agents query it safely through MCP.
+7. Open source under Apache 2.0.
+
+**Non-goals**
+
+- A general Kubernetes UI. Radar, Headlamp and KubeNx already do that.
+- Storing metrics, logs or traces. Tidemark links to Grafana, OpenObserve or Datadog instead.
+- Alerting on its own. It receives alerts; it doesn’t fire them.
+- Rolling back or changing anything in v1.
+- Multi-tenant SaaS in v1.
+
+**Success measures (proposed)**
+
+- Three teams keep v0.1 running for a month.
+- The real cause ranks in the top 3 in at least 4 of 5 past incidents used as tests.
+- A new user sees the demo incident replay within 5 minutes of installing.
+
+## Users and key use cases
+
+| User | Use case | What they get |
+| --- | --- | --- |
+| On-call engineer | An alert fires at 02:00 | The changes in the 60 minutes before it, ranked, with links to the diff or CloudTrail event |
+| Platform / DevOps engineer | “Who touched the prod security group?” | Every change to that resource, with who and when. For Kubernetes objects, “who” needs audit logs |
+| AI agent (Claude Code, HolmesGPT, Cursor) | First step of an investigation | Structured changes via MCP, scoped and redacted |
+| Team lead / SRE | Weekly review or postmortem | A change log per service, exportable to the postmortem |
+| Kubernetes client (KubeNx, Headlamp) | Pod detail view | A “recent changes” panel through the API |
+
+## Requirements
+
+**Functional**
+
+1. Ingest Kubernetes, AWS and GitLab changes in v0.1; Terraform and Argo CD in v0.2.
+2. Normalise every change into one event schema and group related events into change sets (see Data model).
+3. Replay any recorded period on a time slider, with play, pause and markers for changes and failures.
+4. Store 90 days of changes by default, with retention set per source.
+5. Search and filter by time, source, cluster, namespace, service, AWS account, resource and actor.
+6. Show before and after for Kubernetes objects. Secret values are never read or stored.
+7. Accept alerts from Alertmanager, Grafana and PagerDuty, and update the ranking when late events arrive.
+8. Ship with a built-in demo incident, because real history only starts at install.
+
+**Non-functional**
+
+- **Footprint:** single binary; SQLite for small setups, Postgres for larger ones.
+- **Scale target for v1:** 10 clusters and 20 AWS accounts per install. This is an assumption to validate with early users.
+- **Least privilege:** no write access to clusters or AWS resources. The one exception is deleting messages from Tidemark’s own queue after reading them.
+- **Security from v0.1:** SSO (OIDC), team scopes and an audit log ship in the first release, free.
+- **Latency:** Kubernetes changes visible within seconds. CloudTrail events take about 5 minutes on average, not guaranteed.
+- **Gaps are visible:** if an agent was offline, the timeline marks the gap and labels changes found later.
+
+## Architecture
+
+Tidemark is one server plus a small agent per cluster. The server redacts incoming events, groups the related ones into change sets, and stores them. Ranking and replay both work on change sets, not raw events.
+
+```mermaid
+flowchart LR
+  subgraph sources[Sources]
+    k8s[Kubernetes agent<br/>watch API, one per cluster]
+    audit[Kubernetes audit log<br/>who made each change]
+    ct[AWS CloudTrail<br/>EventBridge to SQS queue]
+    git[GitLab, Terraform<br/>webhooks and CI output]
+    alerts[Alert webhooks<br/>Alertmanager, Grafana]
+  end
+  subgraph server[Tidemark server]
+    ingest[Ingest and redact<br/>one schema, no secrets] --> group[Group<br/>one change set per release]
+    group --> store[Change store<br/>SQLite or Postgres]
+    store --> rank[Rank causes<br/>reruns on late events]
+    rank --> api[API<br/>REST, SSO, audit log]
+  end
+  subgraph consumers[Consumers]
+    ui[Web UI]
+    cli[CLI, tm]
+    mcp[MCP server, read-only]
+    int[Integrations<br/>KubeNx, Slack, Backstage]
+  end
+  k8s & audit & ct & git --> ingest
+  alerts --> rank
+  api --> ui & cli & mcp & int
+```
+
+Alerts go straight to ranking, which reads the store and runs again when late events arrive. AWS events wait in a queue that Tidemark reads from, so AWS needs no inbound route to a server behind a VPN. Every consumer, including the web UI, uses the same API.
+
+## Data model
+
+Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-source timelines and correlation possible.
+
+| Field | Type | Example |
+| --- | --- | --- |
+| id | ULID | 01JH… |
+| occurred_at | timestamp (UTC) | 2026-12-30T02:14:07Z |
+| source | enum | kubernetes, cloudtrail, gitlab, github, terraform, argocd, flux, helm |
+| kind | enum | deploy, config, scale, iam, network, secret, infra |
+| action | string | update, create, delete, rollback |
+| actor | string | user, role ARN or service account; “unknown” without Kubernetes audit logs |
+| target | object | cluster, namespace, resource type, name, AWS account, region, ARN |
+| service | string | Taken from labels, tags or a mapping file |
+| summary | string | “image web:1.42 → web:1.43” |
+| diff | JSON patch, optional | Spec and ConfigMap changes; sensitive ConfigMap values shown only as “changed” |
+| risk | int 0–100 | How risky this kind of change is, set by rules |
+| links | list of URLs | PR, pipeline run, CloudTrail event, Argo app |
+| raw_ref | string | Pointer to the original event, not a copy |
+| observed_at | timestamp (UTC) | When Tidemark received it; shows late events |
+| revision | string, optional | Commit SHA, image digest or pipeline ID |
+| change_set_id | ULID | The change set this event belongs to |
+
+**Change sets.** Events join one change set when they share a commit SHA, image digest, pipeline ID or Argo CD revision. Events that only look related, such as the same service within 10 minutes, are labelled “possibly related” and never merged silently.
+
+**Service mapping and dependencies.** Tidemark reads `app.kubernetes.io/name` labels and AWS tags first, then a `services.yaml` file for the rest. That file also lists what each service depends on, such as `checkout` depending on `orders-db`, because the cause is often upstream.
+
+## Collectors
+
+Collectors are the product: Tidemark is only useful once it sees the systems a team uses. Each collector is a plugin behind one Rust trait, so the community can add more.
+
+| Collector | How it reads | Permissions | Ships in |
+| --- | --- | --- | --- |
+| Kubernetes objects | Watch API on workloads, Services, ConfigMaps, HPAs, Nodes and events | get, list, watch; no access to Secrets | v0.1 |
+| Kubernetes audit log | Reads API server audit events for who made a change, and for the fact that a Secret changed | Read on the audit log (CloudWatch Logs on EKS) | v0.1, optional |
+| AWS CloudTrail | EventBridge rule sends write events to an SQS queue, which Tidemark reads | Receive and delete on that one queue | v0.1 |
+| GitLab | Webhooks for merges, pipelines and deployments | Webhook secret | v0.1 |
+| Terraform | Plan or apply output posted from CI | None in the cluster | v0.2 |
+| Argo CD | Watches Application status and sync history | Read on its CRDs | v0.2 |
+| GitHub, Flux | Webhooks; Kustomization status | Webhook secret; read on CRDs | v0.3 |
+| Helm values diff | Reads release Secrets, which can contain credentials | Secret read in chosen namespaces, off by default | v0.3 |
+| Feature flags | Webhooks | Webhook secret | Later |
+
+**Kubernetes “who” needs audit logs.** The watch API returns the object, not the person who changed it. Without audit logs, Tidemark shows the actor as “unknown” instead of guessing.
+
+**AWS uses EventBridge, not polling.** The `LookupEvents` API is limited to 2 requests per second per account and Region, so it is only used to backfill history at setup.
+
+**Agents push to the server**, so the server needs no network route into each cluster. After an outage, an agent compares the cluster with its last known state and marks what it finds as “found late”.
+
+## Correlation and alert webhook
+
+When an alert arrives, Tidemark ranks the change sets before it using simple rules that anyone can check. There is no machine learning in v1, because on-call engineers need to see why a change is ranked first.
+
+**Flow**
+
+1. Alertmanager, Grafana or PagerDuty posts to `/v1/alerts`.
+2. Tidemark reads the alert’s labels (cluster, namespace, service, AWS account) and its start time.
+3. It selects change sets in the window before the alert: 60 minutes by default, set per alert rule.
+4. It scores each one and returns the top 10, with the reasons.
+5. It ranks again 5 and 15 minutes later to catch late CloudTrail events, and marks anything new.
+6. Optional: it posts the list to Slack or adds it as a PagerDuty note.
+
+**Scoring rules (v1)**
+
+| Rule | Effect |
+| --- | --- |
+| Same service as the alert | Large boost |
+| A service or resource the alerting service depends on | Large boost |
+| Same namespace, cluster or AWS account | Small boost |
+| Closer in time to the alert start | Boost that decays with time |
+| High-risk kind: iam, network, config or infra | Medium boost |
+| Made by a person outside CI | Medium boost |
+| Routine noise (HPA scaling, Node churn) | Lowered |
+
+Weights live in a config file so teams can tune them. Every result shows which rules fired.
+
+## Interfaces
+
+All four interfaces sit on the same REST API, so nothing is UI-only.
+
+**The time slider is the main screen.** It shows a map of services and the AWS resources they depend on. Drag it to any recorded minute, or press play to watch a change land and the failure spread. Clicking a service compares “then” with “now”.
+
+| Interface | Main use | Example |
+| --- | --- | --- |
+| Web UI | Time slider over a service map, change sets, diffs, ranked causes | Timeline of `payments` in prod, replayed from 02:00 |
+| CLI (`tm`) | Quick checks from a terminal | `tm changes --ns payments --since 2h` |
+| MCP server (`tm mcp`) | Agents in incidents | Tools: `list_changes`, `get_change`, `changes_before_alert`, `who_changed` |
+| REST API | Integrations (KubeNx, Backstage, Slack bots) | `GET /v1/changes?service=web&since=2h` |
+
+**MCP rules:** read-only tools only; results already redacted; each agent token scoped to clusters, namespaces or accounts; every MCP call written to an audit log.
+
+## Product design
+
+The web UI stays quiet until something is wrong: surfaces and icons are grey, and red or amber marks only what is failing or affected. The clickable mock replays a made-up 30-minute checkout outage.
+
+| Screen | What it answers |
+| --- | --- |
+| Replay | What broke, when, and which change came first. Service map, time slider, ranked causes, and “then and now” for any service |
+| Changes | What changed, with related events grouped into one change and changes made outside CI marked |
+| Ask an agent | What an MCP agent asked, the call it made and the answer it got |
+| Sources | Which systems feed Tidemark, whether each one can name who made a change, and its last event |
+
+### Design rules
+
+- **One accent:** teal marks the selected item, links and the main action. Each screen has at most one solid teal button in view.
+- **Status in words:** every red or amber mark comes with text such as “Unreachable”, so color is never the only signal.
+- **Mac-sized text:** system font at 13 px for body text, 11 px for secondary text, and 15 and 17 px for titles.
+- **Dark and light:** both themes ship, and controls grow to 44 px on phones.
+
+| Color | Dark theme | Light theme |
+| --- | --- | --- |
+| Accent | #4FD6DF | #0A6B77 |
+| Page | #111113 | #F0F0F4 |
+| Panel | #19191C | #FFFFFF |
+| Failing | #FF8A80 | #B8251B |
+| Affected | #FFC061 | #8A4B00 |
+
+### Logo
+
+The logo is a rewind arrow around a wave. The arrow is the time slider going back, and the wave is the tide.
+
+## Security, permissions and redaction
+
+Tidemark sees who changed what across prod, so it must be safer to run than to skip. These rules are fixed in the design, not options.
+
+- **No access to Secrets by default.** Kubernetes RBAC can’t grant metadata only, so the agent gets no Secret permission. The audit log shows that a Secret changed, never its value.
+- **Sensitive ConfigMap values are never stored.** Tidemark keeps a keyed hash (HMAC, one key per install) to detect a change. A plain hash is not enough, because weak values can be guessed.
+- **Tokens are masked before storage** in env values, diffs and Terraform output. Pattern matching can miss some, so teams can add their own rules.
+- **No write access to what it watches.** The install checks for broader permissions and warns.
+- **SSO, team scopes and an audit log from v0.1.** Teams run the first release against real systems, so these can’t wait. They are free, not an enterprise tier.
+- **Data stays in your infrastructure.** Usage telemetry is off by default.
+
+## Landscape and differentiation
+
+Tidemark’s place is the link between changes outside the cluster and failures inside it, shown as a visual replay. Radar is strong inside the cluster. changefeed has the closest design, but no visible adoption yet. Open-source details come from each project’s README and GitHub page on 30 December 2026; none has been tested.
+
+| Tool | Type | What it covers | Where Tidemark differs |
+| --- | --- | --- | --- |
+| changefeed | Open source, 0 stars | Kubernetes, CloudTrail, Argo CD, GitHub, Terraform; grouped and ranked causes; MCP | Visual replay, GitLab, agents for many clusters (on its roadmap) |
+| Radar | Open source, 4,595 stars | Kubernetes UI with change timeline, diffs, topology and MCP | AWS, CI and Terraform changes; ranked causes |
+| BananaOps Tracker | Open source, 30 stars | Deployments and incidents reported by pipelines; service catalog; MCP | Collects changes automatically |
+| Komodor | Commercial | Kubernetes | Open source; covers AWS and CI |
+| Datadog Snapshot Changes | Commercial, preview | AWS, Google Cloud, Azure | Needs no Datadog account |
+| Grafana Cloud knowledge graph | Commercial | Kubernetes deployments and rollouts | Needs no Grafana Cloud account |
+
+**Before building:** run changefeed on a non-production cluster for a week and list what it misses. If the list is short, contribute there instead.
+
+## Options considered and tech stack
+
+**Recommendation: Rust server and agents, SQLite or Postgres, React web UI embedded in the binary.** Rust gives one small static binary with low memory use, which suits an agent that runs in every cluster. The libraries cover what Tidemark needs: kube-rs for Kubernetes, the AWS SDK for Rust, tokio and axum for the server, sqlx for SQLite and Postgres, and rmcp for MCP.
+
+| Option | Pros | Cons | Verdict |
+| --- | --- | --- | --- |
+| Go + SQLite/Postgres | One binary; most Kubernetes tooling is written in it; more contributors know it | More memory per agent (garbage collector) | Not chosen |
+| Rust + SQLite/Postgres | Small, fast binary; low memory; kube-rs and the AWS SDK cover the collectors | Fewer contributors know it; slower builds | Chosen |
+| Build on ClickHouse | Fast queries at large scale | Heavy to run; breaks the “one pod” goal | Optional backend later |
+| Store changes in an existing log backend (Loki, OpenObserve) | No new storage | Loses structure, diffs and correlation | Export target only |
+
+**Deployment:** Helm chart (server + per-cluster agent), Docker image, and a Homebrew CLI.
+
+**Development:** the code is written with Claude Code using two skills. Ponytail keeps each change to the smallest one that solves the task. Symposium reads the Cargo dependencies and installs matching skills for crates such as tokio and kube-rs. Symposium is pre-1.0 (0.7.0, November 2026) and changes often, so pin its version.
+
+## Milestones
+
+v0.1 proves that people want the replay across AWS, GitLab and Kubernetes. Ranked causes and agents follow. Each phase ends at a gate, and the next starts only when the gate is met.
+
+| Phase | Scope | Gate to the next phase |
+| --- | --- | --- |
+| v0.1 Replay changes | Kubernetes, AWS, GitLab; change sets; time slider and demo; SSO and audit log | 3 teams run it for a month |
+| v0.2 Explain alerts | Ranked causes; service dependencies; Terraform, Argo CD; Slack summaries | Cause ranked top 3 in 4 of 5 incidents |
+| v0.3 Agents, scale | MCP server; KubeNx changes panel; Postgres; GitHub, Flux, Helm | External security review passed |
+| v1.0 Stable | Stable API and schema; upgrade path; docs, plugin guide; 3+ maintainers | |
+
+No dates yet: they depend on how many hours a week go into the project. Set them after the changefeed trial.
+
+## Risks and open questions
+
+**Risks**
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| changefeed matures first | Tidemark has little left to add | One-week trial before coding; contribute if the gap is small |
+| Radar adds AWS changes or a time slider | Loses its main difference | Lead with changes outside the cluster; ship the replay early |
+| Overlap with KubeNx | Conflict of interest | Agree the scope with the KubeNx team before the first commit |
+| Unrelated events are grouped together | The wrong change gets blamed | Merge only on exact IDs; label the rest “possibly related” |
+| Service mapping is wrong or missing | Ranking misses the cause | Labels and tags first, `services.yaml` next; show unmapped changes |
+| A credential leaks into storage | Users lose trust | No Secret access, masking tests in CI, external review before v1.0 |
+| One maintainer burns out | Project stalls | Plugin collectors so others can own sources |
+
+**Open questions**
+
+1. Has the KubeNx team agreed to a separate project, and do they want to embed it?
+2. Does your employer or client allow open-sourcing work done on company time? Check before the first public commit.
+3. What does changefeed miss after a one-week trial?
+4. Which 3 to 5 teams will run v0.1, and can they share 5 past incidents for testing?
+5. Can those teams turn on Kubernetes audit logs, and what would that cost them?
+6. How many hours a week can go into this?
+7. Final name. Several GitHub projects already use “Tidemark”.

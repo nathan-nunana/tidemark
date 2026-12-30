@@ -1,0 +1,11 @@
+# Tidemark
+
+The design doc in `docs/design.md` defines scope. Read the relevant section before changing behaviour, and update it in the same change when behaviour moves away from it.
+
+- Run `just check` before calling work done. It must pass with zero warnings.
+- Make the smallest change that solves the task. Don't add crates, traits, config options or endpoints until code uses them.
+- Never read Kubernetes Secret values, and never store tokens or credentials. Collectors redact before anything reaches storage.
+- No write access to watched systems. Tidemark only reads.
+- Actor is `unknown` when a source can't say who made a change. Never guess.
+- UI: teal is the only accent. Red and amber mark failing and affected things only, and always come with words.
+- Commits use Conventional Commits with a scope: `core`, `server`, `web`, `docs`, `ci`.
