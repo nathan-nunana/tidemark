@@ -134,6 +134,7 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 | raw_ref | string | Pointer to the original event, not a copy |
 | observed_at | timestamp (UTC) | When Tidemark received it; shows late events |
 | revision | string, optional | Commit SHA, image digest or pipeline ID |
+| found_late | bool | The collector found it after the fact, so `occurred_at` may be only when it was found |
 | change_set_id | ULID | The change set this event belongs to |
 
 **Change sets.** Events join one change set when they share a commit SHA, image digest, pipeline ID or Argo CD revision. Events that only look related, such as the same service within 10 minutes, are labelled “possibly related” and never merged silently.
@@ -160,7 +161,9 @@ Collectors are the product: Tidemark is only useful once it sees the systems a t
 
 **AWS uses EventBridge, not polling.** The `LookupEvents` API is limited to 2 requests per second per account and Region, so it is only used to backfill history at setup.
 
-**Agents push to the server**, so the server needs no network route into each cluster. After an outage, an agent compares the cluster with its last known state and marks what it finds as “found late”.
+**Agents push to the server**, so the server needs no network route into each cluster. Each agent sends a heartbeat every 30 seconds. When one arrives more than 2 minutes after the last, the server records the time between as a gap, and a cluster silent right now shows an open gap.
+
+Changes an agent couldn't see are marked “found late”. When a watch relists while the agent keeps running, the agent compares the list with what it knew, so those changes keep their diffs, and objects gone from the list are reported as deleted. After a restart the agent has no earlier state. It asks the server when it last heard from it, and reports objects written since then without a diff, dated by their last write outside the status subresource. Deletions made while an agent was down can't be found this way; the gap shows they may be missing.
 
 ## Correlation and alert webhook
 

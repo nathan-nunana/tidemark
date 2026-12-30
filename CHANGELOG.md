@@ -20,3 +20,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - `tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HPAs and Nodes and pushes spec changes to the server. ConfigMap values never leave the agent.
 - RBAC manifest for the agent, and a kind integration test in CI.
 - Without `--demo`, the Replay screen shows the last 2 hours of changes, without health.
+- Agents send heartbeats, and the server records the gaps between them. `POST /v1/heartbeat` and `GET /v1/gaps`.
+- The agent reports changes it missed, marked "found late": on relist with diffs, and after a restart for objects written since its last heartbeat.
+- Changes and Replay screens show found-late changes and the times an agent was offline.
