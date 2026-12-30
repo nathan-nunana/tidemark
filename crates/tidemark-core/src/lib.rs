@@ -9,4 +9,4 @@ mod redact;
 
 pub use event::{ChangeEvent, Kind, Risk, RiskOutOfRange, Source, Target};
 pub use incoming::IncomingChange;
-pub use redact::{REDACTED, Redactor};
+pub use redact::{CredentialInField, REDACTED, Redactor};

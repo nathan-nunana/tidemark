@@ -4,7 +4,7 @@
 //! the second line: pattern matching for tokens that slip into summaries,
 //! diffs and links. It can miss things, so it is never the only safeguard.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 use regex::Regex;
 use serde_json::Value;
@@ -13,9 +13,36 @@ use crate::IncomingChange;
 
 pub const REDACTED: &str = "[redacted]";
 
+/// Words that mark a key or setting as holding a credential.
+const SENSITIVE_NAME: &str =
+    r"(?i)(password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)";
+
+/// Keys that, next to a `value` key, name what that value is, as in a
+/// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
+const NAMING_KEYS: [&str; 3] = ["name", "key", "path"];
+
+/// `raw_ref` or `revision` looks like it carries a credential. Those fields
+/// identify a change, so masking could merge two different changes; the
+/// change is rejected instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialInField(pub &'static str);
+
+impl fmt::Display for CredentialInField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} looks like it contains a credential; send a reference without it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CredentialInField {}
+
 #[derive(Debug)]
 pub struct Redactor {
     rules: Vec<(Regex, &'static str)>,
+    sensitive_name: Regex,
 }
 
 impl Redactor {
@@ -28,17 +55,23 @@ impl Redactor {
             (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b", REDACTED),
             (r"\bglpat-[0-9A-Za-z_-]{20,}", REDACTED),
             (r"\bgh[pousr]_[A-Za-z0-9]{36,}", REDACTED),
+            (r"\bgithub_pat_[A-Za-z0-9_]{20,}", REDACTED),
             (r"\bxox[abprs]-[0-9A-Za-z-]{10,}", REDACTED),
             (
                 r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+",
                 REDACTED,
             ),
-            // No leading \b: in DB_PASSWORD the underscore is a word character.
+            // A setting such as DB_PASSWORD=..., "api_key": "..." or
+            // ?token=... in a URL. No leading \b, because in DB_PASSWORD the
+            // underscore is a word character. Quoted values are masked whole;
+            // unquoted ones stop at whitespace, quotes, `,`, `;`, `}` or `&`,
+            // so an unquoted value containing `&` keeps the part after it.
             (
-                r"(?i)(password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*)[^\s&]+",
-                "${1}${2}[redacted]",
+                r#"(?i)((?:password|passwd|secret|token|api[_-]?key)[\w-]*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;}&]+)"#,
+                "${1}[redacted]",
             ),
-            (r"://[^/\s:@]+:[^/\s@]+@", "://[redacted]@"),
+            // Everything before the last @ of a URL's authority.
+            (r"://[^/\s?#]*@", "://[redacted]@"),
         ];
         Self {
             rules: rules
@@ -50,6 +83,7 @@ impl Redactor {
                     )
                 })
                 .collect(),
+            sensitive_name: Regex::new(SENSITIVE_NAME).expect("sensitive name pattern is valid"),
         }
     }
 
@@ -68,14 +102,30 @@ impl Redactor {
         current
     }
 
-    pub fn redact(&self, change: &mut IncomingChange) {
+    /// Masks credentials in a change's free-text fields and diff.
+    ///
+    /// `actor` is left alone: it names who made the change.
+    pub fn redact(&self, change: &mut IncomingChange) -> Result<(), CredentialInField> {
+        if matches!(self.redact_str(&change.raw_ref), Cow::Owned(_)) {
+            return Err(CredentialInField("raw_ref"));
+        }
+        if let Some(revision) = &change.revision
+            && matches!(self.redact_str(revision), Cow::Owned(_))
+        {
+            return Err(CredentialInField("revision"));
+        }
         self.redact_in_place(&mut change.summary);
+        self.redact_in_place(&mut change.action);
+        if let Some(service) = &mut change.service {
+            self.redact_in_place(service);
+        }
         for link in &mut change.links {
             self.redact_in_place(link);
         }
         if let Some(diff) = &mut change.diff {
             self.redact_value(diff);
         }
+        Ok(())
     }
 
     fn redact_in_place(&self, s: &mut String) {
@@ -88,7 +138,22 @@ impl Redactor {
         match value {
             Value::String(s) => self.redact_in_place(s),
             Value::Array(items) => items.iter_mut().for_each(|v| self.redact_value(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.redact_value(v)),
+            Value::Object(map) => {
+                let value_is_named_sensitive = NAMING_KEYS.iter().any(|k| {
+                    map.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| self.sensitive_name.is_match(name))
+                });
+                for (key, v) in map.iter_mut() {
+                    if self.sensitive_name.is_match(key)
+                        || (value_is_named_sensitive && key == "value")
+                    {
+                        *v = Value::String(REDACTED.to_owned());
+                    } else {
+                        self.redact_value(v);
+                    }
+                }
+            }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
@@ -123,6 +188,34 @@ mod tests {
             (
                 "postgres://app:s3cr3t@db.internal/orders",
                 "postgres://[redacted]@db.internal/orders",
+            ),
+            (
+                "https://:tok3n@git.example.com/x",
+                "https://[redacted]@git.example.com/x",
+            ),
+            (
+                "https://ghtok@github.com/a/b",
+                "https://[redacted]@github.com/a/b",
+            ),
+            (
+                "https://u:p@ss@host.example/x",
+                "https://[redacted]@host.example/x",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=abc/def+ghi",
+                "AWS_SECRET_ACCESS_KEY=[redacted]",
+            ),
+            (
+                r#"{"password": "two words"}"#,
+                r#"{"password": [redacted]}"#,
+            ),
+            (
+                "db_password='p@ss w0rd' host=db",
+                "db_password=[redacted] host=db",
+            ),
+            (
+                "use github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+                "use [redacted]",
             ),
         ];
         let redactor = Redactor::builtin();
@@ -161,10 +254,10 @@ mod tests {
             &json!({"spec": {"env": [{"name": "API_KEY", "value": "token: s3cr3t"}]}}),
             &[],
         );
-        Redactor::builtin().redact(&mut change);
+        Redactor::builtin().redact(&mut change).unwrap();
         assert_eq!(
             change.diff,
-            Some(json!({"spec": {"env": [{"name": "API_KEY", "value": "token: [redacted]"}]}}))
+            Some(json!({"spec": {"env": [{"name": "API_KEY", "value": "[redacted]"}]}}))
         );
     }
 
@@ -174,7 +267,7 @@ mod tests {
             &Value::Null,
             &["https://ci.example.com/run?token=abc123&page=2"],
         );
-        Redactor::builtin().redact(&mut change);
+        Redactor::builtin().redact(&mut change).unwrap();
         assert_eq!(
             change.links,
             ["https://ci.example.com/run?token=[redacted]&page=2"]
@@ -185,7 +278,75 @@ mod tests {
     fn redacts_summary() {
         let mut change = change_with(&Value::Null, &[]);
         change.summary = "rotated glpat-abcdefghij0123456789".into();
-        Redactor::builtin().redact(&mut change);
+        Redactor::builtin().redact(&mut change).unwrap();
         assert_eq!(change.summary, "rotated [redacted]");
+    }
+
+    #[test]
+    fn redacts_values_under_sensitive_keys() {
+        let mut change = change_with(
+            &json!({"data": {"DB_PASSWORD": "plain", "port": 5432, "aws": {"secret_access_key": {"v": 1}}}}),
+            &[],
+        );
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(
+            change.diff,
+            Some(
+                json!({"data": {"DB_PASSWORD": "[redacted]", "port": 5432, "aws": {"secret_access_key": "[redacted]"}}})
+            )
+        );
+    }
+
+    #[test]
+    fn redacts_value_named_by_sibling() {
+        let mut change = change_with(
+            &json!([
+                {"name": "API_KEY", "value": "plain"},
+                {"key": "token", "value": 42},
+                {"path": "/etc/app/secret", "value": "plain"},
+                {"name": "LOG_LEVEL", "value": "debug"}
+            ]),
+            &[],
+        );
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(
+            change.diff,
+            Some(json!([
+                {"name": "API_KEY", "value": "[redacted]"},
+                {"key": "token", "value": "[redacted]"},
+                {"path": "/etc/app/secret", "value": "[redacted]"},
+                {"name": "LOG_LEVEL", "value": "debug"}
+            ]))
+        );
+    }
+
+    #[test]
+    fn redacts_action_and_service() {
+        let mut change = change_with(&Value::Null, &[]);
+        change.action = "rotate token=abc".into();
+        change.service = Some("svc glpat-abcdefghij0123456789".into());
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(change.action, "rotate token=[redacted]");
+        assert_eq!(change.service.as_deref(), Some("svc [redacted]"));
+    }
+
+    #[test]
+    fn rejects_credentials_in_identity_fields() {
+        let redactor = Redactor::builtin();
+        let mut change = change_with(&Value::Null, &[]);
+        change.raw_ref = "https://u:pw@ci.example.com/run/1".into();
+        assert_eq!(
+            redactor.redact(&mut change),
+            Err(CredentialInField("raw_ref"))
+        );
+
+        let mut change = change_with(&Value::Null, &[]);
+        change.revision = Some("token=abc".into());
+        let err = redactor.redact(&mut change).unwrap_err();
+        assert_eq!(err, CredentialInField("revision"));
+        assert!(
+            err.to_string()
+                .contains("revision looks like it contains a credential")
+        );
     }
 }
