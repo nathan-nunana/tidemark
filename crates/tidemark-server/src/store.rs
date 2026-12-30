@@ -82,11 +82,13 @@ impl Store {
     /// safely resend after a failure.
     pub async fn ingest(
         &self,
-        changes: Vec<IncomingChange>,
+        mut changes: Vec<IncomingChange>,
         observed_at: OffsetDateTime,
     ) -> Result<IngestOutcome, IngestError> {
-        for (index, change) in changes.iter().enumerate() {
+        for (index, change) in changes.iter_mut().enumerate() {
             validate(index + 1, change)?;
+            // A blank revision would join every change that carries one.
+            change.revision = change.revision.take().filter(|r| !r.trim().is_empty());
         }
 
         // IMMEDIATE takes the write lock up front, so two ingests queue rather
@@ -209,6 +211,13 @@ fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
 }
 
 fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError> {
+    // raw_ref is half of the duplicate key, so a blank one would drop
+    // every later change from the same source as a "duplicate".
+    if change.raw_ref.trim().is_empty() {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: raw_ref is empty"
+        )));
+    }
     if change.summary.len() > MAX_SUMMARY_BYTES {
         return Err(IngestError::Invalid(format!(
             "change {position}: summary is longer than {MAX_SUMMARY_BYTES} bytes"
@@ -746,5 +755,37 @@ pub(crate) mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_blank_raw_ref() {
+        let store = memory_store().await;
+        let err = store
+            .ingest(vec![incoming(Source::Kubernetes, "  ", None)], NOW)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, IngestError::Invalid(msg) if msg == "change 1: raw_ref is empty"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_revision_never_joins_a_change_set() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    incoming(Source::Kubernetes, "a", Some("")),
+                    incoming(Source::Gitlab, "b", Some(" ")),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let ids = change_set_ids(&store).await;
+        assert_ne!(ids[0].1, ids[1].1);
+        assert_eq!(stored_by_ref(&store, "a").await.revision, None);
     }
 }
