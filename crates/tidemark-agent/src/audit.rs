@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use tidemark_core::{IncomingChange, Kind, Source, Target};
 use time::OffsetDateTime;
 
+use reqwest::Url;
+
 use crate::{
     push::Buffer,
-    watch::{raw_ref, risk},
+    watch::{key_safe, raw_ref, risk, sha256_hex},
 };
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +33,8 @@ pub struct AuditEvent {
     response_object: Option<ResponseObject>,
     #[serde(rename = "requestURI", default)]
     request_uri: String,
+    /// Read only for `dryRun`, which a delete may set in its body.
+    request_object: Option<RequestOptions>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     request_received_timestamp: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
@@ -58,6 +62,24 @@ struct ResponseStatus {
     code: u16,
 }
 
+/// The one field read from a request body: a delete's options can ask for a
+/// dry run there. Everything else in the body is skipped unread.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestOptions {
+    dry_run: Option<Vec<String>>,
+}
+
+/// Whether the API server only pretended to make the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DryRun {
+    No,
+    Yes,
+    /// A delete asked for one in its query, but the audit log didn't record
+    /// its body, which can override the query.
+    Maybe,
+}
+
 /// Only the response's metadata is read, never its spec or data.
 #[derive(Debug, Deserialize)]
 struct ResponseObject {
@@ -82,16 +104,19 @@ struct ManagedField {
 }
 
 impl ResponseMetadata {
-    /// Whether the object was written at or after `requested`. A no-op update
-    /// answers with the current version without writing, so its version
-    /// belongs to an earlier change. Write times are whole seconds.
-    fn written_since(&self, requested: OffsetDateTime) -> bool {
+    /// Whether the object's write times show it wasn't written at or after
+    /// `requested`. A no-op update answers with the current version without
+    /// writing, so that version belongs to an earlier change. With no write
+    /// times to go on, nothing is shown. Write times are whole seconds.
+    fn wrote_nothing_since(&self, requested: OffsetDateTime) -> bool {
         let requested = requested.replace_nanosecond(0).unwrap_or(requested);
-        self.managed_fields
+        let mut times = self
+            .managed_fields
             .iter()
             .filter(|f| f.subresource.as_deref() != Some("status"))
             .filter_map(|f| f.time)
-            .any(|t| t >= requested)
+            .peekable();
+        times.peek().is_some() && times.all(|t| t < requested)
     }
 }
 
@@ -145,7 +170,11 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
         .response_status
         .as_ref()
         .is_some_and(|s| (200..300).contains(&s.code));
-    if event.stage != "ResponseComplete" || !succeeded || is_dry_run(&event.request_uri) {
+    if event.stage != "ResponseComplete" || !succeeded {
+        return None;
+    }
+    let dry_run = dry_run(&event);
+    if dry_run == DryRun::Yes {
         return None;
     }
     let object = event.object_ref.as_ref()?;
@@ -155,18 +184,22 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
     }
     let kind = kind_of(&object.api_group, object.resource.as_deref()?)?;
     if kind == "Secret" {
-        return secret_change(&event, cluster, action).map(|c| Found::Secret(Box::new(c)));
+        return secret_change(&event, cluster, action, dry_run).map(|c| Found::Secret(Box::new(c)));
     }
     if event.verb == "deletecollection" {
         // The watcher reports each object; the audit event names none of them.
         return None;
     }
+    if dry_run == DryRun::Maybe {
+        // Naming someone for a write that may not have happened would guess.
+        return None;
+    }
     let metadata = event.response_object.as_ref()?.metadata.as_ref()?;
-    if action == "update" {
-        let requested = event.request_received_timestamp?;
-        if !metadata.written_since(requested) {
-            return None;
-        }
+    if action == "update"
+        && let Some(requested) = event.request_received_timestamp
+        && metadata.wrote_nothing_since(requested)
+    {
+        return None;
     }
     let name = object.name.clone().or_else(|| metadata.name.clone())?;
     let qualified = qualify(object.namespace.as_deref(), &name);
@@ -182,10 +215,36 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
     }))
 }
 
-fn is_dry_run(request_uri: &str) -> bool {
-    request_uri
-        .split_once('?')
-        .is_some_and(|(_, query)| query.split('&').any(|p| p.starts_with("dryRun=")))
+fn dry_run(event: &AuditEvent) -> DryRun {
+    let asks = |values: &[String]| values.iter().any(|v| v == "All");
+    // A delete's body can set or clear what its query asked for.
+    if event.verb.starts_with("delete")
+        && let Some(values) = event
+            .request_object
+            .as_ref()
+            .and_then(|o| o.dry_run.as_ref())
+    {
+        return if asks(values) {
+            DryRun::Yes
+        } else {
+            DryRun::No
+        };
+    }
+    let query: Vec<String> = Url::parse("http://api")
+        .and_then(|base| base.join(&event.request_uri))
+        .map(|url| {
+            url.query_pairs()
+                .filter(|(key, _)| key == "dryRun")
+                .map(|(_, value)| value.into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    match (asks(&query), event.verb.starts_with("delete")) {
+        (false, _) => DryRun::No,
+        (true, false) => DryRun::Yes,
+        (true, true) if event.request_object.is_some() => DryRun::Yes,
+        (true, true) => DryRun::Maybe,
+    }
 }
 
 fn qualify(namespace: Option<&str>, name: &str) -> String {
@@ -195,7 +254,12 @@ fn qualify(namespace: Option<&str>, name: &str) -> String {
 /// A Secret write as a change of its own: which Secret, who and when, never
 /// the value. Audit policies log Secrets without a `resourceVersion`, so the
 /// key is built from the event itself.
-fn secret_change(event: &AuditEvent, cluster: &str, action: &str) -> Option<IncomingChange> {
+fn secret_change(
+    event: &AuditEvent,
+    cluster: &str,
+    action: &str,
+    dry_run: DryRun,
+) -> Option<IncomingChange> {
     let object = event.object_ref.as_ref()?;
     let namespace = object.namespace.clone();
     let (name, subject) = if event.verb == "deletecollection" {
@@ -217,24 +281,30 @@ fn secret_change(event: &AuditEvent, cluster: &str, action: &str) -> Option<Inco
         let subject = format!("Secret {}", qualify(namespace.as_deref(), &name));
         (Some(name), subject)
     };
-    let what = match (event.verb.as_str(), action) {
+    // Metadata-level events show that a write succeeded, not whether the
+    // value changed, so an update is "written".
+    let mut what = match (event.verb.as_str(), action) {
         ("deletecollection", _) => "deleted together",
-        (_, "update") => "changed",
+        (_, "update") => "written",
         (_, "create") => "created",
         _ => "deleted",
-    };
-    // A client can choose its own audit ID, so it alone can't tell two
-    // writes apart; the verb and the server's timestamp do.
-    let audit_id: String = event
-        .audit_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .take(64)
-        .collect();
+    }
+    .to_owned();
+    if dry_run == DryRun::Maybe {
+        what.push_str(", unless it was the dry run its request asked for");
+    }
     let scope = name.as_deref().map_or_else(
         || namespace.clone().unwrap_or_default(),
         |name| qualify(namespace.as_deref(), name),
     );
+    // A client can choose its own audit ID, so it goes in only as part of a
+    // digest with the verb and the server's own timestamp.
+    let event_key = sha256_hex(&format!(
+        "{}\n{}\n{}",
+        event.verb,
+        event.stage_timestamp.unix_timestamp_nanos(),
+        event.audit_id
+    ));
     Some(IncomingChange {
         occurred_at: event.stage_timestamp,
         source: Source::Kubernetes,
@@ -254,9 +324,8 @@ fn secret_change(event: &AuditEvent, cluster: &str, action: &str) -> Option<Inco
         risk: risk(Kind::Secret),
         links: Vec::new(),
         raw_ref: format!(
-            "k8s:{cluster}/Secret/{scope}/audit/{}/{}/{audit_id}",
-            event.verb,
-            event.stage_timestamp.unix_timestamp_nanos(),
+            "k8s:{cluster}/Secret/{}/audit/{event_key}",
+            key_safe(&scope)
         ),
         revision: None,
         found_late: false,
@@ -398,13 +467,15 @@ pub(crate) mod tests {
         let Some(Found::Secret(change)) = read(secret, "kind") else {
             panic!("expected a Secret change")
         };
-        assert_eq!(change.summary, "Secret shop/db: changed");
+        assert_eq!(change.summary, "Secret shop/db: written");
         assert_eq!(change.actor, "kubernetes-admin");
         assert_eq!(change.kind, Kind::Secret);
-        assert_eq!(
-            change.raw_ref,
-            "k8s:kind/Secret/shop/db/audit/update/1798596847120000000/4d2e"
+        assert!(
+            change.raw_ref.starts_with("k8s:kind/Secret/shop/db/audit/"),
+            "{}",
+            change.raw_ref
         );
+        assert!(!change.raw_ref.contains("4d2e"));
         assert_eq!(change.occurred_at.unix_timestamp(), 1_798_596_847);
         assert!(change.diff.is_none());
         let json = serde_json::to_string(&change).unwrap();
@@ -431,6 +502,79 @@ pub(crate) mod tests {
         let uri =
             "/apis/apps/v1/namespaces/shop/deployments/payments?dryRun=All&fieldManager=kubectl";
         assert_eq!(read(event(&json!({"requestURI": uri})), "kind"), None);
+    }
+
+    #[test]
+    fn dry_run_needs_the_real_parameter() {
+        let at = |query: &str| {
+            let uri = format!("/apis/apps/v1/namespaces/shop/deployments/payments?{query}");
+            read(event(&json!({ "requestURI": uri })), "kind")
+        };
+        assert_eq!(at("dry%52un=All"), None, "an encoded key is still dryRun");
+        assert!(at("dryRunX=All").is_some());
+        assert!(at("dryRun=").is_some());
+    }
+
+    #[test]
+    fn delete_body_overrides_dry_run_query() {
+        let uri = "/apis/apps/v1/namespaces/shop/deployments/payments?dryRun=All";
+        let real = event(&json!({
+            "verb": "delete", "requestURI": uri, "requestObject": {"kind": "DeleteOptions", "dryRun": []}
+        }));
+        assert!(read(real, "kind").is_some());
+        let dry = event(&json!({
+            "verb": "delete", "requestObject": {"kind": "DeleteOptions", "dryRun": ["All"]}
+        }));
+        assert_eq!(read(dry, "kind"), None);
+    }
+
+    #[test]
+    fn secret_delete_that_may_be_a_dry_run_is_kept_and_says_so() {
+        let maybe = event(&json!({
+            "level": "Metadata",
+            "verb": "delete",
+            "requestURI": "/api/v1/namespaces/shop/secrets/db?dryRun=All",
+            "objectRef": {"resource": "secrets", "namespace": "shop", "name": "db"},
+            "requestObject": null,
+            "responseObject": null
+        }));
+        let Some(Found::Secret(change)) = read(maybe, "kind") else {
+            panic!("expected a Secret change")
+        };
+        assert_eq!(
+            change.summary,
+            "Secret shop/db: deleted, unless it was the dry run its request asked for"
+        );
+    }
+
+    #[test]
+    fn credential_shaped_audit_id_and_name_still_give_a_storable_key() {
+        let secret = event(&json!({
+            "level": "Metadata",
+            "verb": "create",
+            "auditID": "glpat-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "objectRef": {"resource": "secrets", "namespace": "shop",
+                "name": "xoxb-aaaaaaaaaaaaaaaa"},
+            "responseObject": null
+        }));
+        let Some(Found::Secret(change)) = read(secret, "kind") else {
+            panic!("expected a Secret change")
+        };
+        assert!(
+            tidemark_core::Redactor::builtin()
+                .check_identity("raw_ref", &change.raw_ref)
+                .is_ok(),
+            "{}",
+            change.raw_ref
+        );
+    }
+
+    #[test]
+    fn update_without_write_times_is_attributed() {
+        let mut json = event_json(&json!({}));
+        json["responseObject"]["metadata"]["managedFields"] = json!([]);
+        let parsed: AuditEvent = serde_json::from_value(json).unwrap();
+        assert!(matches!(read(parsed, "kind"), Some(Found::Actor(_))));
     }
 
     #[test]
