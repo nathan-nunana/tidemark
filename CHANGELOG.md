@@ -23,3 +23,5 @@ All notable changes to this project are documented here. The format follows [Kee
 - Agents send heartbeats, and the server records the gaps between them. `POST /v1/heartbeat` and `GET /v1/gaps`.
 - The agent reports changes it missed, marked "found late": on relist with diffs, and after a restart for objects written since its last heartbeat.
 - Changes and Replay screens show found-late changes and the times an agent was offline.
+- The agent reads Kubernetes audit events from an EKS CloudWatch Logs group or as an audit webhook, and names who made each change it can match exactly. `POST /v1/actors`.
+- Secret changes from the audit log, with name, who and when, never the value.

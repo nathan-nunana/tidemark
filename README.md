@@ -64,8 +64,13 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | The server's `--ingest-token` |
 | `--cluster` | `TIDEMARK_CLUSTER` | The name the cluster is shown under |
 | `--hmac-key` | `TIDEMARK_HMAC_KEY` | 32 bytes or more, for example from `openssl rand -hex 32`. Keep it the same across restarts |
+| `--audit-log-group` | `TIDEMARK_AUDIT_LOG_GROUP` | Optional. An EKS cluster's CloudWatch Logs group, such as `/aws/eks/prod/cluster`. Needs the cluster's `audit` log type turned on, and `logs:FilterLogEvents` on the group through IRSA or Pod Identity |
+| `--audit-listen` | `TIDEMARK_AUDIT_LISTEN` | Optional. Address to receive audit events on as the API server's audit webhook, such as `0.0.0.0:7900`. Needs `--audit-token` |
+| `--audit-token` | `TIDEMARK_AUDIT_TOKEN` | Bearer token the audit webhook sends, set as the user token in the webhook's kubeconfig |
 
-`deploy/kubernetes/agent.yaml` creates its namespace, ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value. The actor is `unknown` until audit log support lands.
+`deploy/kubernetes/agent.yaml` creates its namespace, ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+
+The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy and webhook config. The intake speaks plain HTTP, so keep it on a network only the API server can reach. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 
 Nothing records health yet, so without `--demo` the Replay screen shows changes alone.
 
@@ -74,6 +79,7 @@ Nothing records health yet, so without `--demo` the Replay screen shows changes 
 | Endpoint | What it does |
 | --- | --- |
 | `POST /v1/events` | Takes a JSON array of 1 to 1000 changes with `Authorization: Bearer <ingest token>`. Credentials are masked before storage. A change already stored under the same source and `raw_ref` counts as a duplicate, so agents can resend. Answers `202 {"accepted": n, "duplicates": m}` |
+| `POST /v1/actors` | Agents send `[{"raw_ref", "actor"}]` from audit logs with the ingest token. Sets the actor of the Kubernetes change with that exact `raw_ref` while it is still `unknown`, and holds one whose change hasn't arrived for up to a day. Answers `202 {"attributed": n, "pending": m, "unchanged": k}` |
 | `GET /v1/changes` | Changes newest first. Filters: `since` (`2h` or RFC 3339, default `2h`), `until`, `source`, `cluster`, `namespace`, `service`, `aws_account`, `resource` (name or ARN), `actor`, `limit` (1 to 1000, default 200) |
 | `GET /v1/changes/{id}` | One change |
 | `POST /v1/heartbeat` | Agents send `{"cluster": "..."}` every 30 seconds with the ingest token. Answers `{"previous": "<RFC 3339>"}`, or `null` the first time. A heartbeat more than 2 minutes after the last records a gap |
