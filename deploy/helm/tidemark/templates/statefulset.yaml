@@ -95,6 +95,24 @@ spec:
                   name: {{ . }}
                   key: {{ ($.Values.terraform).key | default "token" }}
             {{- end }}
+            {{- with (.Values.slack).existingSecret }}
+            - name: TIDEMARK_SLACK_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.slack).key | default "webhook-url" }}
+            {{- end }}
+            {{- with ((.Values.pagerduty).notes).existingSecret }}
+            - name: TIDEMARK_PAGERDUTY_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ (($.Values.pagerduty).notes).key | default "api-token" }}
+            - name: TIDEMARK_PAGERDUTY_FROM
+              value: {{ required "pagerduty.notes.from is required with pagerduty.notes.existingSecret" (($.Values.pagerduty).notes).from | quote }}
+            - name: TIDEMARK_PAGERDUTY_API_URL
+              value: {{ (($.Values.pagerduty).notes).apiUrl | default "https://api.pagerduty.com" | quote }}
+            {{- end }}
             {{- with (.Values.pagerduty).existingSecret }}
             - name: TIDEMARK_PAGERDUTY_WEBHOOK_SECRET
               valueFrom:

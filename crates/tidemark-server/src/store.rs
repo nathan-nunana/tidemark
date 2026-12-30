@@ -117,6 +117,17 @@ pub struct StoredAlert {
     pub alert: Alert,
 }
 
+/// One check of what a notification channel was told about an alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    /// 0, 1 or 2: the check at 0, 5 or 15 minutes after the alert started.
+    pub stage: i64,
+    /// The top change set IDs, best first.
+    pub causes: Vec<String>,
+    /// Whether anything was sent.
+    pub posted: bool,
+}
+
 /// A fixed query for alerts: the columns [`stored_alert`] reads, then `$rest`.
 macro_rules! select_alerts {
     ($rest:literal) => {
@@ -411,6 +422,9 @@ impl Store {
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM notifications WHERE alert_id NOT IN (SELECT id FROM alerts)")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM read_audit WHERE at < ?")
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
@@ -515,6 +529,60 @@ impl Store {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// What a channel was told about an alert so far, latest check first.
+    pub async fn notifications(
+        &self,
+        alert_id: i64,
+        channel: &str,
+    ) -> anyhow::Result<Vec<Notification>> {
+        let rows = sqlx::query(
+            "SELECT stage, causes, posted FROM notifications \
+             WHERE alert_id = ? AND channel = ? ORDER BY stage DESC",
+        )
+        .bind(alert_id)
+        .bind(channel)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let causes: String = row.try_get("causes")?;
+                Ok(Notification {
+                    stage: row.try_get("stage")?,
+                    causes: causes
+                        .split(',')
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    posted: row.try_get("posted")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Records one check of a channel. A second record of the same check
+    /// changes nothing.
+    pub async fn record_notification(
+        &self,
+        alert_id: i64,
+        channel: &str,
+        notification: &Notification,
+        at: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO notifications (alert_id, channel, stage, causes, posted, at) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(alert_id)
+        .bind(channel)
+        .bind(notification.stage)
+        .bind(notification.causes.join(","))
+        .bind(notification.posted)
+        .bind(unix_millis(at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Alerts firing at any time from `since` to `until`, oldest first.

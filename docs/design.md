@@ -189,8 +189,8 @@ When an alert arrives, Tidemark ranks the change sets before it using simple rul
 2. Tidemark reads the alert’s labels (cluster, namespace, service, AWS account) and its start time.
 3. It selects change sets in the window before the alert: 60 minutes by default, set per alert rule.
 4. It scores each one and returns the top 10, with the reasons.
-5. It ranks whenever the causes are asked for, so a late CloudTrail event counts as soon as it arrives, and it marks any change set that arrived after the alert started. Ranking again at 5 and 15 minutes on its own matters once results are posted somewhere, and comes with notifications.
-6. Optional: it posts the list to Slack or adds it as a PagerDuty note.
+5. It ranks whenever the causes are asked for, so a late CloudTrail event counts as soon as it arrives, and it marks any change set that arrived after the alert started.
+6. Optional: it posts the top 3 to Slack and adds them as a note on a PagerDuty incident, and ranks again 5 and 15 minutes after the alert started to post when late events change them.
 
 **Receiving alerts (built)**
 
@@ -222,6 +222,10 @@ Other labels and annotations are dropped. An alert is stored once per source, fi
 | Routine noise (HPA scaling, Node churn) | Lowered (−30) |
 
 Weights live in a config file, `--ranking-file`, so teams can tune them, along with the window per alert name and the actors that count as automation. Every result shows which rules fired. An actor is a person unless it matches an automation pattern, such as `system:*` or `*pipeline*`; `unknown` is never a person. A scale is routine only when the autoscaler's service account made it, because a scale by an unknown actor may be a person's.
+
+**Notifications (built)**
+
+With `--slack-webhook-url`, `--pagerduty-api-token` or both, the server checks every 15 seconds for alerts that are firing and started in the last 20 minutes. Each channel is checked 0, 5 and 15 minutes after the alert started. The first check posts the top 3 causes, or that none were found. A later check ranks again and posts only when the top 3 change sets differ from the last post, as when a late CloudTrail event outranks them. Every check is recorded, so a restart neither posts twice nor skips one, and a post that fails is tried at the next check. An alert that resolved, or started before the server came back, isn't posted. Slack gets an incoming webhook post with `&`, `<` and `>` escaped, so alert text can't mention anyone. Only PagerDuty's own incidents get notes, through its REST API as the user `--pagerduty-from` names. Notes are Tidemark's only write anywhere, and they go to the alerting tool, never a watched system. The webhook URL and the API token are credentials: they are kept in memory and never logged or stored. A channel sees every alert's causes, whatever the teams file allows, so it should be one that the people who see everything use.
 
 ## Interfaces
 

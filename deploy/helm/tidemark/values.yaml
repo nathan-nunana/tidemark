@@ -66,6 +66,20 @@ terraform:
 pagerduty:
   existingSecret: ""
   key: webhook-secret
+  # Notes with each incident's likely causes. Secret holding a REST API
+  # token, and the email of the PagerDuty user notes are written as.
+  notes:
+    existingSecret: ""
+    key: api-token
+    from: ""
+    # https://api.eu.pagerduty.com for an EU account.
+    apiUrl: https://api.pagerduty.com
+
+# Slack. Secret holding an incoming webhook URL. Each firing alert's likely
+# causes are posted there; the channel sees every alert, whatever the teams.
+slack:
+  existingSecret: ""
+  key: webhook-url
 
 cloudtrail:
   # The SQS queue the Terraform module in deploy/terraform/cloudtrail creates.

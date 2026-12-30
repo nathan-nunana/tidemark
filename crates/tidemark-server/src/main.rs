@@ -6,6 +6,7 @@ mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
 mod gitlab;
+mod notify;
 mod ranking;
 mod retention;
 mod services;
@@ -77,6 +78,37 @@ struct Args {
     /// Terraform applies are off without it.
     #[arg(long, env = "TIDEMARK_TERRAFORM_TOKEN", hide_env_values = true)]
     terraform_token: Option<String>,
+
+    /// Slack incoming webhook URL. Each firing alert's likely causes are
+    /// posted there, and again at 5 and 15 minutes when they change.
+    #[arg(long, env = "TIDEMARK_SLACK_WEBHOOK_URL", hide_env_values = true)]
+    slack_webhook_url: Option<String>,
+
+    /// PagerDuty REST API token. PagerDuty incidents get a note with their
+    /// likely causes, and again at 5 and 15 minutes when they change.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_API_TOKEN",
+        hide_env_values = true,
+        requires = "pagerduty_from"
+    )]
+    pagerduty_api_token: Option<String>,
+
+    /// Email of the PagerDuty user that notes are written as.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_FROM",
+        requires = "pagerduty_api_token"
+    )]
+    pagerduty_from: Option<String>,
+
+    /// PagerDuty's REST API: <https://api.eu.pagerduty.com> for an EU account.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_API_URL",
+        default_value = "https://api.pagerduty.com"
+    )]
+    pagerduty_api_url: String,
 
     /// SQS queue that EventBridge sends CloudTrail write calls to, as the
     /// Terraform module in deploy/terraform/cloudtrail sets up. Credentials
@@ -198,6 +230,16 @@ impl fmt::Debug for Args {
                 "terraform_token",
                 &self.terraform_token.as_ref().map(|_| "***"),
             )
+            .field(
+                "slack_webhook_url",
+                &self.slack_webhook_url.as_ref().map(|_| "***"),
+            )
+            .field(
+                "pagerduty_api_token",
+                &self.pagerduty_api_token.as_ref().map(|_| "***"),
+            )
+            .field("pagerduty_from", &self.pagerduty_from)
+            .field("pagerduty_api_url", &self.pagerduty_api_url)
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field(
                 "cloudtrail_backfill_regions",
@@ -332,6 +374,10 @@ async fn main() -> anyhow::Result<()> {
     state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 
     tokio::spawn(expire_old_changes(store.clone(), state.retention.clone()));
+    state.notifier = notifier(&mut args)?;
+    if state.notifier.is_some() {
+        tokio::spawn(notify::run(state.clone()));
+    }
 
     let reads = axum::serve(listener, app::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
@@ -423,6 +469,23 @@ fn oidc_settings(args: &Args, issuer: &str) -> anyhow::Result<auth::OidcSettings
 
 /// Deletes changes past retention at startup and then every hour, and
 /// actors held for a day without their change.
+/// The notification channels the flags turn on, if any.
+fn notifier(args: &mut Args) -> anyhow::Result<Option<Arc<notify::Notifier>>> {
+    let slack = secret(args.slack_webhook_url.take(), "--slack-webhook-url")?;
+    let token = secret(args.pagerduty_api_token.take(), "--pagerduty-api-token")?;
+    let pagerduty = token.map(|token| notify::PagerdutyNotes {
+        api_url: args.pagerduty_api_url.clone(),
+        token: token.to_string(),
+        from: args.pagerduty_from.clone().unwrap_or_default(),
+    });
+    if slack.is_none() && pagerduty.is_none() {
+        return Ok(None);
+    }
+    let notifier = notify::Notifier::new(slack.map(|url| url.to_string()), pagerduty)?;
+    tracing::info!(?notifier, "posting alerts' likely causes");
+    Ok(Some(Arc::new(notifier)))
+}
+
 async fn expire_old_changes(store: store::Store, retention: Arc<retention::Retention>) {
     let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
     loop {

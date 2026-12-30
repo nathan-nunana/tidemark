@@ -311,6 +311,27 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 
 Check it: `GET /v1/alerts/{id}/causes` for an alert from `GET /v1/alerts` lists its causes with their reasons.
 
+## 12. Notifications
+
+To post each firing alert's likely causes to Slack, create an incoming webhook for the channel in a Slack app, under **Incoming Webhooks**, and give its URL to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-slack --from-literal=webhook-url='<webhook URL>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set slack.existingSecret=tidemark-slack
+```
+
+To add them as a note on each PagerDuty incident, create a REST API key under **Integrations → API Access Keys**, and name the PagerDuty user the notes are written as:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-pagerduty-notes --from-literal=api-token='<API key>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set pagerduty.notes.existingSecret=tidemark-pagerduty-notes \
+  --set pagerduty.notes.from=oncall@example.com
+```
+
+For an EU account, also set `pagerduty.notes.apiUrl=https://api.eu.pagerduty.com`. The channel and the incident see every alert's causes, whatever the teams file allows. Check it: fire a test alert, and the top 3 causes reach the channel within a minute. They are posted again at 5 and 15 minutes only when they change.
+
 ## Another cluster
 
 Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:

@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Notifications: `--slack-webhook-url` posts each firing alert's top 3 causes to Slack, and `--pagerduty-api-token` adds them as a note on PagerDuty incidents. Both are checked again 5 and 15 minutes after the alert started and post when late events change the top 3. `slack.existingSecret` and `pagerduty.notes` in the server's chart.
 - Argo CD syncs: the agent watches Applications when the cluster serves them and sends each finished sync, with who started it and the commits it synced. A rollout Argo CD wrote during a sync joins it through the app's tracking label or annotation.
 - Terraform applies from CI: `POST /v1/terraform/applies` takes the applied plan's JSON with `--terraform-token`, and `terraform.existingSecret` in the server's chart. Each apply is one infra change listing the resources it created, changed, replaced and destroyed, joined to its commit and GitLab pipeline. Attribute values are never read.
 - A ranking test suite: past incidents as case files in `crates/tidemark-server/ranking-cases/`, ranked on every change, with the v0.2 gate's score in CI's job summary. `just ranking-cases` shows the scores. See `docs/ranking-cases.md`.

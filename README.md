@@ -53,6 +53,10 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
 | `--alert-token` | `TIDEMARK_ALERT_TOKEN` | None. The bearer token Alertmanager and Grafana send to `POST /v1/alerts`. Without it, alerts answer 503 |
+| `--slack-webhook-url` | `TIDEMARK_SLACK_WEBHOOK_URL` | None. A Slack incoming webhook. Each firing alert's top 3 causes are posted there within 15 seconds, and again 5 and 15 minutes after it started when they change. Every alert goes there, whatever the teams |
+| `--pagerduty-api-token` | `TIDEMARK_PAGERDUTY_API_TOKEN` | None. A PagerDuty REST API key. PagerDuty incidents get a note with their top 3 causes, posted again as for Slack. Needs `--pagerduty-from` |
+| `--pagerduty-from` | `TIDEMARK_PAGERDUTY_FROM` | The email of the PagerDuty user the notes are written as |
+| `--pagerduty-api-url` | `TIDEMARK_PAGERDUTY_API_URL` | `https://api.pagerduty.com`; `https://api.eu.pagerduty.com` for an EU account |
 | `--terraform-token` | `TIDEMARK_TERRAFORM_TOKEN` | None. The bearer token CI sends to `POST /v1/terraform/applies`. Without it, applies answer 503 |
 | `--pagerduty-webhook-secret` | `TIDEMARK_PAGERDUTY_WEBHOOK_SECRET` | None. The secret PagerDuty signs its webhooks with. Needs `--intake-listen`; without it, PagerDuty webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
