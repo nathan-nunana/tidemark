@@ -54,6 +54,8 @@ Slice 3 ships in three parts. The first has the agent crate, its watches and dif
 
 Slice 4 ships in two parts. The first lets a change carry several revisions and merges change sets that a change bridges. The second adds GitLab webhooks on a webhook-only listener, the `Collector` trait with GitLab as its first collector, and the rollout's link to its commit: a `tidemark.dev/revision` annotation or an image tag that is a full commit SHA.
 
+Slice 5 ships in two parts. The first has the server's SQS reader, the mapping of write calls to kinds, and a Terraform module for one account across regions. The second adds the `LookupEvents` backfill at setup. Many accounts arrive with packaging.
+
 **Gate:** 3 teams keep v0.1 running for a month.
 
 ## v0.2: Explain alerts
