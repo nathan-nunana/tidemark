@@ -19,7 +19,10 @@ impl AppState {
         Self {
             store,
             redactor: Arc::new(Redactor::builtin()),
-            ingest_token: ingest_token.map(Into::into),
+            // A blank token would let a blank Authorization header through.
+            ingest_token: ingest_token
+                .filter(|token| !token.trim().is_empty())
+                .map(Into::into),
         }
     }
 }
@@ -33,7 +36,7 @@ struct Health {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .merge(api::routes())
+        .merge(api::routes(&state))
         .with_state(state)
 }
 

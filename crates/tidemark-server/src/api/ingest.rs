@@ -2,8 +2,10 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
     routing::post,
 };
 use subtle::ConstantTimeEq;
@@ -19,21 +21,32 @@ use crate::{
 const MAX_BATCH: usize = 1000;
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new().route(
         "/v1/events",
-        post(ingest).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        post(ingest)
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            // Outermost, so the token is checked before anything reads the body.
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_ingest_token,
+            )),
     )
+}
+
+async fn require_ingest_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    authorize(&state, request.headers())?;
+    Ok(next.run(request).await)
 }
 
 async fn ingest(
     State(state): State<AppState>,
-    headers: HeaderMap,
     body: Result<Json<Vec<IncomingChange>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
-    // Check the token before looking at the body, so unauthenticated callers
-    // learn nothing about the payload format.
-    authorize(&state, &headers)?;
     let Json(mut changes) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
 
@@ -68,8 +81,8 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    if bool::from(presented.as_bytes().ct_eq(expected.as_bytes())) {
+        .filter(|token| !token.is_empty());
+    if presented.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes()))) {
         Ok(())
     } else {
         Err(ApiError::new(
@@ -204,6 +217,43 @@ mod tests {
         assert!(
             body["error"].as_str().unwrap().contains("missing field"),
             "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_configured_token_disables_ingest() {
+        for token in ["", "   "] {
+            let (status, _) = send(state(Some(token)).await, post(&batch(1), None)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "token {token:?}");
+            let (status, _) = send(state(Some(token)).await, post(&batch(1), Some(""))).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "token {token:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_request_body_is_never_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let stream = futures_util::stream::poll_fn(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
+        });
+        let request = Request::post("/v1/events")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+
+        let (status, _) = send(state(Some("dev")).await, request).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "body was read before the token was checked"
         );
     }
 }

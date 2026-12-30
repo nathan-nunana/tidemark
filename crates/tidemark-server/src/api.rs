@@ -12,9 +12,9 @@ use serde_json::json;
 
 use crate::app::AppState;
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
-        .merge(ingest::routes())
+        .merge(ingest::routes(state))
         .merge(changes::routes())
 }
 

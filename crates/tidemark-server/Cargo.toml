@@ -30,6 +30,7 @@ tracing-subscriber.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 tower.workspace = true
 
 [lints]

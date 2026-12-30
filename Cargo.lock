@@ -1565,6 +1565,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "futures-util",
  "humantime",
  "serde",
  "serde_json",
