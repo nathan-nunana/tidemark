@@ -88,6 +88,13 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.alerts.key | default "token" }}
             {{- end }}
+            {{- with (.Values.terraform).existingSecret }}
+            - name: TIDEMARK_TERRAFORM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.terraform).key | default "token" }}
+            {{- end }}
             {{- with (.Values.pagerduty).existingSecret }}
             - name: TIDEMARK_PAGERDUTY_WEBHOOK_SECRET
               valueFrom:

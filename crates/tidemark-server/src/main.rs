@@ -11,6 +11,7 @@ mod retention;
 mod services;
 mod store;
 mod teams;
+mod terraform;
 mod ui;
 
 use std::{fmt, future::IntoFuture, net::SocketAddr, sync::Arc};
@@ -71,6 +72,11 @@ struct Args {
     /// Alerts are off without it.
     #[arg(long, env = "TIDEMARK_ALERT_TOKEN", hide_env_values = true)]
     alert_token: Option<String>,
+
+    /// Bearer token CI sends with Terraform applies to /v1/terraform/applies.
+    /// Terraform applies are off without it.
+    #[arg(long, env = "TIDEMARK_TERRAFORM_TOKEN", hide_env_values = true)]
+    terraform_token: Option<String>,
 
     /// SQS queue that EventBridge sends CloudTrail write calls to, as the
     /// Terraform module in deploy/terraform/cloudtrail sets up. Credentials
@@ -188,6 +194,10 @@ impl fmt::Debug for Args {
                 &self.pagerduty_webhook_secret.as_ref().map(|_| "***"),
             )
             .field("alert_token", &self.alert_token.as_ref().map(|_| "***"))
+            .field(
+                "terraform_token",
+                &self.terraform_token.as_ref().map(|_| "***"),
+            )
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field(
                 "cloudtrail_backfill_regions",
@@ -232,6 +242,17 @@ async fn load_demo(
         "loaded the demo incident into an in-memory database"
     );
     Ok(())
+}
+
+/// A token or webhook secret from `flag`. A blank one would let a blank
+/// header through, so it is refused.
+fn secret(value: Option<String>, flag: &str) -> anyhow::Result<Option<Arc<str>>> {
+    value
+        .map(|value| {
+            anyhow::ensure!(!value.trim().is_empty(), "{flag} must not be blank");
+            Ok(value.into())
+        })
+        .transpose()
 }
 
 #[tokio::main]
@@ -283,26 +304,13 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = &args.ranking_file {
         state.ranking = Arc::new(ranking::Rules::load(path)?);
     }
-    if let Some(token) = args.alert_token.take() {
-        // A blank token would let a blank Authorization header through.
-        anyhow::ensure!(!token.trim().is_empty(), "--alert-token must not be blank");
-        state.alert_token = Some(token.into());
-    }
-    if let Some(secret) = args.gitlab_webhook_secret.take() {
-        // A blank secret would let a blank X-Gitlab-Token header through.
-        anyhow::ensure!(
-            !secret.trim().is_empty(),
-            "--gitlab-webhook-secret must not be blank"
-        );
-        state.gitlab_secret = Some(secret.into());
-    }
-    if let Some(secret) = args.pagerduty_webhook_secret.take() {
-        anyhow::ensure!(
-            !secret.trim().is_empty(),
-            "--pagerduty-webhook-secret must not be blank"
-        );
-        state.pagerduty_secret = Some(secret.into());
-    }
+    state.alert_token = secret(args.alert_token.take(), "--alert-token")?;
+    state.terraform_token = secret(args.terraform_token.take(), "--terraform-token")?;
+    state.gitlab_secret = secret(args.gitlab_webhook_secret.take(), "--gitlab-webhook-secret")?;
+    state.pagerduty_secret = secret(
+        args.pagerduty_webhook_secret.take(),
+        "--pagerduty-webhook-secret",
+    )?;
     let intake_listener = match args.intake_listen {
         Some(addr) => {
             let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| {

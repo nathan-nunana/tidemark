@@ -10,6 +10,7 @@ mod ingest;
 mod pagerduty;
 mod services;
 mod sources;
+mod terraform;
 mod webhooks;
 
 use axum::{
@@ -35,10 +36,11 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(sources::routes(state))
         .merge(services::routes(state))
         .merge(alerts::routes(state))
+        .merge(terraform::routes(state))
         .merge(demo::routes())
 }
 
-/// The only routes the intake listener serves: what agents and GitLab send.
+/// The only routes the intake listener serves: what agents, CI and webhooks send.
 /// It may listen beyond loopback, so nothing here reads stored changes.
 pub fn intake_routes(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -48,6 +50,7 @@ pub fn intake_routes(state: &AppState) -> Router<AppState> {
         .merge(alerts::receive_routes(state))
         .merge(pagerduty::routes())
         .merge(webhooks::routes(state))
+        .merge(terraform::routes(state))
 }
 
 #[derive(Debug)]

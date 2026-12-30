@@ -218,7 +218,32 @@ In GitLab, add a webhook to each group or project you want, under **Settings →
 
 Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
-## 7. Service links
+## 7. Terraform
+
+CI posts each plan it applies, right after the apply succeeds. Create a token for CI and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-terraform --from-literal=token="$(openssl rand -hex 32)"
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set terraform.existingSecret=tidemark-terraform
+```
+
+Store the token as a masked CI variable, `TIDEMARK_TERRAFORM_TOKEN`, and add this after `terraform apply plan.tfplan` in GitLab CI:
+
+```bash
+terraform show -json plan.tfplan | curl --fail --silent --show-error \
+  -H "Authorization: Bearer $TIDEMARK_TERRAFORM_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @- --url-query "workspace=$(terraform workspace show)" \
+  --url-query "aws_account=$AWS_ACCOUNT_ID" --url-query "commit=$CI_COMMIT_SHA" \
+  --url-query "pipeline_url=$CI_PIPELINE_URL" --url-query "user=$GITLAB_USER_LOGIN" \
+  https://intake.tidemark.example.com/v1/terraform/applies
+```
+
+`--url-query` needs curl 7.87 or later and encodes each value into the query string, while the plan is the body. Tidemark reads only each resource's address and actions from the plan, never attribute values, variables or outputs. Every value is optional: `aws_account` lets teams that cover that account see the apply, which otherwise only users who see everything do, and `pipeline_url` joins the apply to its GitLab pipeline. A plan that was never applied changed nothing, so don't send one.
+
+Check it: the request answers 202 with `"accepted": 1`, and the apply shows on the Changes screen with the pipeline that ran it.
+
+## 8. Service links
 
 To draw what each service depends on as lines on the Replay map, and to let ranking favour changes to what an alerting service depends on, write a services file starting from [`deploy/services.example.yaml`](../deploy/services.example.yaml) and give it to the chart:
 
@@ -231,7 +256,7 @@ Names are the ones the map shows: a workload's `app.kubernetes.io/name` label, e
 
 A workload or AWS resource without an `app.kubernetes.io/name` label or a service tag can still count towards its service: list its name or ARN under that service's `resources`.
 
-## 8. Alerts
+## 9. Alerts
 
 To mark alerts on the Replay screen, create a token for Alertmanager or Grafana and give it to the server:
 
@@ -269,7 +294,7 @@ PagerDuty incidents carry no cluster or namespace, so only users who see everyth
 
 Tidemark reads the labels `cluster`, `namespace`, `service` (or `app_kubernetes_io_name`, or `app`), `aws_account` and `severity`. Add `cluster` with Prometheus's `external_labels`, because an alert without it is shown only to users who see everything. Check it: fire a test alert, and it shows on the Replay slider at its start time.
 
-## 9. Ranking
+## 10. Ranking
 
 While an alert fires, the Replay screen lists the changes most likely to have caused it, with the points each rule gave. The defaults need no setup. To tune them, start from [`deploy/ranking.example.yaml`](../deploy/ranking.example.yaml), add your CI roles to `automation_actors` so their changes don't count as a person's, and give it to the chart:
 
