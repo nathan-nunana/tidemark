@@ -294,4 +294,31 @@ describe('replayFromChanges with alerts', () => {
     expect(alertAt(replay, ms('2026-12-30T03:20:00Z'))?.service).toBe('orders');
     expect(alertAt(replay, ms('2026-12-30T03:35:00Z'))).toBeUndefined();
   });
+
+  it('picks the alert that fired last when several are firing', () => {
+    const both = replayFromChanges(
+      [],
+      ms('2026-12-30T04:00:00Z'),
+      undefined,
+      [],
+      [
+        {
+          id: 1,
+          name: 'Old',
+          summary: 'Old and never resolved',
+          service: 'a',
+          started_at: '2026-12-30T03:00:00Z',
+        },
+        {
+          id: 2,
+          name: 'New',
+          summary: 'Just fired',
+          service: 'b',
+          started_at: '2026-12-30T03:50:00Z',
+        },
+      ],
+    );
+    expect(alertAt(both, ms('2026-12-30T03:55:00Z'))?.id).toBe(2);
+    expect(alertAt(both, ms('2026-12-30T03:10:00Z'))?.id).toBe(1);
+  });
 });

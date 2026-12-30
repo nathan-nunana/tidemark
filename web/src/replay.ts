@@ -125,11 +125,14 @@ export function statusAt(
     : { status: 'healthy', text: service.healthy };
 }
 
-/** The alert firing at `t`, if any. */
+/** The alert firing at `t` that fired last, if any. */
 export function alertAt(replay: Replay, t: number): Alert | undefined {
-  return replay.alerts.find(
-    (a) => ms(a.fired_at) <= t && (a.resolved_at === undefined || t < ms(a.resolved_at)),
-  );
+  return replay.alerts
+    .filter((a) => ms(a.fired_at) <= t && (a.resolved_at === undefined || t < ms(a.resolved_at)))
+    .reduce<Alert | undefined>(
+      (latest, a) => (latest && ms(latest.fired_at) > ms(a.fired_at) ? latest : a),
+      undefined,
+    );
 }
 
 /**
