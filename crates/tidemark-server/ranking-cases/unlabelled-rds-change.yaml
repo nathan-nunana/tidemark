@@ -1,0 +1,57 @@
+# Orders times out after a parameter group change on its database. The RDS
+# instance has no service tag; only the services file's resources say it is
+# orders-db. A person's deploy of search lands closer to the alert.
+name: Orders timeouts after an untagged RDS parameter change
+origin: sample
+alert:
+  name: OrdersLatencyHigh
+  service: orders
+  cluster: prod-eu-1
+  namespace: shop
+  started_at: 2026-11-04T09:30:00Z
+services:
+  orders:
+    depends_on: [orders-db]
+  orders-db:
+    resources:
+      - arn:aws:rds:eu-west-1:111122223333:db:orders-primary
+cause: orders-db-parameters
+changes:
+  - id: orders-db-parameters
+    occurred_at: 2026-11-04T09:12:00Z
+    received_at: 2026-11-04T09:19:00Z
+    source: cloudtrail
+    kind: config
+    actor: arn:aws:sts::111122223333:assumed-role/dba/console
+    target:
+      resource_type: db
+      name: orders-primary
+      arn: arn:aws:rds:eu-west-1:111122223333:db:orders-primary
+      aws_account: "111122223333"
+      region: eu-west-1
+    summary: ModifyDBInstance on orders-primary, parameter group orders-pg-v2
+  - id: search-rollout
+    occurred_at: 2026-11-04T09:26:00Z
+    source: kubernetes
+    kind: deploy
+    actor: dev@example.com
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: Deployment, name: search}
+    service: search
+    summary: Deployment shop/search, image search:2.8 → search:2.9
+  - id: web-hpa
+    occurred_at: 2026-11-04T09:28:00Z
+    source: kubernetes
+    kind: scale
+    actor: system:serviceaccount:kube-system:horizontal-pod-autoscaler
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: HorizontalPodAutoscaler, name: web}
+    service: web
+    summary: HPA web, replicas 4 → 6
+  - id: reports-cronjob
+    occurred_at: 2026-11-04T09:01:00Z
+    source: gitlab
+    kind: deploy
+    actor: gitlab-ci
+    target: {resource_type: pipeline, name: data/reports#5521}
+    service: reports
+    summary: Pipeline passed and pushed reports:0.9
+    revisions: [gitlab-pipeline:gitlab.example.com/5521]

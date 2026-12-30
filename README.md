@@ -32,6 +32,7 @@ just web      # UI with hot reload on localhost:5173, proxying API calls to the 
 just check    # everything CI runs
 just build    # release binary at target/release/tidemark, with the UI embedded
 just kind-test  # the agent against a throwaway kind cluster; needs kind and docker
+just ranking-cases  # rank the past incidents in the test suite; see docs/ranking-cases.md
 ```
 
 To see Tidemark with data before any source is connected, start it with the built-in demo incident, a 30-minute checkout outage that ends when the server starts:

@@ -46,7 +46,7 @@ Why now: AI agents are moving into incident response, and “what changed in the
 **Success measures (proposed)**
 
 - Three teams keep v0.1 running for a month.
-- The real cause ranks in the top 3 in at least 4 of 5 past incidents used as tests.
+- The real cause ranks in the top 3 in at least 4 of 5 past incidents used as tests. The test suite in `crates/tidemark-server/ranking-cases/` measures it on every change; see [ranking-cases.md](ranking-cases.md).
 - A new user sees the demo incident replay within 5 minutes of installing.
 
 ## Users and key use cases
