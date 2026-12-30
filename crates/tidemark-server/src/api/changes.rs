@@ -4,8 +4,10 @@ use std::str::FromStr;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    extract::{Path, Query, Request, State, rejection::QueryRejection},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,36 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/changes", get(list))
         .route("/v1/changes/{id}", get(one))
+        .route_layer(middleware::from_fn(loopback_host_only))
+}
+
+/// Until reads are authenticated, refuse any Host other than a loopback name.
+/// The server only binds to loopback, but a web page could still reach it
+/// through DNS rebinding, and the browser would then send the page's host.
+async fn loopback_host_only(request: Request, next: Next) -> Result<Response, ApiError> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .map(|value| value.to_str().unwrap_or_default());
+    if host.is_none_or(is_loopback_host) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "reads are only served to localhost until the read API has authentication",
+        ))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,5 +251,28 @@ mod tests {
         let (status, body) = send(state, get("/v1/changes/not-a-ulid")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "not-a-ulid is not a valid change id");
+    }
+
+    #[tokio::test]
+    async fn rejects_requests_for_non_loopback_hosts() {
+        let state = seeded().await;
+        for host in ["localhost:7800", "127.0.0.1:5173", "[::1]:7800"] {
+            let request = Request::get("/v1/changes")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::OK, "{host}");
+        }
+        let request = Request::get("/v1/changes")
+            .header("host", "evil.example:7800")
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send(state, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "reads are only served to localhost until the read API has authentication"
+        );
     }
 }

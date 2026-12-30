@@ -59,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    check_listen(args.listen)?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| {
@@ -89,6 +90,17 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .context("server stopped unexpectedly")
+}
+
+/// The read API has no authentication until the security work lands, so the
+/// server must not be reachable from other machines.
+fn check_listen(addr: SocketAddr) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "refusing to listen on {addr}: the read API has no authentication yet, so \
+         Tidemark only listens on a loopback address such as 127.0.0.1"
+    );
+    Ok(())
 }
 
 /// Deletes changes past retention at startup and then every hour.
@@ -131,7 +143,7 @@ async fn shutdown_signal() {
 mod tests {
     use clap::Parser;
 
-    use super::Args;
+    use super::{Args, check_listen};
 
     #[test]
     fn args_debug_hides_ingest_token() {
@@ -144,5 +156,18 @@ mod tests {
         let args = Args::parse_from(["tidemark"]);
         assert_eq!(args.retention_days, 90);
         assert!(Args::try_parse_from(["tidemark", "--retention-days", "0"]).is_err());
+    }
+
+    #[test]
+    fn refuses_non_loopback_listen_until_reads_are_authenticated() {
+        for ok in ["127.0.0.1:7800", "[::1]:7800"] {
+            assert!(check_listen(ok.parse().unwrap()).is_ok(), "{ok}");
+        }
+        let err = check_listen("0.0.0.0:7800".parse().unwrap()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "refusing to listen on 0.0.0.0:7800: the read API has no authentication yet, so \
+             Tidemark only listens on a loopback address such as 127.0.0.1"
+        );
     }
 }
