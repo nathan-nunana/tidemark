@@ -98,9 +98,17 @@ async fn receive(
     State(intake): State<Intake>,
     body: Result<Json<EventList>, JsonRejection>,
 ) -> StatusCode {
-    let Ok(Json(list)) = body else {
-        return StatusCode::BAD_REQUEST;
+    let list = match body {
+        Ok(Json(list)) => list,
+        Err(rejection) => {
+            tracing::warn!(
+                error = rejection.body_text(),
+                "could not read an audit batch"
+            );
+            return rejection.status();
+        }
     };
+    tracing::debug!(events = list.items.len(), "received audit events");
     let unreadable = list
         .items
         .into_iter()

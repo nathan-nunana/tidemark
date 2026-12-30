@@ -30,6 +30,9 @@ fail() {
   echo "FAIL: $*" >&2
   echo "--- agent log" >&2; cat "$work/agent.log" >&2 || true
   echo "--- server log" >&2; cat "$work/server.log" >&2 || true
+  echo "--- API server audit webhook errors" >&2
+  docker exec "$name-control-plane" sh -c 'crictl logs $(crictl ps -q --name kube-apiserver) 2>&1' |
+    grep -iE 'audit|webhook' | tail -20 >&2 || true
   exit 1
 }
 
@@ -48,6 +51,8 @@ else
   host=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
     tr ' ' '\n' | grep -m1 '\.')
 fi
+[[ -n $host ]] || fail "could not find the address the API server reaches this host at"
+echo "audit webhook: http://$host:$audit_port/audit"
 mkdir "$work/audit"
 # Like EKS: Secrets and ConfigMaps at Metadata level, other writes with bodies.
 cat >"$work/audit/policy.yaml" <<POLICY
@@ -140,7 +145,7 @@ target/debug/tidemark --listen "127.0.0.1:$port" --database-url "sqlite://$work/
   --ingest-token "$token" >"$work/server.log" 2>&1 &
 pids+=($!)
 
-KUBECONFIG="$work/kubeconfig" target/debug/tidemark-agent --server-url "http://127.0.0.1:$port" \
+KUBECONFIG="$work/kubeconfig" RUST_LOG=info,tidemark_agent::audit=debug,tidemark_agent::audit_source=debug target/debug/tidemark-agent --server-url "http://127.0.0.1:$port" \
   --ingest-token "$token" --cluster kind --hmac-key "$(openssl rand -hex 32)" \
   --audit-listen "0.0.0.0:$audit_port" --audit-token "$audit_token" >"$work/agent.log" 2>&1 &
 pids+=($!)
