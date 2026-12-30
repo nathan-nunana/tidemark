@@ -189,6 +189,9 @@ pub async fn run<K: Watched>(client: Client, cluster: Arc<str>, hasher: Hasher, 
     while let Some(event) = events.next().await {
         match event {
             Ok(event) => {
+                if matches!(event, watcher::Event::InitDone) {
+                    tracing::info!(kind, "listed");
+                }
                 if let Some(change) = tracker.on_event(event, OffsetDateTime::now_utc()) {
                     tracing::debug!(kind, summary = change.summary, "change");
                     buffer.push(change);
