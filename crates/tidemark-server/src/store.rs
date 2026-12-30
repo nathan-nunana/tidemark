@@ -1,14 +1,15 @@
 //! Change storage on SQLite. The SQL avoids SQLite-only features so the
-//! same queries can run on Postgres later.
+//! schema and statements port to Postgres, apart from `?` placeholders,
+//! which Postgres writes as `$1`.
 
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 
 use anyhow::Context;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
 };
 use tidemark_core::{ChangeEvent, IncomingChange, Risk, Source, Target};
 use time::OffsetDateTime;
@@ -55,7 +56,9 @@ pub enum IngestError {
 
 impl Store {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        let options = SqliteConnectOptions::from_str(url)?;
+        // WAL lets readers run while one ingest writes; the busy timeout makes
+        // a second writer wait its turn instead of failing at once.
+        let options = SqliteConnectOptions::from_str(url)?.busy_timeout(Duration::from_secs(5));
         // Each connection to an in-memory database is a new empty database,
         // so keep exactly one open for the life of the pool.
         let pool = if url == "sqlite::memory:" {
@@ -66,7 +69,9 @@ impl Store {
                 .connect_with(options)
                 .await?
         } else {
-            SqlitePoolOptions::new().connect_with(options).await?
+            SqlitePoolOptions::new()
+                .connect_with(options.journal_mode(SqliteJournalMode::Wal))
+                .await?
         };
         sqlx::migrate!().run(&pool).await?;
         Ok(Self { pool })
@@ -84,30 +89,22 @@ impl Store {
             validate(index + 1, change)?;
         }
 
-        let mut tx = self.pool.begin().await?;
+        // IMMEDIATE takes the write lock up front, so two ingests queue rather
+        // than both reading and then failing when they try to write.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut outcome = IngestOutcome::default();
         for change in changes {
-            let source = wire_name(&change.source);
-            let exists: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM change_events WHERE source = ? AND raw_ref = ?")
-                    .bind(&source)
-                    .bind(&change.raw_ref)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if exists.is_some() {
-                outcome.duplicates += 1;
-                continue;
-            }
-
             let change_set_id = match &change.revision {
-                Some(revision) => existing_change_set(&mut tx, revision).await?,
-                None => None,
-            }
-            .unwrap_or_else(Ulid::generate);
+                Some(revision) => change_set_for(&mut tx, revision).await?,
+                None => Ulid::generate(),
+            };
             let event =
                 ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
-            insert(&mut tx, &event).await?;
-            outcome.accepted += 1;
+            if insert(&mut tx, &event).await? {
+                outcome.accepted += 1;
+            } else {
+                outcome.duplicates += 1;
+            }
         }
         tx.commit().await?;
         Ok(outcome)
@@ -220,27 +217,39 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
     Ok(())
 }
 
-async fn existing_change_set(
+/// The change set for a revision, created on first sight. Change sets are
+/// joined on exact revisions only, never on events that merely look related.
+async fn change_set_for(
     tx: &mut Transaction<'_, Sqlite>,
     revision: &str,
-) -> Result<Option<Ulid>, IngestError> {
-    let id: Option<String> =
-        sqlx::query_scalar("SELECT change_set_id FROM change_events WHERE revision = ? LIMIT 1")
-            .bind(revision)
-            .fetch_optional(&mut **tx)
-            .await?;
-    id.map(|id| Ulid::from_str(&id).map_err(|e| sqlx::Error::Decode(Box::new(e))))
-        .transpose()
-        .map_err(IngestError::from)
+) -> Result<Ulid, IngestError> {
+    sqlx::query(
+        "INSERT INTO change_sets (revision, id) VALUES (?, ?) ON CONFLICT (revision) DO NOTHING",
+    )
+    .bind(revision)
+    .bind(Ulid::generate().to_string())
+    .execute(&mut **tx)
+    .await?;
+    let id: String = sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = ?")
+        .bind(revision)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ulid::from_str(&id).map_err(|e| IngestError::Database(sqlx::Error::Decode(Box::new(e))))
 }
 
-async fn insert(tx: &mut Transaction<'_, Sqlite>, event: &ChangeEvent) -> Result<(), sqlx::Error> {
+/// Inserts the event and returns `false` if the same source and `raw_ref`
+/// was already stored.
+async fn insert(
+    tx: &mut Transaction<'_, Sqlite>,
+    event: &ChangeEvent,
+) -> Result<bool, sqlx::Error> {
     let target = &event.target;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
          cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
          diff, risk, links, raw_ref, revision, change_set_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (source, raw_ref) DO NOTHING",
     )
     .bind(event.id.to_string())
     .bind(unix_millis(event.occurred_at))
@@ -270,7 +279,7 @@ async fn insert(tx: &mut Transaction<'_, Sqlite>, event: &ChangeEvent) -> Result
     .bind(event.change_set_id.to_string())
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 /// The serde name of a unit enum variant, such as `cloudtrail`.
@@ -692,5 +701,50 @@ pub(crate) mod tests {
             .map(|e| e.raw_ref)
             .collect();
         assert_eq!(refs, ["new"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_ingests_on_a_file_database_all_succeed() {
+        let path = std::env::temp_dir().join(format!("tidemark-{}.db", Ulid::generate()));
+        let store = Store::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let store = store.clone();
+            // Pairs share a revision, so both racers try to start its change set.
+            let change = incoming(
+                Source::Kubernetes,
+                &format!("k8s:{i}"),
+                Some(&format!("rev-{}", i / 2)),
+            );
+            tasks.push(tokio::spawn(async move {
+                store.ingest(vec![change], NOW).await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        // The same change from two racers is stored once.
+        let same = incoming(Source::Gitlab, "gl:race", None);
+        let (a, b) = tokio::join!(
+            store.ingest(vec![same.clone()], NOW),
+            store.ingest(vec![same], NOW)
+        );
+        let outcomes = [a.unwrap(), b.unwrap()];
+        assert_eq!(outcomes.iter().map(|o| o.accepted).sum::<usize>(), 1);
+
+        let distinct: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT change_set_id) FROM change_events WHERE revision IS NOT NULL",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(distinct, 20);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
