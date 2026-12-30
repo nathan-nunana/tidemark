@@ -558,7 +558,8 @@ impl Store {
         Ok(())
     }
 
-    /// Recorded reads in the window, newest first.
+    /// Recorded reads in the window, newest first. `until` is included, so a
+    /// read in the same millisecond as the request that lists it shows.
     pub async fn reads(
         &self,
         since: OffsetDateTime,
@@ -567,7 +568,7 @@ impl Store {
     ) -> anyhow::Result<Vec<Read>> {
         let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
             "SELECT at, reader, path, status FROM read_audit \
-             WHERE at >= ? AND at < ? ORDER BY at DESC LIMIT ?",
+             WHERE at >= ? AND at <= ? ORDER BY at DESC LIMIT ?",
         )
         .bind(unix_millis(since))
         .bind(unix_millis(until))

@@ -48,9 +48,10 @@ fn spec<T: k8s_openapi::serde::Serialize>(spec: Option<&T>) -> Value {
     })
 }
 
-/// `deploy`, unless the replica count is all that changed.
+/// `deploy`, unless the replica count is all that changed. A new workload
+/// has no patch, and is a deploy.
 fn workload_kind(patch: &[Value]) -> Kind {
-    if patch.iter().all(|op| op["path"] == "/replicas") {
+    if !patch.is_empty() && patch.iter().all(|op| op["path"] == "/replicas") {
         Kind::Scale
     } else {
         Kind::Deploy
@@ -203,8 +204,11 @@ pub fn summarise(diff: &[Value]) -> String {
                 }
                 None => parts.push(format!("{path} changed")),
             },
-            Some("add") if op["value"] == "changed" => parts.push(format!("{path} added")),
-            Some("add") => parts.push(format!("{path} set to {}", show(&op["value"]))),
+            // A value too long or nested to show, or hidden, was added.
+            Some("add") => match show(&op["value"]).as_str() {
+                "changed" => parts.push(format!("{path} added")),
+                shown => parts.push(format!("{path} set to {shown}")),
+            },
             Some("remove") => {
                 old = None;
                 parts.push(format!("{path} removed"));
@@ -318,6 +322,21 @@ pub(crate) mod tests {
             summarise(&stored),
             "data.cache_ttl changed, data.db_password changed"
         );
+    }
+
+    #[test]
+    fn a_new_workload_is_a_deploy() {
+        assert_eq!(workload_kind(&[]), Kind::Deploy);
+    }
+
+    #[test]
+    fn an_added_value_too_big_to_show_reads_added() {
+        let diff = vec![json!({
+            "op": "add",
+            "path": "/template/metadata/annotations",
+            "value": { "tidemark.dev/revision": "dc1c2e299cce0ebf019e3f0f924265a10a1692ac" }
+        })];
+        assert_eq!(summarise(&diff), "template.metadata.annotations added");
     }
 
     #[test]

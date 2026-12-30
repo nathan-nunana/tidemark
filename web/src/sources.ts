@@ -71,9 +71,35 @@ export function describeNamesWho(row: SourceRow): string {
   return row.names_who ? 'Yes' : 'No';
 }
 
-/** What an agent can do beyond reading, in words, or null when nothing. */
+const writeVerbs = ['create', 'update', 'patch', 'delete', 'deletecollection'];
+const readVerbs = ['get', 'list', 'watch'];
+
+/**
+ * What an agent can do beyond reading, in words, or null when nothing.
+ * Resources it can fully write or read are named once, so a wide role
+ * doesn't list every verb.
+ */
 export function describeExtraPermissions(row: SourceRow): string | null {
   const extra = row.extra_permissions ?? [];
   if (extra.length === 0) return null;
-  return `Agent can also ${extra.join(', ')}. It only needs to read; remove these from its service account.`;
+  const verbs = new Map<string, string[]>();
+  for (const permission of extra) {
+    const [verb = '', resource = ''] = permission.split(' ');
+    verbs.set(resource, [...(verbs.get(resource) ?? []), verb]);
+  }
+  const writes: string[] = [];
+  const reads: string[] = [];
+  const others: string[] = [];
+  for (const [resource, has] of verbs) {
+    const all = (wanted: string[]) => wanted.every((verb) => has.includes(verb));
+    if (all(writeVerbs)) writes.push(resource);
+    else if (all(readVerbs)) reads.push(resource);
+    else others.push(...has.map((verb) => `${verb} ${resource}`));
+  }
+  const groups = [
+    writes.length > 0 ? `write ${writes.join(', ')}` : '',
+    reads.length > 0 ? `read ${reads.join(', ')}` : '',
+    others.join(', '),
+  ].filter((group) => group !== '');
+  return `Agent can also ${groups.join('; ')}. It only needs to read; remove these from its service account.`;
 }

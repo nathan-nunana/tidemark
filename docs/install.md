@@ -40,7 +40,7 @@ docker build --platform linux/amd64 --target server -t "$REGISTRY/tidemark:$TIDE
 docker build --platform linux/amd64 --target agent -t "$REGISTRY/tidemark-agent:$TIDEMARK_VERSION" --push .
 ```
 
-Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` and `image.tag` on every install; with the public images, use `ghcr.io/nathan-nunana` as `REGISTRY`.
+Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` on every install; with the public images, use `ghcr.io/nathan-nunana` as `REGISTRY`. Each chart's image tag defaults to its release, so build with the same `TIDEMARK_VERSION` as the checkout.
 
 ## 1. Secrets
 
@@ -58,7 +58,7 @@ Keep the HMAC key the same for as long as the agent runs. A new key makes every 
 
 ```bash
 helm install tidemark deploy/helm/tidemark -n tidemark --wait \
-  --set image.repository="$REGISTRY/tidemark",image.tag="$TIDEMARK_VERSION" \
+  --set image.repository="$REGISTRY/tidemark" \
   --set ingestToken.existingSecret=tidemark-ingest
 ```
 
@@ -102,7 +102,7 @@ eksctl create iamserviceaccount --cluster prod-eu-1 --namespace tidemark --name 
 
 ```bash
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
-  --set image.repository="$REGISTRY/tidemark-agent",image.tag="$TIDEMARK_VERSION" \
+  --set image.repository="$REGISTRY/tidemark-agent" \
   --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
   --set auditLogGroup=/aws/eks/prod-eu-1/cluster \
@@ -227,7 +227,7 @@ kubectl create namespace tidemark
 kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token='<the same ingest token>'
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
-  --set image.repository="$REGISTRY/tidemark-agent",image.tag="$TIDEMARK_VERSION" \
+  --set image.repository="$REGISTRY/tidemark-agent" \
   --set cluster=prod-us-1,serverUrl=https://intake.tidemark.example.com \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
   --set auditLogGroup=/aws/eks/prod-us-1/cluster \
