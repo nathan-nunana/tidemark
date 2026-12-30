@@ -167,3 +167,35 @@ describe('replayFromChanges with workload health', () => {
     expect(statusAt(replay, orders, ms(replay.end)).status).toBe('affected');
   });
 });
+
+describe('replayFromChanges with links from the services file', () => {
+  const replay = replayFromChanges(
+    [change({ id: 'a', service: 'checkout', occurred_at: '2026-12-30T03:00:00Z' })],
+    ms('2026-12-30T04:00:00Z'),
+    undefined,
+    [
+      { from: 'checkout', to: 'orders' },
+      { from: 'orders', to: 'orders-db' },
+    ],
+  );
+
+  it('joins the nodes and adds the ones only the file names', () => {
+    expect(replay.links).toEqual([
+      ['checkout', 'orders'],
+      ['orders', 'orders-db'],
+    ]);
+    expect(replay.services.map((s) => [s.id, s.kind, s.healthy])).toEqual([
+      ['checkout', 'Kubernetes', '1 change'],
+      ['orders', 'Named in the services file', 'Nothing recorded'],
+      ['orders-db', 'Named in the services file', 'Nothing recorded'],
+    ]);
+  });
+
+  it('puts what only depends left of what is depended on', () => {
+    expect(replay.services.map((s) => [s.id, s.column, s.row])).toEqual([
+      ['checkout', 1, 0],
+      ['orders', 2, 0],
+      ['orders-db', 2, 1],
+    ]);
+  });
+});

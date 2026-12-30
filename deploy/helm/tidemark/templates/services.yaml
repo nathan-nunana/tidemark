@@ -1,0 +1,11 @@
+{{- if .Values.services }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tidemark.name" . }}-services
+  labels:
+    {{- include "tidemark.labels" . | nindent 4 }}
+data:
+  services.yaml: |
+    {{- .Values.services | nindent 4 }}
+{{- end }}

@@ -277,9 +277,10 @@ function ServiceMap({
               style={{ left: COLUMN_X[s.column], top: `${String(rowY(s.row, rows))}%` }}
               className="bg-surface hover:border-accent aria-pressed:border-accent absolute flex min-h-12 w-[152px] -translate-x-1/2 -translate-y-1/2 flex-col rounded-[11px] border-[1.5px] border-transparent px-2.5 py-1.5 text-left"
             >
-              <span className="leading-tight font-semibold">{s.name}</span>
+              <span className="truncate leading-tight font-semibold">{s.name}</span>
+              {/* Two lines at most, so nodes keep to their rows; the panel has it all. */}
               <span
-                className={`text-secondary mt-0.5 leading-tight ${
+                className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
                   now.status === 'healthy' && change ? 'text-accent' : statusText[now.status]
                 }`}
               >

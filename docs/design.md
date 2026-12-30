@@ -141,6 +141,8 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 
 **Service mapping and dependencies.** Tidemark reads `app.kubernetes.io/name` labels and AWS tags first, then a `services.yaml` file for the rest. That file also lists what each service depends on, such as `checkout` depending on `orders-db`, because the cause is often upstream.
 
+The file, given with `--services-file`, names dependencies so far. Each service lists what it `depends_on`, by the names the Replay map shows: a workload's label, else its workload name, and an AWS resource's name. Nothing is guessed from traffic or config, so without the file there are no links. The map draws each dependency as a line, which turns red or amber with dashes when both ends are unhealthy, and adds a node for anything the file names that nothing else did. Dependents sit in the left column inside the cluster and what they depend on in the right, so lines cross between columns. Every reader sees the whole file: it names services, not changes. Mapping workloads and AWS resources that have no label or tag onto a service comes with ranking, which needs it.
+
 ## Collectors
 
 Collectors are the product: Tidemark is only useful once it sees the systems a team uses. Each collector is a plugin behind one Rust trait, `Collector`, so the community can add more. A collector turns one record its source delivers, such as a watch event or a webhook body, into changes. Fetching the records stays outside the trait, so each collector is tested against recorded records alone.

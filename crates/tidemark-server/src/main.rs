@@ -7,6 +7,7 @@ mod cloudtrail_source;
 mod demo;
 mod gitlab;
 mod retention;
+mod services;
 mod store;
 mod teams;
 mod ui;
@@ -138,6 +139,11 @@ struct Args {
     #[arg(long, env = "TIDEMARK_TEAMS_FILE", requires = "oidc_issuer")]
     teams_file: Option<std::path::PathBuf>,
 
+    /// YAML file naming what each service depends on, drawn as links on the
+    /// Replay map. See deploy/services.example.yaml.
+    #[arg(long, env = "TIDEMARK_SERVICES_FILE")]
+    services_file: Option<std::path::PathBuf>,
+
     /// Start with a sample incident in a throwaway in-memory database, so the
     /// UI has something to show before any source is connected.
     #[arg(long, env = "TIDEMARK_DEMO")]
@@ -173,6 +179,7 @@ impl fmt::Debug for Args {
             .field("oidc_scopes", &self.oidc_scopes)
             .field("public_url", &self.public_url)
             .field("teams_file", &self.teams_file)
+            .field("services_file", &self.services_file)
             .field("demo", &self.demo)
             .finish()
     }
@@ -220,6 +227,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(settings) = oidc {
         let oidc = auth::Oidc::discover(settings).await?;
         state.oidc = Some(std::sync::Arc::new(oidc));
+    }
+    if let Some(path) = &args.services_file {
+        state.services = Arc::new(services::Services::load(path)?);
     }
     if let Some(secret) = args.gitlab_webhook_secret.take() {
         // A blank secret would let a blank X-Gitlab-Token header through.

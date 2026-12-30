@@ -6,6 +6,7 @@ mod changes;
 mod demo;
 mod health;
 mod ingest;
+mod services;
 mod sources;
 mod webhooks;
 
@@ -30,6 +31,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(changes::routes(state))
         .merge(audit::routes(state))
         .merge(sources::routes(state))
+        .merge(services::routes(state))
         .merge(demo::routes())
 }
 

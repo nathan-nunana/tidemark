@@ -254,6 +254,7 @@ describe('Replay screen', () => {
     changes = [revoke],
     gaps: Gap[] = [],
     health: unknown = { spans: [], workloads: [] },
+    links: unknown[] = [],
   ) {
     vi.stubGlobal(
       'fetch',
@@ -263,6 +264,7 @@ describe('Replay screen', () => {
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
+        if (url === '/v1/service-links') return Promise.resolve(Response.json({ links }));
         return Promise.resolve(Response.json({ changes }));
       }),
     );
@@ -310,6 +312,20 @@ describe('Replay screen', () => {
       "Health isn't collected yet",
     );
     expect(screen.getByRole('button', { name: /^orders-db/ })).toHaveTextContent('1 change');
+  });
+
+  it('adds what the services file says a service depends on', async () => {
+    stubReplay(
+      Response.json({ error: 'there is no replay without recorded health yet' }, { status: 404 }),
+      [revoke],
+      [],
+      { spans: [], workloads: [] },
+      [{ from: 'orders-db', to: 'orders-rds' }],
+    );
+    render(<App />);
+    expect(await screen.findByRole('button', { name: /^orders-rds/ })).toHaveTextContent(
+      'Nothing recorded',
+    );
   });
 
   it('shows a failing workload from the health an agent reported', async () => {

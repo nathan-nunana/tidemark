@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - The agent reports workload health: failing, affected or healthy from each Deployment, StatefulSet and DaemonSet's ready, desired and updated pods, with the first Warning Event that explains it. A rollout whose new pods fail while old ones serve is affected. `POST /v1/health-reports` and `GET /v1/health-spans`.
 - The Replay screen colours real workloads while they were unhealthy, without `--demo`.
+- `--services-file` names what each service depends on, and the Replay map draws each dependency as a line, dashed red or amber when both ends are unhealthy. `GET /v1/service-links`, and `services` in the server's chart.
+
+### Fixed
+
+- Long health reasons no longer make nodes on the Replay map overlap.
 
 ### Changed
 

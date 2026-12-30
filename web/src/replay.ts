@@ -74,6 +74,13 @@ export type HealthList = z.infer<typeof healthListSchema>;
 
 const noHealth: HealthList = { spans: [], workloads: [] };
 
+const linkListSchema = z.object({
+  links: z.array(z.object({ from: z.string(), to: z.string() })),
+});
+
+/** What each service depends on, from the server's services file. */
+export type ServiceLink = z.infer<typeof linkListSchema>['links'][number];
+
 export type Replay = z.infer<typeof replaySchema>;
 export type MapService = Replay['services'][number];
 export type Alert = Replay['alerts'][number];
@@ -172,12 +179,23 @@ async function fetchHealth(init: RequestInit): Promise<HealthList> {
   return healthListSchema.parse(await response.json());
 }
 
-/** The last 2 hours as recorded: changes, and workload health from agents. */
+/** Links from the services file. A server that can't answer has none. */
+async function fetchLinks(init: RequestInit): Promise<ServiceLink[]> {
+  const response = await fetch('/v1/service-links', init);
+  if (!response.ok) return [];
+  return linkListSchema.parse(await response.json()).links;
+}
+
+/**
+ * The last 2 hours as recorded: changes, workload health from agents, and
+ * the links the services file names.
+ */
 async function recorded(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps, health] = await Promise.all([
+  const [response, gaps, health, links] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
     fetchHealth(init),
+    fetchLinks(init),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -192,7 +210,7 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now(), health),
+    replay: replayFromChanges(changes, Date.now(), health, links),
     changes,
     gaps,
     health: health.workloads.length > 0 || health.spans.length > 0,
@@ -206,16 +224,19 @@ const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform
  * A replay of the last 2 hours with a node for each service that changed, or
  * for each target when a change names no service, and for each workload an
  * agent reported health for. Workloads are named by service, as changes are.
- * It has no alerts or links, because nothing records those yet.
+ * Each link the services file names joins two nodes, adding any it names
+ * that nothing else did. It has no alerts, because nothing records those yet.
  */
 export function replayFromChanges(
   changes: readonly Change[],
   now: number,
   health: HealthList = noHealth,
+  links: readonly ServiceLink[] = [],
 ): Replay {
   const nodes = new Map<
     string,
-    { service?: string; resource?: string; source: Change['source']; count: number }
+    // No source: only the services file names it.
+    { service?: string; resource?: string; source?: Change['source']; count: number }
   >();
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
     const id = change.service ?? change.target?.name;
@@ -233,22 +254,41 @@ export function replayFromChanges(
     if (!nodes.has(workload.service))
       nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
   }
+  for (const id of links.flatMap((link) => [link.from, link.to])) {
+    if (!nodes.has(id)) nodes.set(id, { service: id, count: 0 });
+  }
   // A node's text when no span covers the moment shown. A workload that is
   // unhealthy now has a span saying so, and its text belongs to that span.
   const current = new Map(
     health.workloads.filter((w) => w.status === 'healthy').map((w) => [w.service, w.text]),
   );
   const end = new Date(now).toISOString();
+  // Linked nodes come first, so their lines stay short and near the top.
+  // Inside the cluster, what something depends on sits in the right column
+  // and what only depends sits in the left, so a line crosses between them
+  // rather than behind the nodes of one column.
+  const dependedOn = new Set(links.map((link) => link.to));
+  const linked = new Set([...dependedOn, ...links.map((link) => link.from)]);
+  const ordered = [...nodes.entries()].sort(
+    ([a], [b]) => Number(linked.has(b)) - Number(linked.has(a)),
+  );
   const rows = [0, 0, 0];
   let inside = 0;
-  const services = [...nodes.entries()].map(([id, node]): MapService => {
-    const column = OUTSIDE.has(node.source) ? 0 : 1 + (inside++ % 2);
+  const services = ordered.map(([id, node]): MapService => {
+    const column =
+      node.source && OUTSIDE.has(node.source)
+        ? 0
+        : dependedOn.has(id)
+          ? 2
+          : linked.has(id)
+            ? 1
+            : 1 + (inside++ % 2);
     const row = rows[column] ?? 0;
     rows[column] = row + 1;
     return {
       id,
       name: id,
-      kind: sourceLabels[node.source],
+      kind: node.source ? sourceLabels[node.source] : 'Named in the services file',
       column,
       row,
       ...(node.service === undefined ? {} : { service: node.service }),
@@ -263,14 +303,14 @@ export function replayFromChanges(
               : `${String(node.count)} changes`,
         ]
           .filter((part) => part !== undefined)
-          .join(' · ') || 'No problems reported',
+          .join(' · ') || (node.source ? 'No problems reported' : 'Nothing recorded'),
     };
   });
   return {
     start: new Date(now - WINDOW_MS).toISOString(),
     end,
     services,
-    links: [],
+    links: links.map((link): [string, string] => [link.from, link.to]),
     health: health.spans.map((span) => ({
       service: span.service,
       from: span.from,
