@@ -71,7 +71,7 @@
 ### Task 3: Replay screen
 
 - **Banner:** the firing alert's title in red with "Alert fired at HH:MM"; otherwise the unhealthy services named in amber; otherwise "All services are healthy".
-- **Service map:** "Outside the cluster" and "Kubernetes" columns, nodes placed on a 3 by 4 grid, links drawn between them. Each node shows its name and its status text at the slider's time, in red or amber when not healthy. A node with a change in the last 3 minutes shows the change's summary in teal. Clicking selects it.
+- **Service map:** "Outside the cluster" and "Kubernetes" columns, nodes placed on a 3 by 4 grid, links drawn between them. Each node shows its name and its status text at the slider's time, in red or amber when not healthy. A node with a change in the last 3 minutes shows its status in teal, with the change's summary as its tooltip; summaries are too long for a node. Clicking selects it.
 - **Then and now:** for the selected node, its status at the slider's time and at the end of the window, then the latest change on it up to the slider's time: summary, diff lines, actor and time.
 - **Time slider:** Play and Pause (6 incident seconds per 100 ms, so the 30 minutes play in 30 seconds, as in the mock), the clock, a range input with `aria-valuetext` set to the clock, one marker button per change set and per alert, and a lane per service with health spans. Everything after the playhead is shaded.
 

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
+import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
 
 const screens = [
@@ -14,6 +15,10 @@ type ScreenId = (typeof screens)[number]['id'];
 
 export function App() {
   const [screen, setScreen] = useState<ScreenId>('replay');
+  // Bumped on each "Replay from here", so the replay starts again at the change.
+  const [replayStart, setReplayStart] = useState<{ start?: ReplayStart; key: number }>({
+    key: 0,
+  });
   const health = useServerHealth();
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
@@ -44,15 +49,26 @@ export function App() {
         ))}
       </nav>
 
-      <main className="bg-panel min-h-0 overflow-auto rounded-2xl">
-        {screen === 'changes' ? (
-          <ChangesScreen />
-        ) : (
-          <div className="text-t3 flex h-full items-center justify-center p-6">
-            {current.label} is not built yet.
-          </div>
-        )}
-      </main>
+      {screen === 'replay' ? (
+        <main className="min-h-0 min-w-0">
+          <ReplayScreen key={replayStart.key} start={replayStart.start} />
+        </main>
+      ) : (
+        <main className="bg-panel min-h-0 overflow-auto rounded-2xl">
+          {screen === 'changes' ? (
+            <ChangesScreen
+              onReplay={(start) => {
+                setReplayStart(({ key }) => ({ start, key: key + 1 }));
+                setScreen('replay');
+              }}
+            />
+          ) : (
+            <div className="text-t3 flex h-full items-center justify-center p-6">
+              {current.label} is not built yet.
+            </div>
+          )}
+        </main>
+      )}
     </div>
   );
 }
