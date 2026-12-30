@@ -1,4 +1,7 @@
 mod app;
+// The API wires the store in; until then only its tests use it.
+#[cfg_attr(not(test), expect(dead_code))]
+mod store;
 
 use std::net::SocketAddr;
 
