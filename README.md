@@ -57,6 +57,7 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 | `POST /v1/events` | Takes a JSON array of 1 to 1000 changes with `Authorization: Bearer <ingest token>`. Credentials are masked before storage. A change already stored under the same source and `raw_ref` counts as a duplicate, so agents can resend. Answers `202 {"accepted": n, "duplicates": m}` |
 | `GET /v1/changes` | Changes newest first. Filters: `since` (`2h` or RFC 3339, default `2h`), `until`, `source`, `cluster`, `namespace`, `service`, `aws_account`, `resource` (name or ARN), `actor`, `limit` (1 to 1000, default 200) |
 | `GET /v1/changes/{id}` | One change |
+| `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404, because nothing records health yet |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 
 Errors are JSON: `{"error": "..."}`.
