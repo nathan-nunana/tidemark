@@ -4,6 +4,7 @@ import { Logo } from './Logo.tsx';
 import { type Me, useMe } from './me.ts';
 import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
+import { SourcesScreen } from './SourcesScreen.tsx';
 
 const screens = [
   { id: 'replay', label: 'Replay' },
@@ -73,6 +74,8 @@ export function App() {
                 setScreen('replay');
               }}
             />
+          ) : screen === 'sources' ? (
+            <SourcesScreen />
           ) : (
             <div className="text-t3 flex h-full items-center justify-center p-6">
               {current.label} is not built yet.
