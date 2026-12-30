@@ -74,6 +74,19 @@ Slice 7 ships in two parts, and both are built. The first has the two images, th
 
 **Gate:** the real cause ranks in the top 3 in at least 4 of 5 past incidents.
 
+v0.2 started before v0.1's gate was met, with the parts ranking builds on.
+
+| Slice | What it delivers | Done when |
+| --- | --- | --- |
+| 1. Service links | `services.yaml` with what each service depends on, `GET /v1/service-links`, and links on the Replay map that colour when both ends are unhealthy | A failing dependency shows its link to the service that needs it |
+| 2. Alert webhooks | `/v1/alerts` for Alertmanager, Grafana and PagerDuty, stored with their labels and start time, and alert markers on Replay from real alerts | An Alertmanager alert appears on the slider at its start time |
+| 3. Ranking | The design doc's scoring rules with weights in a config file, the rules that fired shown with each result, re-ranking at 5 and 15 minutes, and mapping of unlabelled workloads and AWS resources onto services in `services.yaml` | The demo incident ranks the security group edit first, with its reasons |
+| 4. Ranking test suite | Past incidents from the teams as fixtures, scored in CI | The gate is measured on every change |
+| 5. Terraform and Argo CD | Plan and apply output posted from CI, and the Argo CD collector | A Terraform apply and an Argo sync join the rollout they caused |
+| 6. Notifications | Slack summaries and PagerDuty notes with the top causes | An alert's top 3 causes reach Slack within a minute |
+
+Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ranking first needs it.
+
 ## v0.3: Agents and scale
 
 - MCP server (`tm mcp`, rmcp) with read-only tools: `list_changes`, `get_change`, `changes_before_alert` and `who_changed`. Agent tokens are scoped, and every call goes in the audit log. The Ask an agent screen shows these calls.

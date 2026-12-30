@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 
 use futures_util::StreamExt;
@@ -17,6 +17,7 @@ use kube::{
     runtime::{WatchStreamExt, watcher},
 };
 use serde::Serialize;
+use tidemark_core::Redactor;
 use time::{Duration, OffsetDateTime};
 
 use crate::{object::Watched, push::Buffer};
@@ -200,6 +201,8 @@ impl Board {
         at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Option<HealthReport> {
+        // An Event dated ahead of the clock would otherwise stay fresh.
+        let at = at.min(now);
         if now - at > WARNING_FRESH {
             return None;
         }
@@ -464,14 +467,7 @@ impl Health {
             return;
         };
         let reason = event.reason.as_deref().unwrap_or("Warning");
-        let message: String = event
-            .message
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(MESSAGE_CHARS)
-            .collect();
+        let message = warning_message(event.message.as_deref().unwrap_or_default());
         let text = if message.is_empty() {
             reason.to_owned()
         } else {
@@ -485,6 +481,17 @@ impl Health {
         let report = self.with_board(|board| board.warning(&namespace, kind, name, text, at, now));
         self.send(report);
     }
+}
+
+/// An Event's message, masked whole and then cut, so a cut can't split a
+/// credential into a part the masks no longer recognise.
+fn warning_message(message: &str) -> String {
+    static REDACTOR: LazyLock<Redactor> = LazyLock::new(Redactor::builtin);
+    REDACTOR
+        .redact_str(message.trim())
+        .chars()
+        .take(MESSAGE_CHARS)
+        .collect()
 }
 
 /// When a Warning Event last happened.
@@ -763,6 +770,40 @@ mod tests {
         assert_eq!(owner(&b, "Pod", "db-primary"), None);
         assert_eq!(owner(&b, "Deployment", "web").as_deref(), Some("web"));
         assert_eq!(b.owner("other", "Pod", "web-6b7f9d5c4-q8w2e"), None);
+    }
+
+    #[test]
+    fn a_message_is_masked_before_it_is_cut() {
+        let token = "glpat-abcdefghijklmnopqrst";
+        let message = format!("{} {token} more", "x".repeat(MESSAGE_CHARS - 10));
+        let text = warning_message(&message);
+        assert!(!text.contains("glpat-abc"), "{text}");
+        assert!(text.chars().count() <= MESSAGE_CHARS);
+    }
+
+    #[test]
+    fn a_warning_dated_ahead_counts_from_now() {
+        let mut b = board();
+        b.workload("Deployment", "shop", "web", "web".into(), counts(0, 1), NOW);
+        let ahead = NOW + Duration::days(365);
+        assert!(
+            b.warning("shop", "Deployment", "web", "BackOff".into(), ahead, NOW)
+                .is_some()
+        );
+        let later = NOW + Duration::minutes(11);
+        let report = b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            "web".into(),
+            counts(0, 1),
+            later,
+        );
+        assert_eq!(
+            summary(report),
+            Some((Status::Failing, "0 of 1 ready".into())),
+            "the warning faded 10 minutes after now, not after its date"
+        );
     }
 
     #[test]

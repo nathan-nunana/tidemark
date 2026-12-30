@@ -75,3 +75,10 @@ body {
 .gap-hatch {
   background-image: repeating-linear-gradient(135deg, var(--color-edge) 0 2px, transparent 2px 7px);
 }
+
+/* A link between two unhealthy services runs toward the one downstream. */
+@keyframes flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}

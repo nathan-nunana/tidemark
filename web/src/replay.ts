@@ -15,7 +15,7 @@ const mapServiceSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: z.string(),
-  column: z.number().int().min(0).max(2),
+  column: z.number().int().min(0),
   row: z.number().int().min(0),
   service: z.string().optional(),
   resource: z.string().optional(),
@@ -73,6 +73,13 @@ const healthListSchema = z.object({
 export type HealthList = z.infer<typeof healthListSchema>;
 
 const noHealth: HealthList = { spans: [], workloads: [] };
+
+const linkListSchema = z.object({
+  links: z.array(z.object({ from: z.string(), to: z.string() })),
+});
+
+/** What each service depends on, from the server's services file. */
+export type ServiceLink = z.infer<typeof linkListSchema>['links'][number];
 
 export type Replay = z.infer<typeof replaySchema>;
 export type MapService = Replay['services'][number];
@@ -172,12 +179,23 @@ async function fetchHealth(init: RequestInit): Promise<HealthList> {
   return healthListSchema.parse(await response.json());
 }
 
-/** The last 2 hours as recorded: changes, and workload health from agents. */
+/** Links from the services file. A server that can't answer has none. */
+async function fetchLinks(init: RequestInit): Promise<ServiceLink[]> {
+  const response = await fetch('/v1/service-links', init);
+  if (!response.ok) return [];
+  return linkListSchema.parse(await response.json()).links;
+}
+
+/**
+ * The last 2 hours as recorded: changes, workload health from agents, and
+ * the links the services file names.
+ */
 async function recorded(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps, health] = await Promise.all([
+  const [response, gaps, health, links] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
     fetchHealth(init),
+    fetchLinks(init),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -192,11 +210,70 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now(), health),
+    replay: replayFromChanges(changes, Date.now(), health, links),
     changes,
     gaps,
     health: health.workloads.length > 0 || health.spans.length > 0,
   };
+}
+
+/**
+ * Places nodes as a tree that reads left to right, upstream first. Nodes
+ * outside the cluster take the first column. Inside it, a node sits one
+ * column right of the deepest node it depends on, so every link points
+ * right. Within a column, linked nodes come first, ordered by where what
+ * they depend on sits, which keeps lines from crossing. Unlinked nodes fill
+ * in below, across at least two columns.
+ */
+export function layOut(
+  ids: readonly string[],
+  outside: ReadonlySet<string>,
+  flow: readonly (readonly [string, string])[],
+): Map<string, { column: number; row: number }> {
+  const upstream = new Map<string, string[]>();
+  for (const [from, to] of flow) upstream.set(to, [...(upstream.get(to) ?? []), from]);
+  const linked = new Set(flow.flat());
+  const depth = new Map<string, number>();
+  const depthOf = (id: string, seen: ReadonlySet<string>): number => {
+    const known = depth.get(id);
+    if (known !== undefined) return known;
+    // A cycle in the services file stops here rather than looping.
+    const inside = (upstream.get(id) ?? []).filter((up) => !outside.has(up) && !seen.has(up));
+    const d = Math.max(-1, ...inside.map((up) => depthOf(up, new Set([...seen, id])))) + 1;
+    depth.set(id, d);
+    return d;
+  };
+  const column = new Map<string, number>();
+  for (const id of ids) {
+    if (outside.has(id)) column.set(id, 0);
+    else if (linked.has(id)) column.set(id, 1 + depthOf(id, new Set()));
+  }
+  const columns = Math.max(2, ...[...column.values()]);
+  const place = new Map<string, { column: number; row: number }>();
+  const rows: number[] = [];
+  const put = (id: string, c: number) => {
+    const row = rows[c] ?? 0;
+    rows[c] = row + 1;
+    place.set(id, { column: c, row });
+  };
+  for (let c = 0; c <= columns; c++) {
+    const here = ids.filter((id) => linked.has(id) && column.get(id) === c);
+    const anchor = (id: string) => {
+      const placed = (upstream.get(id) ?? []).flatMap((up) => {
+        const p = place.get(up);
+        return p ? [p.row] : [];
+      });
+      return placed.length ? placed.reduce((a, b) => a + b, 0) / placed.length : Infinity;
+    };
+    for (const id of [...here].sort((a, b) => anchor(a) - anchor(b))) put(id, c);
+  }
+  let next = 0;
+  for (const id of ids) {
+    if (place.has(id)) continue;
+    if (outside.has(id)) put(id, 0);
+    else put(id, 1 + (next++ % columns));
+  }
+  return place;
 }
 
 /** Sources whose changes happen outside the cluster, drawn in the first column. */
@@ -206,16 +283,19 @@ const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform
  * A replay of the last 2 hours with a node for each service that changed, or
  * for each target when a change names no service, and for each workload an
  * agent reported health for. Workloads are named by service, as changes are.
- * It has no alerts or links, because nothing records those yet.
+ * Each link the services file names joins two nodes, adding any it names
+ * that nothing else did. It has no alerts, because nothing records those yet.
  */
 export function replayFromChanges(
   changes: readonly Change[],
   now: number,
   health: HealthList = noHealth,
+  links: readonly ServiceLink[] = [],
 ): Replay {
   const nodes = new Map<
     string,
-    { service?: string; resource?: string; source: Change['source']; count: number }
+    // No source: only the services file names it.
+    { service?: string; resource?: string; source?: Change['source']; count: number }
   >();
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
     const id = change.service ?? change.target?.name;
@@ -233,22 +313,28 @@ export function replayFromChanges(
     if (!nodes.has(workload.service))
       nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
   }
+  for (const id of links.flatMap((link) => [link.from, link.to])) {
+    if (!nodes.has(id)) nodes.set(id, { service: id, count: 0 });
+  }
   // A node's text when no span covers the moment shown. A workload that is
   // unhealthy now has a span saying so, and its text belongs to that span.
   const current = new Map(
     health.workloads.filter((w) => w.status === 'healthy').map((w) => [w.service, w.text]),
   );
   const end = new Date(now).toISOString();
-  const rows = [0, 0, 0];
-  let inside = 0;
+  // Links run upstream to downstream, the way a failure spreads: what a
+  // service depends on, then the service.
+  const flow = links.map((link): [string, string] => [link.to, link.from]);
+  const outside = new Set(
+    [...nodes].filter(([, node]) => node.source && OUTSIDE.has(node.source)).map(([id]) => id),
+  );
+  const place = layOut([...nodes.keys()], outside, flow);
   const services = [...nodes.entries()].map(([id, node]): MapService => {
-    const column = OUTSIDE.has(node.source) ? 0 : 1 + (inside++ % 2);
-    const row = rows[column] ?? 0;
-    rows[column] = row + 1;
+    const { column, row } = place.get(id) ?? { column: 1, row: 0 };
     return {
       id,
       name: id,
-      kind: sourceLabels[node.source],
+      kind: node.source ? sourceLabels[node.source] : 'Named in the services file',
       column,
       row,
       ...(node.service === undefined ? {} : { service: node.service }),
@@ -263,14 +349,14 @@ export function replayFromChanges(
               : `${String(node.count)} changes`,
         ]
           .filter((part) => part !== undefined)
-          .join(' · ') || 'No problems reported',
+          .join(' · ') || (node.source ? 'No problems reported' : 'Nothing recorded'),
     };
   });
   return {
     start: new Date(now - WINDOW_MS).toISOString(),
     end,
     services,
-    links: [],
+    links: flow,
     health: health.spans.map((span) => ({
       service: span.service,
       from: span.from,

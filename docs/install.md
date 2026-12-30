@@ -218,6 +218,17 @@ In GitLab, add a webhook to each group or project you want, under **Settings →
 
 Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
+## 7. Service links
+
+To draw what each service depends on as lines on the Replay map, write a services file starting from [`deploy/services.example.yaml`](../deploy/services.example.yaml) and give it to the chart:
+
+```bash
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set-file services=services.yaml
+```
+
+Names are the ones the map shows: a workload's `app.kubernetes.io/name` label, else its workload name, and an AWS resource's name. A dependency the map has no node for gets one. Check it: `GET /v1/service-links` lists the links.
+
 ## Another cluster
 
 Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:

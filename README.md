@@ -53,6 +53,7 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
+| `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map. See `deploy/services.example.yaml`. Read at startup |
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
@@ -128,6 +129,7 @@ The agent also reports each workload's health from its ready, desired and update
 | `GET /v1/gaps` | Times an agent wasn't heard from, overlapping `since` and `until` (as for changes): `{"gaps": [{"cluster", "from", "to"}]}`. `to` is left out while the agent is still silent |
 | `POST /v1/health-reports` | Agents send 1 to 1000 `{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "at"}` with the ingest token when a workload's health moves. `status` is `healthy`, `affected`, `failing` or `gone`. Credentials in `text` are masked, and a report that repeats the latest is skipped. Answers `202 {"stored": n}` |
 | `GET /v1/health-spans` | Workload health overlapping `since` and `until` (as for changes): `{"spans": [{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "from", "to"}], "workloads": [{..., "status", "text", "since"}]}`. `to` is left out while a span is current. `workloads` is each workload's state now. Scoped to the reader's namespaces |
+| `GET /v1/service-links` | What the services file says each service depends on: `{"links": [{"from", "to"}]}`, sorted. Empty without `--services-file`. Every reader whose teams cover anything sees the whole file; someone in no team sees no links |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 

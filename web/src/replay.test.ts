@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { alertAt, diffLines, ms, nodeFor, replayFromChanges, statusAt } from './replay.ts';
+import { alertAt, diffLines, layOut, ms, nodeFor, replayFromChanges, statusAt } from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -165,5 +165,76 @@ describe('replayFromChanges with workload health', () => {
     expect(statusAt(replay, checkout, ms('2026-12-30T03:31:00Z')).status).toBe('healthy');
     expect(statusAt(replay, orders, ms('2026-12-30T03:59:59Z')).status).toBe('affected');
     expect(statusAt(replay, orders, ms(replay.end)).status).toBe('affected');
+  });
+});
+
+describe('replayFromChanges with links from the services file', () => {
+  const replay = replayFromChanges(
+    [change({ id: 'a', service: 'checkout', occurred_at: '2026-12-30T03:00:00Z' })],
+    ms('2026-12-30T04:00:00Z'),
+    undefined,
+    [
+      { from: 'checkout', to: 'orders' },
+      { from: 'orders', to: 'orders-db' },
+    ],
+  );
+
+  it('joins the nodes and adds the ones only the file names', () => {
+    // Upstream first, the way a failure spreads.
+    expect(replay.links).toEqual([
+      ['orders', 'checkout'],
+      ['orders-db', 'orders'],
+    ]);
+    expect(replay.services.map((s) => [s.id, s.kind, s.healthy])).toEqual([
+      ['checkout', 'Kubernetes', '1 change'],
+      ['orders', 'Named in the services file', 'Nothing recorded'],
+      ['orders-db', 'Named in the services file', 'Nothing recorded'],
+    ]);
+  });
+
+  it('reads left to right, from what is depended on to what depends on it', () => {
+    expect(replay.services.map((s) => [s.id, s.column, s.row])).toEqual([
+      ['checkout', 3, 0],
+      ['orders', 2, 0],
+      ['orders-db', 1, 0],
+    ]);
+  });
+});
+
+describe('layOut', () => {
+  const at = (place: ReturnType<typeof layOut>) =>
+    Object.fromEntries([...place].map(([id, p]) => [id, [p.column, p.row]]));
+
+  it('puts a node right of the deepest node it depends on', () => {
+    const place = layOut(['sg', 'db', 'orders', 'checkout', 'web'], new Set(['sg']), [
+      ['sg', 'db'],
+      ['db', 'orders'],
+      ['db', 'checkout'],
+      ['orders', 'checkout'],
+    ]);
+    expect(at(place)).toEqual({
+      sg: [0, 0],
+      db: [1, 0],
+      orders: [2, 0],
+      checkout: [3, 0],
+      // Unlinked nodes fill in below, across the columns inside.
+      web: [1, 1],
+    });
+  });
+
+  it('survives a cycle in the services file', () => {
+    const place = layOut(['a', 'b'], new Set(), [
+      ['a', 'b'],
+      ['b', 'a'],
+    ]);
+    expect(place.size).toBe(2);
+  });
+
+  it('orders a column by where its upstream sits, so lines cross less', () => {
+    const place = layOut(['x', 'y', 'from-y', 'from-x'], new Set(), [
+      ['x', 'from-x'],
+      ['y', 'from-y'],
+    ]);
+    expect(at(place)).toEqual({ x: [1, 0], y: [1, 1], 'from-x': [2, 0], 'from-y': [2, 1] });
   });
 });

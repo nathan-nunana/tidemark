@@ -18,6 +18,7 @@ spec:
         {{- include "tidemark.labels" . | nindent 8 }}
       annotations:
         checksum/teams: {{ $oidc.teams | sha256sum }}
+        checksum/services: {{ .Values.services | sha256sum }}
     spec:
       serviceAccountName: {{ include "tidemark.name" . }}
       securityContext:
@@ -52,6 +53,9 @@ spec:
             - --public-url={{ required "oidc.publicUrl is required" $oidc.publicUrl }}
             - --oidc-scopes={{ $oidc.scopes }}
             - --teams-file=/etc/tidemark/teams.yaml
+            {{- end }}
+            {{- if .Values.services }}
+            - --services-file=/etc/tidemark-services/services.yaml
             {{- end }}
           env:
             - name: TIDEMARK_INGEST_TOKEN
@@ -103,15 +107,27 @@ spec:
               mountPath: /etc/tidemark
               readOnly: true
             {{- end }}
+            {{- if .Values.services }}
+            - name: services
+              mountPath: /etc/tidemark-services
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if $oidc.enabled }}
+      {{- if or $oidc.enabled .Values.services }}
       volumes:
+        {{- if $oidc.enabled }}
         - name: teams
           configMap:
             name: {{ include "tidemark.name" . }}-teams
+        {{- end }}
+        {{- if .Values.services }}
+        - name: services
+          configMap:
+            name: {{ include "tidemark.name" . }}-services
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

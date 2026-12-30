@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useId, useState } from 'react';
 import { type Change, type Gap, describeGap, formatClock, groupChangeSets } from './changes.ts';
 import {
   type HealthStatus,
@@ -24,11 +24,58 @@ const STEP_MS = 6000;
 /** A node shows a change in teal for this long after it lands. */
 const RECENT_MS = 3 * 60 * 1000;
 
-const COLUMN_X = ['16%', '51%', '83.5%'];
-/** Vertical position of a row on a map with `rows` rows. */
-const rowY = (row: number, rows: number) => 12 + ((row + 0.5) * 88) / rows;
-/** The demo's map has four rows; a bigger map grows. */
-const mapRows = (replay: Replay) => Math.max(4, ...replay.services.map((s) => s.row + 1));
+/** Map geometry in pixels: cards in columns, read left to right. */
+const CARD_W = 168;
+const CARD_H = 64;
+const COLUMN_W = CARD_W + 72;
+const ROW_H = CARD_H + 20;
+const PAD = 24;
+/** Room above the first row for the column headings. */
+const TOP = 52;
+
+const n = (v: number) => String(Math.round(v));
+
+/**
+ * A link's path, in right angles: out of one card's side, along the gap
+ * between columns, and into the other card's side. A link to the next
+ * column turns once, halfway across the gap. One that skips columns runs
+ * along the gap between rows, so it never passes behind a card it doesn't
+ * join. Any other link runs round the left side.
+ */
+function linkPath(
+  a: MapService,
+  b: MapService,
+  x: (s: MapService) => number,
+  y: (s: MapService) => number,
+): string {
+  const y1 = y(a) + CARD_H / 2;
+  const y2 = y(b) + CARD_H / 2;
+  const x2 = x(b) - 2;
+  const turn = (COLUMN_W - CARD_W) / 2;
+  if (b.column <= a.column) {
+    const x1 = x(a);
+    const side = Math.min(x1, x2) - turn;
+    return `M ${n(x1)} ${n(y1)} H ${n(side)} V ${n(y2)} H ${n(x2)}`;
+  }
+  const x1 = x(a) + CARD_W;
+  if (b.column === a.column + 1) {
+    return `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(y2)} H ${n(x2)}`;
+  }
+  const gap = (ROW_H - CARD_H) / 2;
+  const lane = y2 >= y1 ? y(a) + CARD_H + gap : y(a) - gap;
+  return `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(lane)} H ${n(x2 - turn)} V ${n(y2)} H ${n(x2)}`;
+}
+
+/** How a link is drawn: grey, teal when it touches the selected card, or
+ * amber or red when neither end is healthy. */
+type Tone = 'edge' | 'selected' | 'affected' | 'failing';
+const TONES: readonly Tone[] = ['edge', 'selected', 'affected', 'failing'];
+const TONE_COLOR: Record<Tone, string> = {
+  edge: 'var(--color-edge)',
+  selected: 'var(--color-accent)',
+  affected: 'var(--color-affected)',
+  failing: 'var(--color-failing)',
+};
 
 const statusText: Record<HealthStatus, string> = {
   healthy: 'text-t3',
@@ -212,53 +259,100 @@ function ServiceMap({
   selected: string;
   onSelect: (id: string) => void;
 }) {
+  // Marker ids go in url(#…), where useId's punctuation doesn't parse.
+  const markers = `map${useId().replace(/[^\w-]/g, '')}`;
   const byId = new Map(replay.services.map((s) => [s.id, s]));
-  const rows = mapRows(replay);
   const status = (s: MapService) => statusAt(replay, s, t);
   const recent = (s: MapService) =>
     changes.find((c) => {
       const at = ms(c.occurred_at);
       return at <= t && t - at < RECENT_MS && nodeFor(replay, c)?.id === s.id;
     });
+  // Without anything outside the cluster, its column isn't drawn.
+  const first = replay.services.some((s) => s.column === 0) ? 0 : 1;
+  const columns = Math.max(first, ...replay.services.map((s) => s.column)) - first + 1;
+  const rows = Math.max(1, ...replay.services.map((s) => s.row + 1));
+  const x = (s: MapService) => PAD + (s.column - first) * COLUMN_W;
+  const y = (s: MapService) => TOP + s.row * ROW_H;
+  const width = PAD * 2 + (columns - 1) * COLUMN_W + CARD_W;
+  const height = TOP + rows * ROW_H - (ROW_H - CARD_H) + PAD;
+  const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
 
   return (
     <section aria-label="Service map" className="bg-panel min-w-0 overflow-auto rounded-2xl">
       <div
-        className="relative h-full min-h-[370px] min-w-[600px]"
-        style={{ minHeight: `${String(Math.max(370, rows * 84))}px` }}
+        className="relative mx-auto min-h-[370px]"
+        style={{ width: `${String(width)}px`, height: `${String(height)}px` }}
       >
-        <div className="text-secondary text-t3 absolute top-4 left-6">Outside the cluster</div>
-        <div className="text-secondary text-t3 absolute top-4 left-[calc(35%+14px)]">
+        {first === 0 && (
+          <div
+            className="text-secondary text-t3 absolute top-4"
+            style={{ left: `${String(PAD)}px` }}
+          >
+            Outside the cluster
+          </div>
+        )}
+        <div
+          className="text-secondary text-t3 absolute top-4"
+          style={{ left: `${String(PAD + (1 - first) * COLUMN_W)}px` }}
+        >
           Kubernetes
         </div>
         <svg
           aria-hidden="true"
-          viewBox="0 0 100 100"
-          preserveAspectRatio="none"
-          className="absolute inset-0 h-full w-full"
+          width={width}
+          height={height}
+          className="absolute inset-0 overflow-visible"
         >
+          <defs>
+            {TONES.map((tone) => (
+              <marker
+                key={tone}
+                id={`${markers}-${tone}`}
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto"
+              >
+                <path d="M0,1 L9,5 L0,9 z" fill={TONE_COLOR[tone]} />
+              </marker>
+            ))}
+          </defs>
           {replay.links.map(([from, to]) => {
             const a = byId.get(from);
             const b = byId.get(to);
             if (!a || !b) return null;
             const states = [status(a).status, status(b).status];
-            const tone = states.includes('healthy')
-              ? undefined
-              : states.every((s) => s === 'failing')
-                ? 'var(--color-failing)'
-                : 'var(--color-affected)';
+            const tone: Tone = !states.includes('healthy')
+              ? states.every((s) => s === 'failing')
+                ? 'failing'
+                : 'affected'
+              : from === selected || to === selected
+                ? 'selected'
+                : 'edge';
+            const y1 = y(a) + CARD_H / 2;
+            const d = linkPath(a, b, x, y);
+            const x1 = b.column > a.column ? x(a) + CARD_W : x(a);
+            const unhealthy = tone === 'failing' || tone === 'affected';
             return (
-              <line
-                key={`${from}-${to}`}
-                x1={parseFloat(COLUMN_X[a.column] ?? '0')}
-                y1={rowY(a.row, rows)}
-                x2={parseFloat(COLUMN_X[b.column] ?? '0')}
-                y2={rowY(b.row, rows)}
-                stroke={tone ?? 'var(--color-edge)'}
-                strokeWidth={tone ? 2 : 1.25}
-                strokeDasharray={tone ? '5 5' : undefined}
-                vectorEffect="non-scaling-stroke"
-              />
+              <g key={`${from}-${to}`}>
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={TONE_COLOR[tone]}
+                  strokeWidth={tone === 'edge' ? 1.5 : 2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeDasharray={unhealthy ? '6 6' : undefined}
+                  className={
+                    unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
+                  }
+                  markerEnd={arrow(tone)}
+                />
+                <circle cx={x1} cy={y1} r={3} fill={TONE_COLOR[tone]} />
+              </g>
             );
           })}
         </svg>
@@ -274,12 +368,18 @@ function ServiceMap({
               onClick={() => {
                 onSelect(s.id);
               }}
-              style={{ left: COLUMN_X[s.column], top: `${String(rowY(s.row, rows))}%` }}
-              className="bg-surface hover:border-accent aria-pressed:border-accent absolute flex min-h-12 w-[152px] -translate-x-1/2 -translate-y-1/2 flex-col rounded-[11px] border-[1.5px] border-transparent px-2.5 py-1.5 text-left"
+              style={{
+                left: `${String(x(s))}px`,
+                top: `${String(y(s))}px`,
+                width: `${String(CARD_W)}px`,
+                height: `${String(CARD_H)}px`,
+              }}
+              className="bg-surface hover:border-accent aria-pressed:border-accent absolute flex flex-col overflow-hidden rounded-[11px] border-[1.5px] border-transparent px-2.5 py-1.5 text-left"
             >
-              <span className="leading-tight font-semibold">{s.name}</span>
+              <span className="truncate leading-tight font-semibold">{s.name}</span>
+              {/* Two lines at most, so cards keep their size; the panel has it all. */}
               <span
-                className={`text-secondary mt-0.5 leading-tight ${
+                className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
                   now.status === 'healthy' && change ? 'text-accent' : statusText[now.status]
                 }`}
               >

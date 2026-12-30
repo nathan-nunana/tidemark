@@ -4,7 +4,7 @@ use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
-use crate::{api, auth, demo::Replay, retention::Retention, store::Store, ui};
+use crate::{api, auth, demo::Replay, retention::Retention, services::Services, store::Store, ui};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -22,6 +22,8 @@ pub struct AppState {
     pub retention: Arc<Retention>,
     /// Whether the CloudTrail queue reader or backfill runs.
     pub cloudtrail: bool,
+    /// What each service depends on, from the services file.
+    pub services: Arc<Services>,
 }
 
 impl AppState {
@@ -38,6 +40,7 @@ impl AppState {
             oidc: None,
             retention: Arc::new(Retention::new(90, &[]).expect("no overrides to clash")),
             cloudtrail: false,
+            services: Arc::new(Services::default()),
         }
     }
 }
