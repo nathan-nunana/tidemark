@@ -75,8 +75,8 @@ struct RequestOptions {
 enum DryRun {
     No,
     Yes,
-    /// A delete asked for one in its query, but the audit log didn't record
-    /// its body, which can override the query.
+    /// A delete asked for one in its query, but its body, which can override
+    /// the query, either wasn't logged or didn't say.
     Maybe,
 }
 
@@ -242,7 +242,8 @@ fn dry_run(event: &AuditEvent) -> DryRun {
     match (asks(&query), event.verb.starts_with("delete")) {
         (false, _) => DryRun::No,
         (true, false) => DryRun::Yes,
-        (true, true) if event.request_object.is_some() => DryRun::Yes,
+        // The body, logged without `dryRun` or not logged, may override the
+        // query, so the write may have happened.
         (true, true) => DryRun::Maybe,
     }
 }
@@ -526,6 +527,38 @@ pub(crate) mod tests {
             "verb": "delete", "requestObject": {"kind": "DeleteOptions", "dryRun": ["All"]}
         }));
         assert_eq!(read(dry, "kind"), None);
+    }
+
+    #[test]
+    fn delete_body_without_dry_run_leaves_it_undecided() {
+        let uri = "/api/v1/namespaces/shop/secrets/db?dryRun=All";
+        let secret = event(&json!({
+            "level": "Request",
+            "verb": "delete",
+            "requestURI": uri,
+            "objectRef": {"resource": "secrets", "namespace": "shop", "name": "db"},
+            "requestObject": {"kind": "DeleteOptions", "apiVersion": "v1"},
+            "responseObject": null
+        }));
+        let Some(Found::Secret(change)) = read(secret, "kind") else {
+            panic!("the deletion should be reported")
+        };
+        assert!(
+            change
+                .summary
+                .ends_with("unless it was the dry run its request asked for")
+        );
+
+        let deployment = event(&json!({
+            "verb": "delete",
+            "requestURI": "/apis/apps/v1/namespaces/shop/deployments/payments?dryRun=All",
+            "requestObject": {"kind": "DeleteOptions", "apiVersion": "v1"}
+        }));
+        assert_eq!(
+            read(deployment, "kind"),
+            None,
+            "no actor for a write that may not have happened"
+        );
     }
 
     #[test]
