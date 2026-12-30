@@ -27,6 +27,19 @@ jobs:
       - run: cargo test --locked
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  kind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - run: scripts/kind-test.sh
+
   web:
     runs-on: ubuntu-latest
     defaults:

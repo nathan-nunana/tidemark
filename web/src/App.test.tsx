@@ -143,14 +143,14 @@ describe('Replay screen', () => {
     observed_at: '2026-12-30T02:17:00Z',
   });
 
-  function stubReplay(replay: Response) {
+  function stubReplay(replay: Response, changes = [revoke]) {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
-        return Promise.resolve(Response.json({ changes: [revoke] }));
+        return Promise.resolve(Response.json({ changes }));
       }),
     );
   }
@@ -188,22 +188,26 @@ describe('Replay screen', () => {
     expect(panel).toHaveTextContent('By arn:aws:sts::111122223333:assumed-role/platform-admin');
   });
 
-  it('says why there is nothing to replay without the demo', async () => {
+  it('replays changes alone without the demo', async () => {
     stubReplay(
-      Response.json(
-        {
-          error:
-            'there is no replay without recorded health yet; start the server with --demo to see the sample incident',
-        },
-        { status: 404 },
-      ),
+      Response.json({ error: 'there is no replay without recorded health yet' }, { status: 404 }),
     );
     render(<App />);
-    expect(
-      await screen.findByText(
-        'There is no replay without recorded health yet; start the server with --demo to see the sample incident.',
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 2 })).toHaveTextContent(
+      "Health isn't collected yet",
+    );
+    expect(screen.getByRole('button', { name: /^orders-db/ })).toHaveTextContent('1 change');
+  });
+
+  it('says there is nothing to replay when there are no changes and no demo', async () => {
+    stubReplay(
+      Response.json({ error: 'there is no replay without recorded health yet' }, { status: 404 }),
+      [],
+    );
+    render(<App />);
+    expect(await screen.findByText(/^No changes in the last 2 hours/)).toHaveTextContent(
+      'start the server with --demo to see a sample incident.',
+    );
   });
 
   it('opens at a change from "Replay from here" on the Changes screen', async () => {

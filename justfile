@@ -24,6 +24,10 @@ build:
     cd web && pnpm install --frozen-lockfile && pnpm build
     cargo build --release --locked -p tidemark-server
 
+# Run the agent against a throwaway kind cluster (needs kind and docker)
+kind-test:
+    scripts/kind-test.sh
+
 # Run the server on 127.0.0.1:7800
 server:
     cargo run -p tidemark-server

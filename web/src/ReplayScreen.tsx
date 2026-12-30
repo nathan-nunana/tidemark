@@ -25,7 +25,10 @@ const STEP_MS = 6000;
 const RECENT_MS = 3 * 60 * 1000;
 
 const COLUMN_X = ['16%', '51%', '83.5%'];
-const ROW_Y = ['22%', '44%', '66%', '88%'];
+/** Vertical position of a row on a map with `rows` rows. */
+const rowY = (row: number, rows: number) => 12 + ((row + 0.5) * 88) / rows;
+/** The demo's map has four rows; a bigger map grows. */
+const mapRows = (replay: Replay) => Math.max(4, ...replay.services.map((s) => s.row + 1));
 
 const statusText: Record<HealthStatus, string> = {
   healthy: 'text-t3',
@@ -50,7 +53,14 @@ export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
         </Message>
       );
     case 'loaded':
-      return <Replayer replay={replay.replay} changes={replay.changes} start={start} />;
+      return (
+        <Replayer
+          replay={replay.replay}
+          changes={replay.changes}
+          health={replay.health}
+          start={start}
+        />
+      );
   }
 }
 
@@ -67,16 +77,22 @@ function Message({ children }: { children: ReactNode }) {
 function Replayer({
   replay,
   changes,
+  health,
   start,
 }: {
   replay: Replay;
   changes: Change[];
+  /** False when only changes are known, outside the demo. */
+  health: boolean;
   start: ReplayStart | undefined;
 }) {
   const begin = ms(replay.start);
   const end = ms(replay.end);
   const startNode = start?.change ? nodeFor(replay, start.change) : undefined;
-  const [t, setT] = useState(() => (start ? Math.min(end, Math.max(begin, ms(start.at))) : begin));
+  // The demo starts before the incident; real changes start at the present.
+  const [t, setT] = useState(() =>
+    start ? Math.min(end, Math.max(begin, ms(start.at))) : health ? begin : end,
+  );
   const [playing, setPlaying] = useState(false);
   const [selected, setSelected] = useState(
     () => startNode?.id ?? replay.alerts[0]?.service ?? replay.services[0]?.id ?? '',
@@ -103,7 +119,7 @@ function Replayer({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5">
-      <Banner replay={replay} t={t} />
+      <Banner replay={replay} t={t} health={health} changes={changes.length} />
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_310px] gap-2.5">
         <ServiceMap
           replay={replay}
@@ -112,7 +128,7 @@ function Replayer({
           selected={selected}
           onSelect={setSelected}
         />
-        {node && <ThenAndNow replay={replay} changes={changes} node={node} t={t} />}
+        {node && <ThenAndNow replay={replay} changes={changes} node={node} t={t} health={health} />}
       </div>
       <TimeSlider
         replay={replay}
@@ -133,7 +149,17 @@ function Replayer({
   );
 }
 
-function Banner({ replay, t }: { replay: Replay; t: number }) {
+function Banner({
+  replay,
+  t,
+  health,
+  changes,
+}: {
+  replay: Replay;
+  t: number;
+  health: boolean;
+  changes: number;
+}) {
   const alert = alertAt(replay, t);
   const unhealthy = replay.services
     .map((s) => ({ service: s, ...statusAt(replay, s, t) }))
@@ -151,6 +177,9 @@ function Banner({ replay, t }: { replay: Replay; t: number }) {
       </span>
     );
     detail = unhealthy.map((s) => `${s.service.name}: ${s.text}`).join(' · ');
+  } else if (!health) {
+    title = "Health isn't collected yet";
+    detail = `${changes === 1 ? '1 change' : `${String(changes)} changes`} in the last 2 hours. Start the server with --demo to see a replay with health.`;
   } else {
     title = 'All services are healthy';
     detail = t === ms(replay.start) ? 'Press Play or drag the slider' : `At ${clock(t)}`;
@@ -180,6 +209,7 @@ function ServiceMap({
   onSelect: (id: string) => void;
 }) {
   const byId = new Map(replay.services.map((s) => [s.id, s]));
+  const rows = mapRows(replay);
   const status = (s: MapService) => statusAt(replay, s, t);
   const recent = (s: MapService) =>
     changes.find((c) => {
@@ -189,7 +219,10 @@ function ServiceMap({
 
   return (
     <section aria-label="Service map" className="bg-panel min-w-0 overflow-auto rounded-2xl">
-      <div className="relative h-full min-h-[370px] min-w-[600px]">
+      <div
+        className="relative h-full min-h-[370px] min-w-[600px]"
+        style={{ minHeight: `${String(Math.max(370, rows * 84))}px` }}
+      >
         <div className="text-secondary text-t3 absolute top-4 left-6">Outside the cluster</div>
         <div className="text-secondary text-t3 absolute top-4 left-[calc(35%+14px)]">
           Kubernetes
@@ -214,9 +247,9 @@ function ServiceMap({
               <line
                 key={`${from}-${to}`}
                 x1={parseFloat(COLUMN_X[a.column] ?? '0')}
-                y1={parseFloat(ROW_Y[a.row] ?? '0')}
+                y1={rowY(a.row, rows)}
                 x2={parseFloat(COLUMN_X[b.column] ?? '0')}
-                y2={parseFloat(ROW_Y[b.row] ?? '0')}
+                y2={rowY(b.row, rows)}
                 stroke={tone ?? 'var(--color-edge)'}
                 strokeWidth={tone ? 2 : 1.25}
                 strokeDasharray={tone ? '5 5' : undefined}
@@ -237,7 +270,7 @@ function ServiceMap({
               onClick={() => {
                 onSelect(s.id);
               }}
-              style={{ left: COLUMN_X[s.column], top: ROW_Y[s.row] }}
+              style={{ left: COLUMN_X[s.column], top: `${String(rowY(s.row, rows))}%` }}
               className="bg-surface hover:border-accent aria-pressed:border-accent absolute flex min-h-12 w-[152px] -translate-x-1/2 -translate-y-1/2 flex-col rounded-[11px] border-[1.5px] border-transparent px-2.5 py-1.5 text-left"
             >
               <span className="leading-tight font-semibold">{s.name}</span>
@@ -261,11 +294,13 @@ function ThenAndNow({
   changes,
   node,
   t,
+  health,
 }: {
   replay: Replay;
   changes: Change[];
   node: MapService;
   t: number;
+  health: boolean;
 }) {
   const end = ms(replay.end);
   const then = statusAt(replay, node, t);
@@ -283,34 +318,36 @@ function ThenAndNow({
         <h3 className="text-title m-0 leading-tight font-semibold">{node.name}</h3>
         <div className="text-t3">{node.kind}</div>
       </div>
-      <table className="w-full border-separate border-spacing-0">
-        <thead>
-          <tr className="text-t3 text-left">
-            <th scope="col" className="border-line w-[36%] border-b pr-2 pb-1.5 font-medium">
-              State
-            </th>
-            <th scope="col" className="border-line w-[32%] border-b pr-2 pb-1.5 font-medium">
-              At {clock(t)}
-            </th>
-            <th scope="col" className="border-line w-[32%] border-b pb-1.5 font-medium">
-              Now, {clock(end)}
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td className="border-line text-t2 border-b py-2 pr-2 align-top">Status</td>
-            <td
-              className={`border-line border-b py-2 pr-2 align-top font-semibold ${
-                then.status === 'healthy' ? '' : statusText[then.status]
-              }`}
-            >
-              {then.text}
-            </td>
-            <td className="border-line border-b py-2 align-top">{now.text}</td>
-          </tr>
-        </tbody>
-      </table>
+      {health && (
+        <table className="w-full border-separate border-spacing-0">
+          <thead>
+            <tr className="text-t3 text-left">
+              <th scope="col" className="border-line w-[36%] border-b pr-2 pb-1.5 font-medium">
+                State
+              </th>
+              <th scope="col" className="border-line w-[32%] border-b pr-2 pb-1.5 font-medium">
+                At {clock(t)}
+              </th>
+              <th scope="col" className="border-line w-[32%] border-b pb-1.5 font-medium">
+                Now, {clock(end)}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td className="border-line text-t2 border-b py-2 pr-2 align-top">Status</td>
+              <td
+                className={`border-line border-b py-2 pr-2 align-top font-semibold ${
+                  then.status === 'healthy' ? '' : statusText[then.status]
+                }`}
+              >
+                {then.text}
+              </td>
+              <td className="border-line border-b py-2 align-top">{now.text}</td>
+            </tr>
+          </tbody>
+        </table>
+      )}
       {last ? (
         <div className="flex flex-col gap-2">
           <div className="font-semibold">Changed at {formatClock(last.occurred_at)}</div>
@@ -324,7 +361,9 @@ function ThenAndNow({
               ))}
             </div>
           )}
-          <div className="text-t2 break-all">By {last.actor}</div>
+          <div className="text-t2 break-all">
+            {last.actor === 'unknown' ? 'Who made it is unknown' : `By ${last.actor}`}
+          </div>
         </div>
       ) : (
         <div className="text-t3">

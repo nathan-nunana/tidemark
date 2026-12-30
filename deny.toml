@@ -14,6 +14,13 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+# Permissive licenses that only these crates use, allowed for them alone.
+exceptions = [
+  # Mozilla's root certificates as data, through rustls-platform-verifier.
+  { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+  # A build-time dependency of kube-client's JSONPath parser.
+  { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "ar_archive_writer" },
+]
 
 [bans]
 multiple-versions = "warn"
