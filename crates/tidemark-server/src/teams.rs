@@ -1,5 +1,5 @@
 //! The teams file: which OIDC groups see which clusters, namespaces, AWS
-//! accounts and GitLab paths.
+//! accounts and GitLab paths, and which agent tokens read as which teams.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -16,8 +16,23 @@ pub struct Teams {
     /// Groups whose members see everything, including the read audit log.
     #[serde(default)]
     admins: Vec<String>,
+    #[serde(default, rename = "teams")]
+    list: Vec<Team>,
+    /// AI agents that read through the API with a token, such as `tm mcp`.
     #[serde(default)]
-    teams: Vec<Team>,
+    agents: Vec<Agent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Agent {
+    name: String,
+    /// The SHA-256 of the agent's token, in hex. The token itself is never
+    /// written down.
+    token_sha256: String,
+    /// The teams whose clusters, namespaces and accounts it reads. An agent
+    /// is never an admin.
+    teams: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,7 +94,7 @@ impl Teams {
             "admins has a blank group"
         );
         let mut names = HashSet::new();
-        for team in &self.teams {
+        for team in &self.list {
             ensure!(!team.name.trim().is_empty(), "a team has a blank name");
             ensure!(
                 names.insert(&team.name),
@@ -89,12 +104,70 @@ impl Teams {
             team.check()
                 .with_context(|| format!("team {}", team.name))?;
         }
+        let mut agents = HashSet::new();
+        let mut hashes = HashSet::new();
+        for agent in &self.agents {
+            ensure!(!agent.name.trim().is_empty(), "an agent has a blank name");
+            ensure!(
+                agents.insert(&agent.name),
+                "agent {} is listed twice",
+                agent.name
+            );
+            ensure!(
+                agent.token_sha256.len() == 64
+                    && agent.token_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "agent {}: token_sha256 must be 64 hex digits, the SHA-256 of its token",
+                agent.name
+            );
+            ensure!(
+                hashes.insert(agent.token_sha256.to_ascii_lowercase()),
+                "agent {} has the same token as another agent",
+                agent.name
+            );
+            ensure!(
+                !agent.teams.is_empty(),
+                "agent {} lists no teams",
+                agent.name
+            );
+            for team in &agent.teams {
+                ensure!(
+                    names.contains(team),
+                    "agent {} names team {team}, which isn't in the file",
+                    agent.name
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The agent whose token hashes to `token_sha256`, with what it may read.
+    pub fn agent(&self, token_sha256: &str) -> Option<(String, Access)> {
+        let agent = self
+            .agents
+            .iter()
+            .find(|agent| agent.token_sha256.eq_ignore_ascii_case(token_sha256))?;
+        let teams: Vec<&Team> = self
+            .list
+            .iter()
+            .filter(|team| agent.teams.contains(&team.name))
+            .collect();
+        let mut grants = Grants::default();
+        for team in &teams {
+            team.grant(&mut grants);
+        }
+        Some((
+            format!("agent:{}", agent.name),
+            Access {
+                admin: false,
+                teams: teams.iter().map(|team| team.name.clone()).collect(),
+                scope: Scope::Limited(grants),
+            },
+        ))
     }
 
     pub fn access(&self, groups: &[String]) -> Access {
         let member = |team_groups: &[String]| team_groups.iter().any(|g| groups.contains(g));
-        let teams: Vec<&Team> = self.teams.iter().filter(|t| member(&t.groups)).collect();
+        let teams: Vec<&Team> = self.list.iter().filter(|t| member(&t.groups)).collect();
         let admin = member(&self.admins);
         let scope = if admin {
             Scope::All
@@ -296,6 +369,21 @@ teams:
       prod: [search]
 "#;
 
+    #[test]
+    fn an_agent_reads_as_its_teams_and_never_as_an_admin() {
+        let file = format!(
+            "{FILE}agents:\n  - name: holmes\n    token_sha256: EB47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99\n    teams: [search]\n"
+        );
+        let teams = Teams::parse(&file).unwrap();
+        let (name, access) = teams
+            .agent("eb47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99")
+            .unwrap();
+        assert_eq!(name, "agent:holmes");
+        assert_eq!(access, teams.access(&groups(&["search-eng"])));
+        assert!(!access.admin);
+        assert!(teams.agent(&"0".repeat(64)).is_none());
+    }
+
     fn groups(names: &[&str]) -> Vec<String> {
         names.iter().map(|&name| name.to_owned()).collect()
     }
@@ -440,5 +528,35 @@ teams:
             "teams:\n  - {name: a, groups: [g], gitlab: [x]}\n  - {name: a, groups: [g], gitlab: [y]}\n",
         );
         assert!(format!("{err:#}").contains("listed twice"), "{err:#}");
+        let team = "teams:\n  - {name: a, groups: [g], gitlab: [x]}\nagents:\n";
+        let hash = "eb47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99";
+        for (agent, says) in [
+            (
+                format!("  - {{name: bot, token_sha256: {hash}, teams: [b]}}\n"),
+                "isn't in the file",
+            ),
+            (
+                "  - {name: bot, token_sha256: abc, teams: [a]}\n".to_owned(),
+                "64 hex digits",
+            ),
+            (
+                format!("  - {{name: bot, token_sha256: {hash}, teams: []}}\n"),
+                "lists no teams",
+            ),
+            (
+                format!(
+                    "  - {{name: bot, token_sha256: {hash}, teams: [a]}}\n  - {{name: other, token_sha256: {}, teams: [a]}}\n",
+                    hash.to_uppercase()
+                ),
+                "same token",
+            ),
+            (
+                format!("  - {{name: bot, token: {hash}, teams: [a]}}\n"),
+                "unknown field",
+            ),
+        ] {
+            let err = refused(&format!("{team}{agent}"));
+            assert!(format!("{err:#}").contains(says), "{says}: {err:#}");
+        }
     }
 }

@@ -332,6 +332,38 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 
 For an EU account, also set `pagerduty.notes.apiUrl=https://api.eu.pagerduty.com`. The channel and the incident see every alert's causes, whatever the teams file allows. Check it: fire a test alert, and the top 3 causes reach the channel within a minute. They are posted again at 5 and 15 minutes only when they change.
 
+## 13. Agents through MCP
+
+AI agents such as Claude Code, HolmesGPT or Cursor read changes and ranked causes through `tm mcp`, an MCP server that runs beside the agent and reads the API with its own token. It needs sign-in from step 5. Make a token for each agent, keep it where the agent runs, and add only its SHA-256 to the teams file with the teams it reads as:
+
+```bash
+TOKEN="$(openssl rand -hex 32)"
+printf %s "$TOKEN" | shasum -a 256
+```
+
+```yaml
+agents:
+  - name: holmes
+    token_sha256: <the SHA-256>
+    teams: [payments]
+```
+
+Upgrade the server with the new teams file as in step 5. Then install `tm` where the agent runs, with `cargo install --path crates/tidemark-cli`, and add it to the agent's MCP settings. Most agents take this form:
+
+```json
+{
+  "mcpServers": {
+    "tidemark": {
+      "command": "tm",
+      "args": ["mcp"],
+      "env": { "TIDEMARK_URL": "https://tidemark.example.com", "TIDEMARK_TOKEN": "<the token>" }
+    }
+  }
+}
+```
+
+An agent sees what its teams see and is never an admin. Check it: ask the agent which changes came before the last alert. Its answer names the changes Replay ranks first, and an admin finds each call at `GET /v1/audit` as `agent:holmes`.
+
 ## Another cluster
 
 Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:
@@ -360,4 +392,5 @@ Check it: the Sources screen lists `Kubernetes prod-us-1` and doesn't call its a
 | A cluster says **No** under "Names who" | `auditLogGroup` is unset. With it set and actors still `unknown`, look for "could not read audit events" in the agent's log, which gives AWS's reason, and check the cluster's audit log type is on |
 | A cluster's row lists permissions the agent can also use | A ClusterRoleBinding gives its service account more than the chart does. `kubectl auth can-i --list --as=system:serviceaccount:tidemark:tidemark-agent` shows what it has |
 | No CloudTrail changes | The server's log, for queue errors. Messages that fail 5 times land in the dead-letter queue, whose URL the Terraform module outputs |
+| An agent's calls answer that Tidemark refused the token | The token's SHA-256 isn't under `agents` in the server's teams file, or the server hasn't been upgraded with that file. Hash the token with no trailing newline |
 | A signed-in user sees nothing | They are in no team. Check the groups your provider sends against the teams file. Admins can read who asked for what at `GET /v1/audit` |

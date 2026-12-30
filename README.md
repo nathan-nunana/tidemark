@@ -15,12 +15,13 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
 | `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
 | `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
+| `crates/tidemark-cli` | The `tm` binary. `tm mcp` is an MCP server that lets AI agents read changes and ranked causes |
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
 | `scripts` | The kind integration test and the Helm install test |
 | `docs` | Design doc and logo |
 
-The `tm` CLI and the other collectors will get their own crates when work on them starts.
+The other collectors will get their own crates when work on them starts.
 
 ## Development
 

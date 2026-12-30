@@ -99,6 +99,11 @@ teams:
       prod: [payments]
     aws_accounts: ["111122223333"]
     gitlab: [payments]
+agents:
+  - name: holmes
+    # The SHA-256 of "agent-token".
+    token_sha256: eb47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99
+    teams: [payments]
 "#;
 
     fn change(source: Source, raw_ref: &str, target: &Value) -> IncomingChange {
@@ -243,6 +248,43 @@ teams:
             let listed = summaries(&scoped).contains(&event.summary.as_str());
             assert_eq!(scope.allows(&event), listed, "{}", event.summary);
         }
+    }
+
+    fn as_agent(path: &str, token: &str) -> Request<Body> {
+        Request::get(path)
+            .header(header::HOST, "tm.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_agent_token_reads_its_teams_scope_and_is_audited() {
+        let state = signed_in_state().await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let (_, as_ana) = send(state.clone(), get(ALL, Some(&cookie))).await;
+        let (status, as_holmes) = send(state.clone(), as_agent(ALL, "agent-token")).await;
+        assert_eq!(status, StatusCode::OK, "{as_holmes}");
+        assert_eq!(summaries(&as_holmes), summaries(&as_ana));
+
+        let (status, _) = send(state.clone(), as_agent(ALL, "wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(state.clone(), as_agent("/v1/audit", "agent-token")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent is never an admin");
+
+        let admin = session_cookie(&state, "root@example.com", &["platform"]).await;
+        let (_, body) = send(state, get("/v1/audit", Some(&admin))).await;
+        let readers: Vec<&str> = body["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|read| read["reader"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            readers.iter().filter(|&&r| r == "agent:holmes").count(),
+            2,
+            "{readers:?}"
+        );
     }
 
     #[tokio::test]

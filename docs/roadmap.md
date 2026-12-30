@@ -97,6 +97,18 @@ Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ra
 
 **Gate:** an external security review has passed.
 
+| Slice | What it delivers | Done when |
+| --- | --- | --- |
+| 1. MCP server | `tm mcp` with the four read-only tools over stdio, agent tokens in the teams file scoped to teams, and every call in the read audit log | An agent asked about a firing alert gets its ranked causes, sees only its teams' changes, and each call is in the audit log |
+| 2. Ask an agent | The Ask an agent screen, built from the audit log | An admin sees each call an agent made and what it got back |
+| 3. `tm` CLI | `tm changes` and `tm causes` for a terminal, signed in with the same tokens | `tm changes --ns payments --since 2h` lists what changed there |
+| 4. Postgres | `--database-url postgres://…`, with the same migrations and queries as SQLite | The test suite passes on both |
+| 5. GitHub and Flux | GitHub webhooks and Flux Kustomization status | A GitHub push and a Flux reconcile join the rollout they caused |
+| 6. Helm values diffs | Release values diffs from release Secrets in chosen namespaces, off by default, redacted before storage | A values change shows as a diff with no credential in it |
+| 7. KubeNx panel | Recent changes for a workload through the API | KubeNx shows the changes before a workload went unhealthy |
+
+Slice 1 is built. Agents are named in the teams file by their token's SHA-256 and read as the union of their teams, never as admins. `tm mcp` runs beside the agent and reads the REST API with its token.
+
 ## v1.0: Stable
 
 - Stable API and event schema, with a tested upgrade path between versions.

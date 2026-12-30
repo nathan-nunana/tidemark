@@ -434,6 +434,13 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     let Some(oidc) = state.oidc.as_deref() else {
         return Ok(Some(Reader::Local));
     };
+    // An agent sends its token as a bearer token, and has no session.
+    if let Some(token) = bearer(headers) {
+        return Ok(oidc
+            .teams
+            .agent(&token_hash(token))
+            .map(|(name, access)| Reader::User { name, access }));
+    }
     let Some(token) = cookie(headers, oidc.session_cookie()) else {
         return Ok(None);
     };
@@ -536,6 +543,17 @@ fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
 
 /// Sessions are stored by this hash, so the database never holds a token
 /// that would sign anyone in.
+/// The token in `Authorization: Bearer <token>`, if there is one.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
 fn token_hash(token: &str) -> String {
     use std::fmt::Write as _;
     Sha256::digest(token.as_bytes())
