@@ -6,8 +6,10 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use aws_sdk_cloudwatchlogs::error::DisplayErrorContext;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
     routing::post,
 };
 use subtle::ConstantTimeEq;
@@ -58,30 +60,44 @@ fn intake(
     changes: Buffer,
     actors: Buffer<Attribution>,
 ) -> Router {
+    let state = Intake {
+        token,
+        cluster,
+        changes,
+        actors,
+    };
     Router::new()
         .route("/audit", post(receive))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(Intake {
-            token,
-            cluster,
-            changes,
-            actors,
-        })
+        // Outermost, so the token is checked first.
+        .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .with_state(state)
 }
 
-async fn receive(
+/// Checks the token before anything reads the body, so an unauthenticated
+/// client can't make the agent parse a large request.
+async fn require_token(
     State(intake): State<Intake>,
-    headers: HeaderMap,
-    body: Result<Json<EventList>, JsonRejection>,
-) -> StatusCode {
-    let presented = headers
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let presented = request
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     // Anyone who could post here unchecked could name anyone as an actor.
-    if !presented.is_some_and(|t| bool::from(t.as_bytes().ct_eq(intake.token.as_bytes()))) {
-        return StatusCode::UNAUTHORIZED;
+    if presented.is_some_and(|t| bool::from(t.as_bytes().ct_eq(intake.token.as_bytes()))) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn receive(
+    State(intake): State<Intake>,
+    body: Result<Json<EventList>, JsonRejection>,
+) -> StatusCode {
     let Ok(Json(list)) = body else {
         return StatusCode::BAD_REQUEST;
     };

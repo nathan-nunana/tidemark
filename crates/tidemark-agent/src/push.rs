@@ -124,7 +124,9 @@ pub fn next_retry(delay: Duration) -> Duration {
 }
 
 /// Sends batches until the process stops. A batch that fails is resent whole
-/// after a wait that doubles each time, up to a minute.
+/// after a wait that doubles each time, up to a minute. The server refuses a
+/// whole batch for one invalid item, so a refused batch is split and resent
+/// in halves until only the invalid item is dropped.
 pub async fn run<T, F, Fut>(buffer: Buffer<T>, mut send: F)
 where
     T: Clone,
@@ -133,26 +135,31 @@ where
 {
     let mut delay = FIRST_RETRY;
     loop {
-        let batch = buffer.next_batch(MAX_BATCH).await;
-        loop {
-            match send(batch.clone()).await {
-                Ok(()) => {
-                    tracing::debug!(items = batch.len(), "pushed");
-                    delay = FIRST_RETRY;
-                    break;
-                }
-                Err(SendError::Rejected(reason)) => {
-                    tracing::error!(
-                        items = batch.len(),
-                        reason,
-                        "the server rejected a batch; dropping it"
-                    );
-                    break;
-                }
-                Err(SendError::Retry(reason)) => {
-                    tracing::warn!(retry_in = ?delay, reason, "could not push to the server");
-                    tokio::time::sleep(delay).await;
-                    delay = next_retry(delay);
+        let mut todo = vec![buffer.next_batch(MAX_BATCH).await];
+        while let Some(mut batch) = todo.pop() {
+            loop {
+                match send(batch.clone()).await {
+                    Ok(()) => {
+                        tracing::debug!(items = batch.len(), "pushed");
+                        delay = FIRST_RETRY;
+                        break;
+                    }
+                    Err(SendError::Rejected(reason)) if batch.len() > 1 => {
+                        tracing::debug!(items = batch.len(), reason, "batch refused; splitting it");
+                        let second = batch.split_off(batch.len() / 2);
+                        todo.push(second);
+                        todo.push(batch);
+                        break;
+                    }
+                    Err(SendError::Rejected(reason)) => {
+                        tracing::error!(reason, "the server refused an item; dropping it");
+                        break;
+                    }
+                    Err(SendError::Retry(reason)) => {
+                        tracing::warn!(retry_in = ?delay, reason, "could not push to the server");
+                        tokio::time::sleep(delay).await;
+                        delay = next_retry(delay);
+                    }
                 }
             }
         }
@@ -300,6 +307,36 @@ mod tests {
         assert_eq!(sent[0], sent[1]);
         assert_eq!(sent[0], ["k8s:test/1", "k8s:test/2"]);
         assert_eq!(buffer.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_batch_loses_only_the_invalid_item() {
+        let buffer = Buffer::default();
+        for n in 1..=5 {
+            buffer.push(change(n));
+        }
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let log = stored.clone();
+        let task = tokio::spawn(run(buffer.clone(), move |batch: Vec<IncomingChange>| {
+            let log = log.clone();
+            async move {
+                if batch.iter().any(|c| c.raw_ref == "k8s:test/3") {
+                    return Err(SendError::Rejected(
+                        "raw_ref looks like a credential".into(),
+                    ));
+                }
+                log.lock()
+                    .unwrap()
+                    .extend(batch.into_iter().map(|c| c.raw_ref));
+                Ok(())
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        task.abort();
+        assert_eq!(
+            *stored.lock().unwrap(),
+            ["k8s:test/1", "k8s:test/2", "k8s:test/4", "k8s:test/5"]
+        );
     }
 
     #[test]

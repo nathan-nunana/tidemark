@@ -29,6 +29,10 @@ pub struct AuditEvent {
     object_ref: Option<ObjectRef>,
     response_status: Option<ResponseStatus>,
     response_object: Option<ResponseObject>,
+    #[serde(rename = "requestURI", default)]
+    request_uri: String,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    request_received_timestamp: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     stage_timestamp: OffsetDateTime,
 }
@@ -65,6 +69,30 @@ struct ResponseObject {
 struct ResponseMetadata {
     name: Option<String>,
     resource_version: Option<String>,
+    #[serde(default)]
+    managed_fields: Vec<ManagedField>,
+}
+
+/// When each manager last wrote the object; only the times are read.
+#[derive(Debug, Deserialize)]
+struct ManagedField {
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    time: Option<OffsetDateTime>,
+    subresource: Option<String>,
+}
+
+impl ResponseMetadata {
+    /// Whether the object was written at or after `requested`. A no-op update
+    /// answers with the current version without writing, so its version
+    /// belongs to an earlier change. Write times are whole seconds.
+    fn written_since(&self, requested: OffsetDateTime) -> bool {
+        let requested = requested.replace_nanosecond(0).unwrap_or(requested);
+        self.managed_fields
+            .iter()
+            .filter(|f| f.subresource.as_deref() != Some("status"))
+            .filter_map(|f| f.time)
+            .any(|t| t >= requested)
+    }
 }
 
 /// A batch the API server posts to an audit webhook. Items are read one by
@@ -104,74 +132,135 @@ fn kind_of(api_group: &str, resource: &str) -> Option<&'static str> {
     })
 }
 
-/// Reads one audit event. Only completed, successful writes count.
+/// Reads one audit event. Only completed, successful writes count, and
+/// dry runs don't.
 pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
     let action = match event.verb.as_str() {
         "create" => "create",
         "update" | "patch" => "update",
-        "delete" => "delete",
+        "delete" | "deletecollection" => "delete",
         _ => return None,
     };
     let succeeded = event
         .response_status
         .as_ref()
         .is_some_and(|s| (200..300).contains(&s.code));
-    if event.stage != "ResponseComplete" || !succeeded {
+    if event.stage != "ResponseComplete" || !succeeded || is_dry_run(&event.request_uri) {
         return None;
     }
-    let object = event.object_ref?;
+    let object = event.object_ref.as_ref()?;
     // Status writes aren't changes; `scale` sets replicas on the object.
     if object.subresource.as_deref().is_some_and(|s| s != "scale") {
         return None;
     }
     let kind = kind_of(&object.api_group, object.resource.as_deref()?)?;
-    let metadata = event.response_object.and_then(|o| o.metadata);
-    let name = object
-        .name
-        .or_else(|| metadata.as_ref().and_then(|m| m.name.clone()))?;
-    let qualified = object
-        .namespace
-        .as_ref()
-        .map_or_else(|| name.clone(), |ns| format!("{ns}/{name}"));
-    let actor = event.user.username;
-
     if kind == "Secret" {
-        let what = format!("{action}d").replace("updated", "changed");
-        return Some(Found::Secret(Box::new(IncomingChange {
-            occurred_at: event.stage_timestamp,
-            source: Source::Kubernetes,
-            kind: Kind::Secret,
-            action: action.to_owned(),
-            actor,
-            target: Target {
-                cluster: Some(cluster.to_owned()),
-                namespace: object.namespace,
-                resource_type: Some(kind.to_owned()),
-                name: Some(name),
-                ..Target::default()
-            },
-            service: None,
-            summary: format!("{kind} {qualified}: {what}"),
-            diff: None,
-            risk: risk(Kind::Secret),
-            links: Vec::new(),
-            raw_ref: format!("k8s:{cluster}/{kind}/{qualified}/audit/{}", event.audit_id),
-            revision: None,
-            found_late: false,
-        })));
+        return secret_change(&event, cluster, action).map(|c| Found::Secret(Box::new(c)));
     }
-
-    let resource_version = metadata?.resource_version?;
+    if event.verb == "deletecollection" {
+        // The watcher reports each object; the audit event names none of them.
+        return None;
+    }
+    let metadata = event.response_object.as_ref()?.metadata.as_ref()?;
+    if action == "update" {
+        let requested = event.request_received_timestamp?;
+        if !metadata.written_since(requested) {
+            return None;
+        }
+    }
+    let name = object.name.clone().or_else(|| metadata.name.clone())?;
+    let qualified = qualify(object.namespace.as_deref(), &name);
     Some(Found::Actor(Attribution {
         raw_ref: raw_ref(
             cluster,
             kind,
             &qualified,
-            &resource_version,
+            metadata.resource_version.as_deref()?,
             action == "delete",
         ),
-        actor,
+        actor: event.user.username,
     }))
+}
+
+fn is_dry_run(request_uri: &str) -> bool {
+    request_uri
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|p| p.starts_with("dryRun=")))
+}
+
+fn qualify(namespace: Option<&str>, name: &str) -> String {
+    namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}/{name}"))
+}
+
+/// A Secret write as a change of its own: which Secret, who and when, never
+/// the value. Audit policies log Secrets without a `resourceVersion`, so the
+/// key is built from the event itself.
+fn secret_change(event: &AuditEvent, cluster: &str, action: &str) -> Option<IncomingChange> {
+    let object = event.object_ref.as_ref()?;
+    let namespace = object.namespace.clone();
+    let (name, subject) = if event.verb == "deletecollection" {
+        let place = namespace.as_deref().map_or_else(
+            || "all namespaces".to_owned(),
+            |ns| format!("namespace {ns}"),
+        );
+        (None, format!("Secrets in {place}"))
+    } else {
+        let name = object.name.clone().or_else(|| {
+            event
+                .response_object
+                .as_ref()?
+                .metadata
+                .as_ref()?
+                .name
+                .clone()
+        })?;
+        let subject = format!("Secret {}", qualify(namespace.as_deref(), &name));
+        (Some(name), subject)
+    };
+    let what = match (event.verb.as_str(), action) {
+        ("deletecollection", _) => "deleted together",
+        (_, "update") => "changed",
+        (_, "create") => "created",
+        _ => "deleted",
+    };
+    // A client can choose its own audit ID, so it alone can't tell two
+    // writes apart; the verb and the server's timestamp do.
+    let audit_id: String = event
+        .audit_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    let scope = name.as_deref().map_or_else(
+        || namespace.clone().unwrap_or_default(),
+        |name| qualify(namespace.as_deref(), name),
+    );
+    Some(IncomingChange {
+        occurred_at: event.stage_timestamp,
+        source: Source::Kubernetes,
+        kind: Kind::Secret,
+        action: action.to_owned(),
+        actor: event.user.username.clone(),
+        target: Target {
+            cluster: Some(cluster.to_owned()),
+            namespace,
+            resource_type: Some("Secret".to_owned()),
+            name,
+            ..Target::default()
+        },
+        service: None,
+        summary: format!("{subject}: {what}"),
+        diff: None,
+        risk: risk(Kind::Secret),
+        links: Vec::new(),
+        raw_ref: format!(
+            "k8s:{cluster}/Secret/{scope}/audit/{}/{}/{audit_id}",
+            event.verb,
+            event.stage_timestamp.unix_timestamp_nanos(),
+        ),
+        revision: None,
+        found_late: false,
+    })
 }
 
 /// Sends what an audit event tells Tidemark: actors to the server's actors
@@ -230,7 +319,14 @@ pub(crate) mod tests {
                 {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
             ]}}}},
             "responseObject": {
-                "metadata": {"name": "payments", "namespace": "shop", "resourceVersion": "812"},
+                "metadata": {
+                    "name": "payments", "namespace": "shop", "resourceVersion": "812",
+                    "managedFields": [
+                        {"manager": "kubectl", "operation": "Update", "time": "2026-12-30T02:14:07Z"},
+                        {"manager": "kube-controller-manager", "operation": "Update",
+                         "subresource": "status", "time": "2026-12-30T02:20:00Z"}
+                    ]
+                },
                 "spec": {"template": {"spec": {"containers": [
                     {"name": "app", "env": [{"name": "DB_PASSWORD", "value": "hunter2"}]}
                 ]}}}
@@ -305,7 +401,10 @@ pub(crate) mod tests {
         assert_eq!(change.summary, "Secret shop/db: changed");
         assert_eq!(change.actor, "kubernetes-admin");
         assert_eq!(change.kind, Kind::Secret);
-        assert_eq!(change.raw_ref, "k8s:kind/Secret/shop/db/audit/4d2e");
+        assert_eq!(
+            change.raw_ref,
+            "k8s:kind/Secret/shop/db/audit/update/1798596847120000000/4d2e"
+        );
         assert_eq!(change.occurred_at.unix_timestamp(), 1_798_596_847);
         assert!(change.diff.is_none());
         let json = serde_json::to_string(&change).unwrap();
@@ -325,6 +424,59 @@ pub(crate) mod tests {
         ] {
             assert_eq!(read(event(&overrides), "kind"), None, "{overrides}");
         }
+    }
+
+    #[test]
+    fn dry_run_is_ignored() {
+        let uri =
+            "/apis/apps/v1/namespaces/shop/deployments/payments?dryRun=All&fieldManager=kubectl";
+        assert_eq!(read(event(&json!({"requestURI": uri})), "kind"), None);
+    }
+
+    #[test]
+    fn no_op_update_attributes_nothing() {
+        // Only the status was written after the request; the spec's last
+        // write is older, so version 812 belongs to an earlier change.
+        let no_op = event(&json!({"requestReceivedTimestamp": "2026-12-30T02:15:00Z"}));
+        assert_eq!(read(no_op, "kind"), None);
+    }
+
+    #[test]
+    fn same_audit_id_twice_gives_two_secret_changes() {
+        let secret = |at: &str| {
+            event(&json!({
+                "level": "Metadata",
+                "verb": "update",
+                "objectRef": {"resource": "secrets", "namespace": "shop", "name": "db"},
+                "responseObject": null,
+                "stageTimestamp": at
+            }))
+        };
+        let first = read(secret("2026-12-30T02:14:07.120000Z"), "kind");
+        let second = read(secret("2026-12-30T02:14:09.500000Z"), "kind");
+        let (Some(Found::Secret(first)), Some(Found::Secret(second))) = (first, second) else {
+            panic!("expected Secret changes")
+        };
+        assert_ne!(first.raw_ref, second.raw_ref);
+    }
+
+    #[test]
+    fn secret_collection_delete_is_reported() {
+        let deleted = event(&json!({
+            "level": "Metadata",
+            "verb": "deletecollection",
+            "objectRef": {"resource": "secrets", "namespace": "shop"},
+            "responseObject": null
+        }));
+        let Some(Found::Secret(change)) = read(deleted, "kind") else {
+            panic!("expected a Secret change")
+        };
+        assert_eq!(
+            change.summary,
+            "Secrets in namespace shop: deleted together"
+        );
+        assert_eq!(change.action, "delete");
+        assert!(change.target.name.is_none());
     }
 
     #[test]
