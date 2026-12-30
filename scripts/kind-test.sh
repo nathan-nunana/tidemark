@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs tidemark-agent against a kind cluster as its own ServiceAccount, with
-# the RBAC from deploy/kubernetes/agent.yaml, and checks that an image change
+# the RBAC from the agent's Helm chart, and checks that an image change
 # on a Deployment reaches the server within 30 seconds. The cluster posts its
 # audit log to the agent, so the test also checks that the change names who
 # made it and that a Secret change shows up without its value.
 #
-# Needs kind, kubectl, docker, cargo, curl, python3 and openssl. Set KEEP_CLUSTER=1 to
+# Needs kind, kubectl, helm, docker, cargo, curl, python3 and openssl. Set KEEP_CLUSTER=1 to
 # keep the cluster.
 set -euo pipefail
 
@@ -41,7 +41,7 @@ for c in json.load(sys.stdin)["changes"]:
   exit 1
 }
 
-for tool in kind kubectl docker cargo curl python3 openssl; do
+for tool in kind kubectl helm docker cargo curl python3 openssl; do
   command -v "$tool" >/dev/null || { echo "kind-test needs $tool on PATH" >&2; exit 1; }
 done
 
@@ -124,7 +124,10 @@ nodes:
 KIND
 kind create cluster --name "$name" --config "$work/kind.yaml" --wait 120s
 kubectl config use-context "kind-$name" >/dev/null
-kubectl apply -f deploy/kubernetes/agent.yaml
+kubectl create namespace tidemark
+helm template tidemark-agent deploy/helm/tidemark-agent --namespace tidemark \
+  --set cluster=kind,serverUrl=http://unused,ingestToken.existingSecret=unused,hmacKey.existingSecret=unused \
+  --show-only templates/rbac.yaml | kubectl apply -f -
 
 sa=system:serviceaccount:tidemark:tidemark-agent
 [[ $(kubectl auth can-i get secrets --as="$sa" --all-namespaces) == no ]] ||

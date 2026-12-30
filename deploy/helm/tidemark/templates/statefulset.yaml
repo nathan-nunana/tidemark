@@ -1,0 +1,138 @@
+{{- $oidc := .Values.oidc -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tidemark.name" . }}
+  labels:
+    {{- include "tidemark.labels" . | nindent 4 }}
+spec:
+  # SQLite has one writer, so there is one replica.
+  replicas: 1
+  serviceName: {{ include "tidemark.name" . }}
+  selector:
+    matchLabels:
+      {{- include "tidemark.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tidemark.labels" . | nindent 8 }}
+      annotations:
+        checksum/teams: {{ $oidc.teams | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "tidemark.name" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tidemark
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --listen={{ if $oidc.enabled }}0.0.0.0{{ else }}127.0.0.1{{ end }}:{{ .Values.service.port }}
+            - --intake-listen=0.0.0.0:{{ .Values.service.intakePort }}
+            - --database-url=sqlite:///data/tidemark.db?mode=rwc
+            - --retention-days={{ .Values.retentionDays }}
+            {{- with .Values.sourceRetention }}
+            - --source-retention={{ . }}
+            {{- end }}
+            {{- with .Values.cloudtrail.queueUrl }}
+            - --cloudtrail-queue-url={{ . }}
+            {{- end }}
+            {{- with .Values.cloudtrail.backfillRegions }}
+            - --cloudtrail-backfill-regions={{ join "," . }}
+            - --cloudtrail-backfill-days={{ $.Values.cloudtrail.backfillDays }}
+            {{- end }}
+            {{- if $oidc.enabled }}
+            - --oidc-issuer={{ required "oidc.issuer is required" $oidc.issuer }}
+            - --oidc-client-id={{ required "oidc.clientId is required" $oidc.clientId }}
+            - --public-url={{ required "oidc.publicUrl is required" $oidc.publicUrl }}
+            - --oidc-scopes={{ $oidc.scopes }}
+            - --teams-file=/etc/tidemark/teams.yaml
+            {{- end }}
+          env:
+            - name: TIDEMARK_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "ingestToken.existingSecret is required" .Values.ingestToken.existingSecret }}
+                  key: {{ .Values.ingestToken.key }}
+            {{- if $oidc.enabled }}
+            - name: TIDEMARK_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "oidc.existingSecret is required" $oidc.existingSecret }}
+                  key: {{ $oidc.key }}
+            {{- end }}
+            {{- with .Values.gitlab.existingSecret }}
+            - name: TIDEMARK_GITLAB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.gitlab.key }}
+            {{- end }}
+          ports:
+            - name: intake
+              containerPort: {{ .Values.service.intakePort }}
+            {{- if $oidc.enabled }}
+            - name: http
+              containerPort: {{ .Values.service.port }}
+            {{- end }}
+          # The read port may be loopback only, so probes use the intake port.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: intake
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: intake
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $oidc.enabled }}
+            - name: teams
+              mountPath: /etc/tidemark
+              readOnly: true
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- if $oidc.enabled }}
+      volumes:
+        - name: teams
+          configMap:
+            name: {{ include "tidemark.name" . }}-teams
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

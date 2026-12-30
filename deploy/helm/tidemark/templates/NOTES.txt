@@ -1,0 +1,16 @@
+Tidemark is starting. Agents send changes to:
+
+  http://{{ include "tidemark.name" . }}.{{ .Release.Namespace }}:{{ .Values.service.intakePort }}
+
+{{- if .Values.oidc.enabled }}
+
+Users sign in at {{ .Values.oidc.publicUrl }}. Point your ingress or load
+balancer at the Service's http port ({{ .Values.service.port }}).
+{{- else }}
+
+Sign-in is off, so the UI only answers inside the pod. Open it with:
+
+  kubectl -n {{ .Release.Namespace }} port-forward statefulset/{{ include "tidemark.name" . }} 7800:{{ .Values.service.port }}
+
+and browse to http://localhost:7800.
+{{- end }}
