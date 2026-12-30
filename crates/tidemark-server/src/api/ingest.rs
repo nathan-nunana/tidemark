@@ -34,7 +34,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     )
 }
 
-async fn require_ingest_token(
+pub(super) async fn require_ingest_token(
     State(state): State<AppState>,
     request: Request,
     next: Next,

@@ -71,16 +71,26 @@ async fn one(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no change with id {ulid}")))
 }
 
-fn to_query(params: ListParams, now: OffsetDateTime) -> Result<ChangeQuery, ApiError> {
-    let since =
-        parse_since(params.since.as_deref().unwrap_or(DEFAULT_SINCE), now).ok_or_else(|| {
-            ApiError::bad_request("since must be a duration such as 2h or an RFC 3339 time")
-        })?;
-    let until = match params.until.as_deref() {
+/// The `since` and `until` query parameters, defaulting to the last two
+/// hours.
+pub(super) fn window(
+    since: Option<&str>,
+    until: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<(OffsetDateTime, OffsetDateTime), ApiError> {
+    let since = parse_since(since.unwrap_or(DEFAULT_SINCE), now).ok_or_else(|| {
+        ApiError::bad_request("since must be a duration such as 2h or an RFC 3339 time")
+    })?;
+    let until = match until {
         None => now,
         Some(until) => OffsetDateTime::parse(until, &Rfc3339)
             .map_err(|_| ApiError::bad_request("until must be an RFC 3339 time"))?,
     };
+    Ok((since, until))
+}
+
+fn to_query(params: ListParams, now: OffsetDateTime) -> Result<ChangeQuery, ApiError> {
+    let (since, until) = window(params.since.as_deref(), params.until.as_deref(), now)?;
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(ApiError::bad_request(format!(

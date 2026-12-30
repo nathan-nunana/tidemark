@@ -1,5 +1,6 @@
 //! The `/v1` HTTP API. Errors are JSON: `{"error": "..."}`.
 
+mod agents;
 mod changes;
 mod demo;
 mod ingest;
@@ -18,6 +19,7 @@ use crate::app::AppState;
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
+        .merge(agents::routes(state))
         .merge(changes::routes())
         .merge(demo::routes())
 }
