@@ -1,9 +1,16 @@
-//! One watcher per type. The initial list records a baseline; after that, any
+//! One watcher per type. The first list records a baseline; after that, any
 //! difference in the compared part of an object becomes a change.
+//!
+//! Changes made while the agent couldn't see them are reported as found
+//! late. After a restart, the first list reports objects written since the
+//! server last heard from this agent, without a diff, because the old spec is
+//! gone. When a watch relists while the agent keeps running, the list is
+//! compared with what was known, so those changes keep their diffs.
 
 use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
 use futures_util::StreamExt;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::{
     Api, Client, ResourceExt,
     runtime::{WatchStreamExt, watcher},
@@ -26,19 +33,35 @@ const SERVICE_LABEL: &str = "app.kubernetes.io/name";
 pub struct Tracker<K> {
     cluster: Arc<str>,
     hasher: Hasher,
-    /// The compared part of each object, by namespace and name. `ConfigMap`
-    /// values are already hashed here.
-    known: HashMap<String, Value>,
-    /// The baseline being listed, until `InitDone` replaces `known` with it.
-    listing: Option<HashMap<String, Value>>,
+    /// When the server last heard from this agent before it started. Only
+    /// the first list uses it.
+    offline_since: Option<OffsetDateTime>,
+    /// Whether a list has finished, so later lists are relists.
+    listed: bool,
+    /// What is known of each object, by namespace and name.
+    known: HashMap<String, Known>,
+    /// The list in progress, until `InitDone` replaces `known` with it.
+    listing: Option<HashMap<String, Known>>,
     _kind: PhantomData<K>,
 }
 
+/// What the tracker keeps of an object: enough to compare it, and to report
+/// its deletion if a relist finds it gone.
+#[derive(Debug, Clone, PartialEq)]
+struct Known {
+    /// The compared part of the object. `ConfigMap` values are already hashed.
+    compared: Value,
+    service: Option<String>,
+    resource_version: Option<String>,
+}
+
 impl<K: Watched> Tracker<K> {
-    pub fn new(cluster: Arc<str>, hasher: Hasher) -> Self {
+    pub fn new(cluster: Arc<str>, hasher: Hasher, offline_since: Option<OffsetDateTime>) -> Self {
         Self {
             cluster,
             hasher,
+            offline_since,
+            listed: false,
             known: HashMap::new(),
             listing: None,
             _kind: PhantomData,
@@ -49,44 +72,125 @@ impl<K: Watched> Tracker<K> {
         &mut self,
         event: watcher::Event<K>,
         now: OffsetDateTime,
-    ) -> Option<IncomingChange> {
+    ) -> Vec<IncomingChange> {
         match event {
             watcher::Event::Init => {
                 self.listing = Some(HashMap::new());
-                None
+                Vec::new()
             }
             watcher::Event::InitApply(object) => {
-                let compared = object.compared(&self.hasher);
+                let known = self.known_of(&object);
+                let found = if self.listed {
+                    self.found_on_relist(&object, &known, now)
+                } else {
+                    self.found_on_first_list(&object)
+                };
                 self.listing
                     .get_or_insert_with(HashMap::new)
-                    .insert(key(&object), compared);
-                None
+                    .insert(key(&object), known);
+                found.into_iter().collect()
             }
             watcher::Event::InitDone => {
-                // A relist after an outage replaces the baseline without
-                // reporting what changed meanwhile; marking those changes as
-                // found late is the next part of this work.
-                if let Some(listed) = self.listing.take() {
-                    self.known = listed;
+                let listed = self.listing.take().unwrap_or_default();
+                let mut found = Vec::new();
+                if self.listed {
+                    for (key, gone) in &self.known {
+                        if !listed.contains_key(key) {
+                            found.push(self.found_deleted(key, gone, now));
+                        }
+                    }
                 }
-                None
+                self.known = listed;
+                self.listed = true;
+                found
             }
             watcher::Event::Apply(object) => {
-                let compared = object.compared(&self.hasher);
-                match self.known.insert(key(&object), compared.clone()) {
-                    None => Some(self.change(&object, "create", None, now)),
-                    Some(old) if old == compared => None,
+                let known = self.known_of(&object);
+                let compared = known.compared.clone();
+                match self.known.insert(key(&object), known) {
+                    None => vec![self.change(&object, "create", None, now)],
+                    Some(old) if old.compared == compared => Vec::new(),
                     Some(old) => {
-                        let patch = diff::patch(&old, &compared);
-                        Some(self.change(&object, "update", Some(patch), now))
+                        let patch = diff::patch(&old.compared, &compared);
+                        vec![self.change(&object, "update", Some(patch), now)]
                     }
                 }
             }
             watcher::Event::Delete(object) => {
                 self.known.remove(&key(&object));
-                Some(self.change(&object, "delete", None, now))
+                vec![self.change(&object, "delete", None, now)]
             }
         }
+    }
+
+    fn known_of(&self, object: &K) -> Known {
+        Known {
+            compared: object.compared(&self.hasher),
+            service: object.labels().get(SERVICE_LABEL).cloned(),
+            resource_version: object.resource_version(),
+        }
+    }
+
+    /// After a restart, an object written since the agent was last heard
+    /// from. The old spec is gone, so there's no diff. An object with no
+    /// write time is left out rather than guessed at.
+    fn found_on_first_list(&self, object: &K) -> Option<IncomingChange> {
+        let since = self.offline_since?;
+        let written = last_write(object).filter(|t| *t > since)?;
+        let created = object
+            .meta()
+            .creation_timestamp
+            .as_ref()
+            .and_then(to_offset)
+            .is_some_and(|t| t > since);
+        let (action, what) = if created {
+            ("create", "created while the agent was offline")
+        } else {
+            ("update", "changed while the agent was offline")
+        };
+        let mut change = self.change(object, action, None, written);
+        change.summary = format!("{} {}: {what}", K::kind(&()), qualified(object));
+        change.occurred_at = written;
+        change.found_late = true;
+        Some(change)
+    }
+
+    /// On a relist, an object that differs from what was known before the
+    /// watch dropped.
+    fn found_on_relist(
+        &self,
+        object: &K,
+        known: &Known,
+        now: OffsetDateTime,
+    ) -> Option<IncomingChange> {
+        let mut change = match self.known.get(&key(object)) {
+            None => self.change(object, "create", None, now),
+            Some(old) if old.compared == known.compared => return None,
+            Some(old) => {
+                let patch = diff::patch(&old.compared, &known.compared);
+                self.change(object, "update", Some(patch), now)
+            }
+        };
+        change.found_late = true;
+        Some(change)
+    }
+
+    /// On a relist, an object that was known but is no longer listed. Its
+    /// deletion time is gone, so it's dated when the list finished.
+    fn found_deleted(&self, key: &str, gone: &Known, now: OffsetDateTime) -> IncomingChange {
+        let mut object = K::default();
+        let (namespace, name) = key.split_once('/').unwrap_or(("", key));
+        let meta = object.meta_mut();
+        meta.namespace = Some(namespace.to_owned()).filter(|ns| !ns.is_empty());
+        meta.name = Some(name.to_owned());
+        meta.resource_version.clone_from(&gone.resource_version);
+        meta.labels = gone
+            .service
+            .clone()
+            .map(|service| [(SERVICE_LABEL.to_owned(), service)].into());
+        let mut change = self.change(&object, "delete", None, now);
+        change.found_late = true;
+        change
     }
 
     fn change(
@@ -102,9 +206,7 @@ impl<K: Watched> Tracker<K> {
         let name = object.name_any();
         let namespace = object.namespace();
         let resource_type = K::kind(&()).into_owned();
-        let qualified = namespace
-            .as_ref()
-            .map_or_else(|| name.clone(), |ns| format!("{ns}/{name}"));
+        let qualified = qualified(object);
         let diff = patch.map(K::stored_diff);
         let what = match (action, &diff) {
             ("update", Some(diff)) => summarise(diff),
@@ -141,6 +243,13 @@ impl<K: Watched> Tracker<K> {
     }
 }
 
+fn qualified<K: Watched>(object: &K) -> String {
+    let name = object.name_any();
+    object
+        .namespace()
+        .map_or_else(|| name.clone(), |ns| format!("{ns}/{name}"))
+}
+
 fn key<K: Watched>(object: &K) -> String {
     format!(
         "{}/{}",
@@ -150,21 +259,35 @@ fn key<K: Watched>(object: &K) -> String {
 }
 
 /// When the change happened: the deletion time for a delete, otherwise the
-/// latest managed-field update, which the API server stamps on each write.
+/// object's last write.
 fn occurred_at<K: Watched>(object: &K, action: &str, now: OffsetDateTime) -> OffsetDateTime {
-    let meta = object.meta();
     let stamped = if action == "delete" {
-        meta.deletion_timestamp.as_ref().map(|t| t.0)
+        object
+            .meta()
+            .deletion_timestamp
+            .as_ref()
+            .and_then(to_offset)
     } else {
-        meta.managed_fields
-            .iter()
-            .flatten()
-            .filter_map(|field| field.time.as_ref().map(|t| t.0))
-            .max()
+        last_write(object)
     };
-    stamped
-        .and_then(|t| OffsetDateTime::from_unix_timestamp(t.as_second()).ok())
-        .unwrap_or(now)
+    stamped.unwrap_or(now)
+}
+
+/// The latest managed-field update outside the status subresource. The API
+/// server stamps one on each write, and controllers write status constantly.
+fn last_write<K: Watched>(object: &K) -> Option<OffsetDateTime> {
+    object
+        .meta()
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|field| field.subresource.as_deref() != Some("status"))
+        .filter_map(|field| field.time.as_ref().and_then(to_offset))
+        .max()
+}
+
+fn to_offset(t: &Time) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(t.0.as_second()).ok()
 }
 
 /// How risky a kind of change is, by rule.
@@ -181,8 +304,14 @@ fn risk(kind: Kind) -> Risk {
 
 /// Watches every object of one type and queues its changes until the
 /// process stops. The watcher relists after errors with its own backoff.
-pub async fn run<K: Watched>(client: Client, cluster: Arc<str>, hasher: Hasher, buffer: Buffer) {
-    let mut tracker = Tracker::<K>::new(cluster, hasher);
+pub async fn run<K: Watched>(
+    client: Client,
+    cluster: Arc<str>,
+    hasher: Hasher,
+    offline_since: Option<OffsetDateTime>,
+    buffer: Buffer,
+) {
+    let mut tracker = Tracker::<K>::new(cluster, hasher, offline_since);
     let kind = K::kind(&()).into_owned();
     let mut events = watcher(Api::<K>::all(client), watcher::Config::default())
         .default_backoff()
@@ -193,7 +322,7 @@ pub async fn run<K: Watched>(client: Client, cluster: Arc<str>, hasher: Hasher, 
                 if matches!(event, watcher::Event::InitDone) {
                     tracing::info!(kind, "listed");
                 }
-                if let Some(change) = tracker.on_event(event, OffsetDateTime::now_utc()) {
+                for change in tracker.on_event(event, OffsetDateTime::now_utc()) {
                     tracing::debug!(kind, summary = change.summary, "change");
                     buffer.push(change);
                 }
@@ -229,13 +358,137 @@ mod tests {
     }
 
     fn listed(objects: Vec<Deployment>) -> Tracker<Deployment> {
-        let mut tracker = Tracker::new("kind".into(), hasher());
-        assert!(tracker.on_event(Event::Init, NOW).is_none());
-        for object in objects {
-            assert!(tracker.on_event(Event::InitApply(object), NOW).is_none());
-        }
-        assert!(tracker.on_event(Event::InitDone, NOW).is_none());
+        let mut tracker = Tracker::new("kind".into(), hasher(), None);
+        assert!(list(&mut tracker, objects).is_empty());
         tracker
+    }
+
+    /// Runs one full list through the tracker and returns what it reported.
+    fn list(tracker: &mut Tracker<Deployment>, objects: Vec<Deployment>) -> Vec<IncomingChange> {
+        let mut found = tracker.on_event(Event::Init, NOW);
+        for object in objects {
+            found.extend(tracker.on_event(Event::InitApply(object), NOW));
+        }
+        found.extend(tracker.on_event(Event::InitDone, NOW));
+        found
+    }
+
+    fn written_at(mut d: Deployment, created: &str, written: &str) -> Deployment {
+        d.metadata.creation_timestamp = Some(Time(created.parse().unwrap()));
+        d.metadata.managed_fields = Some(vec![
+            ManagedFieldsEntry {
+                time: Some(Time(written.parse().unwrap())),
+                ..ManagedFieldsEntry::default()
+            },
+            // Status writes are not changes, however recent.
+            ManagedFieldsEntry {
+                time: Some(Time("2026-12-30T01:59:59Z".parse().unwrap())),
+                subresource: Some("status".into()),
+                ..ManagedFieldsEntry::default()
+            },
+        ]);
+        d
+    }
+
+    #[test]
+    fn first_list_reports_objects_written_since_last_heartbeat() {
+        let offline_since = datetime!(2026-12-30 01:40 UTC);
+        let mut tracker = Tracker::new("kind".into(), hasher(), Some(offline_since));
+        let untouched = written_at(
+            named(deployment("payments:1.42", 3), "1"),
+            "2026-12-01T00:00:00Z",
+            "2026-12-29T00:00:00Z",
+        );
+        let mut changed = written_at(
+            named(deployment("cart:2.0", 3), "2"),
+            "2026-12-01T00:00:00Z",
+            "2026-12-30T01:45:00Z",
+        );
+        changed.metadata.name = Some("cart".into());
+        let mut created = written_at(
+            named(deployment("search:1.0", 1), "3"),
+            "2026-12-30T01:50:00Z",
+            "2026-12-30T01:50:00Z",
+        );
+        created.metadata.name = Some("search".into());
+
+        let found = list(&mut tracker, vec![untouched, changed, created]);
+
+        let summaries: Vec<_> = found.iter().map(|c| c.summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            [
+                "Deployment shop/cart: changed while the agent was offline",
+                "Deployment shop/search: created while the agent was offline",
+            ]
+        );
+        assert!(found.iter().all(|c| c.found_late && c.diff.is_none()));
+        assert_eq!(found[0].action, "update");
+        assert_eq!(found[0].occurred_at, datetime!(2026-12-30 01:45 UTC));
+        assert_eq!(found[1].action, "create");
+        // The same object at the same version as before has the same raw_ref,
+        // so a change already sent before the restart is stored once.
+        assert_eq!(found[0].raw_ref, "k8s:kind/Deployment/shop/cart/2");
+    }
+
+    #[test]
+    fn first_list_without_previous_heartbeat_is_silent() {
+        let mut tracker = Tracker::new("kind".into(), hasher(), None);
+        let recent = written_at(
+            named(deployment("payments:1.42", 3), "1"),
+            "2026-12-30T01:50:00Z",
+            "2026-12-30T01:50:00Z",
+        );
+        assert!(list(&mut tracker, vec![recent]).is_empty());
+    }
+
+    #[test]
+    fn relist_reports_differences_as_found_late() {
+        let mut cart = named(deployment("cart:1.0", 2), "1");
+        cart.metadata.name = Some("cart".into());
+        let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1"), cart]);
+
+        let mut search = named(deployment("search:1.0", 1), "9");
+        search.metadata.name = Some("search".into());
+        let found = list(
+            &mut tracker,
+            vec![named(deployment("payments:1.43", 3), "7"), search],
+        );
+
+        let mut summaries: Vec<_> = found
+            .iter()
+            .map(|c| (c.action.as_str(), c.summary.as_str()))
+            .collect();
+        summaries.sort_unstable();
+        assert_eq!(
+            summaries,
+            [
+                ("create", "Deployment shop/search: created"),
+                ("delete", "Deployment shop/cart: deleted"),
+                (
+                    "update",
+                    "Deployment shop/payments: image payments:1.42 → payments:1.43"
+                ),
+            ]
+        );
+        assert!(found.iter().all(|c| c.found_late));
+        let update = found.iter().find(|c| c.action == "update").unwrap();
+        assert!(update.diff.is_some());
+        let delete = found.iter().find(|c| c.action == "delete").unwrap();
+        assert_eq!(delete.occurred_at, NOW);
+        assert_eq!(delete.service.as_deref(), Some("payments"));
+        assert_eq!(delete.raw_ref, "k8s:kind/Deployment/shop/cart/1/deleted");
+
+        // The next list finds nothing new.
+        let mut search = named(deployment("search:1.0", 1), "9");
+        search.metadata.name = Some("search".into());
+        assert!(
+            list(
+                &mut tracker,
+                vec![named(deployment("payments:1.43", 3), "7"), search]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -248,7 +501,7 @@ mod tests {
                     Event::Apply(named(deployment("payments:1.42", 3), "2")),
                     NOW
                 )
-                .is_none()
+                .is_empty()
         );
     }
 
@@ -260,7 +513,7 @@ mod tests {
             ready_replicas: Some(1),
             ..Default::default()
         });
-        assert!(tracker.on_event(Event::Apply(updated), NOW).is_none());
+        assert!(tracker.on_event(Event::Apply(updated), NOW).is_empty());
     }
 
     #[test]
@@ -271,6 +524,7 @@ mod tests {
                 Event::Apply(named(deployment("payments:1.43", 3), "2")),
                 NOW,
             )
+            .pop()
             .unwrap();
         assert_eq!(change.kind, Kind::Deploy);
         assert_eq!(change.action, "update");
@@ -293,6 +547,7 @@ mod tests {
                 Event::Delete(named(deployment("payments:1.42", 3), "2")),
                 NOW,
             )
+            .pop()
             .unwrap();
         assert_eq!(change.action, "delete");
         assert_eq!(change.summary, "Deployment shop/payments: deleted");
@@ -310,20 +565,20 @@ mod tests {
         };
         updated.metadata.managed_fields =
             Some(vec![at("2026-12-30T01:50:00Z"), at("2026-12-30T01:58:30Z")]);
-        let change = tracker.on_event(Event::Apply(updated), NOW).unwrap();
+        let change = tracker.on_event(Event::Apply(updated), NOW).pop().unwrap();
         assert_eq!(change.occurred_at, datetime!(2026-12-30 01:58:30 UTC));
     }
 
     #[test]
     fn configmap_change_carries_no_values() {
-        let mut tracker = Tracker::<ConfigMap>::new("kind".into(), hasher());
+        let mut tracker = Tracker::<ConfigMap>::new("kind".into(), hasher(), None);
         let mut old = configmap(&[("password", "hunter2hunter2")]);
         old.metadata.name = Some("app".into());
         tracker.on_event(Event::InitApply(old), NOW);
         tracker.on_event(Event::InitDone, NOW);
         let mut new = configmap(&[("password", "correct-horse")]);
         new.metadata.name = Some("app".into());
-        let change = tracker.on_event(Event::Apply(new), NOW).unwrap();
+        let change = tracker.on_event(Event::Apply(new), NOW).pop().unwrap();
         let json = serde_json::to_string(&change).unwrap();
         assert!(
             !json.contains("hunter2") && !json.contains("correct-horse"),
