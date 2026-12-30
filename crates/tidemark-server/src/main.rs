@@ -89,7 +89,8 @@ async fn main() -> anyhow::Result<()> {
                 "could not open the database at {database_url}; check --database-url or TIDEMARK_DATABASE_URL"
             )
         })?;
-    let state = app::AppState::new(store.clone(), args.ingest_token);
+    let mut state = app::AppState::new(store.clone(), args.ingest_token);
+    state.demo = args.demo;
     if args.demo {
         let loaded = demo::load(&store, &state.redactor, time::OffsetDateTime::now_utc()).await?;
         tracing::info!(
