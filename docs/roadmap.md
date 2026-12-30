@@ -14,7 +14,7 @@ Each phase ends at a gate from the design doc. The next phase starts only once i
 
 **Late data and gaps are part of the model from the first commit.** `observed_at` is stored next to `occurred_at`, timelines sort by `occurred_at`, and anything that arrives late is labelled. Correlation in v0.2 depends on this being right everywhere.
 
-**Security ships inside v0.1, not after it.** The server binds to `127.0.0.1` and has no read authentication until the security slice lands. No v0.1 release goes out before that slice is done.
+**Security ships inside v0.1, not after it.** Without OIDC set up, the server binds to `127.0.0.1` and reads need no sign-in. No v0.1 release goes out before the security slice is done.
 
 **Testing:**
 
@@ -55,6 +55,8 @@ Slice 3 ships in three parts. The first has the agent crate, its watches and dif
 Slice 4 ships in two parts. The first lets a change carry several revisions and merges change sets that a change bridges. The second adds GitLab webhooks on a webhook-only listener, the `Collector` trait with GitLab as its first collector, and the rollout's link to its commit: a `tidemark.dev/revision` annotation or an image tag that is a full commit SHA.
 
 Slice 5 ships in two parts, and both are built. The first has the server's SQS reader, the mapping of write calls to kinds, and a Terraform module for one account across regions. The second adds the `LookupEvents` backfill at setup. Many accounts arrive with packaging.
+
+Slice 6 ships in two parts. The first has OIDC sign-in, team scopes from a teams file, the read audit log, and the end of the loopback-only rule when sign-in is set up. The second adds per-source retention and the Sources screen.
 
 **Gate:** 3 teams keep v0.1 running for a month.
 

@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
     middleware,
@@ -15,17 +15,24 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use ulid::Ulid;
 
 use super::ApiError;
-use crate::{app::AppState, store::ChangeQuery};
+use crate::{
+    app::AppState,
+    auth::{self, Reader},
+    store::ChangeQuery,
+};
 
 const DEFAULT_SINCE: &str = "2h";
 const DEFAULT_LIMIT: u32 = 200;
 const MAX_LIMIT: u32 = 1000;
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/changes", get(list))
         .route("/v1/changes/{id}", get(one))
-        .route_layer(middleware::from_fn(super::loopback_host_only))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_reader,
+        ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,24 +56,28 @@ struct ChangeList {
 
 async fn list(
     State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<ChangeList>, ApiError> {
     let Query(params) = params.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     let query = to_query(params, OffsetDateTime::now_utc())?;
-    let changes = state.store.changes(&query).await?;
+    let changes = state.store.changes(&query, reader.scope()).await?;
     Ok(Json(ChangeList { changes }))
 }
 
 async fn one(
     State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
     Path(id): Path<String>,
 ) -> Result<Json<ChangeEvent>, ApiError> {
     let ulid = Ulid::from_str(&id)
         .map_err(|_| ApiError::bad_request(format!("{id} is not a valid change id")))?;
+    // A change outside the reader's teams looks the same as no change.
     state
         .store
         .change(ulid)
         .await?
+        .filter(|change| reader.scope().allows(change))
         .map(Json)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no change with id {ulid}")))
 }
@@ -270,7 +281,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
             body["error"],
-            "reads are only served to localhost until the read API has authentication"
+            "reads are only served to localhost unless sign-in is set up"
         );
     }
 

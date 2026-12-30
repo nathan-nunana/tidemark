@@ -4,7 +4,7 @@ use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
-use crate::{api, demo::Replay, store::Store, ui};
+use crate::{api, auth, demo::Replay, store::Store, ui};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -16,6 +16,8 @@ pub struct AppState {
     pub gitlab_secret: Option<Arc<str>>,
     /// The built-in demo incident's replay, when the server runs `--demo`.
     pub demo: Option<Arc<Replay>>,
+    /// Sign-in. Without it, reads are served to loopback only.
+    pub oidc: Option<Arc<auth::Oidc>>,
 }
 
 impl AppState {
@@ -29,6 +31,7 @@ impl AppState {
                 .map(Into::into),
             gitlab_secret: None,
             demo: None,
+            oidc: None,
         }
     }
 }
@@ -44,6 +47,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(api::routes(&state))
+        .merge(auth::routes())
         .fallback(get(ui::serve))
         .with_state(state)
 }

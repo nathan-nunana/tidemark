@@ -32,6 +32,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - CloudTrail write calls read from an SQS queue (`--cloudtrail-queue-url`), each with a kind from its service and the caller's ARN as actor.
 - Terraform module for the CloudTrail queue, its EventBridge rule and forwarding from other regions.
 - `--cloudtrail-backfill-regions` loads up to 90 days of CloudTrail write calls from the event history at startup, once per region.
+- OIDC sign-in (`--oidc-issuer`, `--oidc-client-id`, `--oidc-client-secret`, `--public-url`). With it, the server may listen beyond loopback and every read needs a session.
+- Team scopes from a teams file (`--teams-file`): each user sees only the clusters, namespaces, AWS accounts and GitLab paths their OIDC groups cover.
+- The read audit log records every signed-in API request. Admins read it at `GET /v1/audit`.
+- `GET /v1/me`, and the signed-in user's name and a sign-out button in the UI.
 
 ### Fixed
 

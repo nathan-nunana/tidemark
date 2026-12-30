@@ -46,13 +46,30 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
-| `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, until the read API has authentication |
+| `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
+
+## Sign-in and teams
+
+Without sign-in, anyone who can reach the server reads every change, so it only listens on loopback. To serve a team, register Tidemark with your OIDC provider, with `<public-url>auth/callback` as the redirect URI, and set all of these:
+
+| Flag | Environment variable | What it is |
+| --- | --- | --- |
+| `--oidc-issuer` | `TIDEMARK_OIDC_ISSUER` | The provider's issuer URL, which serves `/.well-known/openid-configuration` |
+| `--oidc-client-id` | `TIDEMARK_OIDC_CLIENT_ID` | The client ID |
+| `--oidc-client-secret` | `TIDEMARK_OIDC_CLIENT_SECRET` | The client secret |
+| `--public-url` | `TIDEMARK_PUBLIC_URL` | Where users reach Tidemark, ending in `/`, such as `https://tidemark.example.com/`. HTTPS unless it's a loopback address |
+| `--teams-file` | `TIDEMARK_TEAMS_FILE` | Which groups read which clusters, namespaces, AWS accounts and GitLab paths. See `deploy/teams.example.yaml` |
+| `--oidc-scopes` | `TIDEMARK_OIDC_SCOPES` | `openid,email,profile`. Okta and Dex only send groups when you add `groups` |
+
+Then `--listen` may be any address, and every page and read needs a sign-in. Sessions last 12 hours. Each user sees the changes their teams cover, and someone in no team sees nothing. Groups come from the ID token's `groups` claim, or from userinfo when the token has none. The teams file is read at startup, so restart the server after changing it.
+
+Every signed-in request under `/v1` is written to the read audit log with the user, path and status. Admins read it at `GET /v1/audit`. It expires with `--retention-days`. `--demo` can't be combined with sign-in.
 
 ## Kubernetes agent
 

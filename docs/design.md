@@ -252,6 +252,9 @@ Tidemark sees who changed what across prod, so it must be safer to run than to s
 - **Tokens are masked before storage** in env values, diffs and Terraform output. Pattern matching can miss some, so teams can add their own rules.
 - **No write access to what it watches.** The install checks for broader permissions and warns.
 - **SSO, team scopes and an audit log from v0.1.** Teams run the first release against real systems, so these can’t wait. They are free, not an enterprise tier.
+  - Sign-in is OIDC with PKCE. Sessions last 12 hours, and only a hash of each session token is stored. Without OIDC settings the server serves loopback only.
+  - A teams file maps OIDC groups to clusters (whole, or some namespaces), AWS accounts and GitLab paths. A user sees a change when one of their teams covers it. Someone in no team sees nothing, and admin groups see everything. A team limited to namespaces doesn’t see cluster-wide objects such as Nodes.
+  - Every signed-in API request is recorded with who, what and the answer, and admins can read that log.
 - **Data stays in your infrastructure.** Usage telemetry is off by default.
 
 ## Landscape and differentiation

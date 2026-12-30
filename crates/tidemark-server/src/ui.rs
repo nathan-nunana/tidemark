@@ -4,12 +4,13 @@
 
 use axum::{
     body::Body,
-    http::{StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    extract::State,
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Redirect, Response},
 };
 use rust_embed::RustEmbed;
 
-use crate::api::ApiError;
+use crate::{api::ApiError, app::AppState, auth};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
@@ -21,7 +22,7 @@ const NOT_BUILT: &str = "The web UI is not built into this binary. Run `just bui
                          then start the server again.\n";
 
 /// Answers any GET the API routes don't claim.
-pub async fn serve(uri: Uri) -> Response {
+pub async fn serve(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path == "v1" || path.starts_with("v1/") {
         return ApiError::new(
@@ -33,6 +34,14 @@ pub async fn serve(uri: Uri) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     if path.split('/').any(|part| part == "..") {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    // Hashed assets hold no data; pages send signed-out users to sign in.
+    if !path.starts_with("assets/") {
+        match auth::signed_in(&state, &headers).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Redirect::to("/auth/login").into_response(),
+            Err(err) => return ApiError::from(err).into_response(),
+        }
     }
 
     match Assets::get(path) {

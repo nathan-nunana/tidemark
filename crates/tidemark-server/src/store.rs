@@ -15,6 +15,8 @@ use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
 use time::OffsetDateTime;
 use ulid::Ulid;
 
+use crate::teams::{Grants, Scope};
+
 const MAX_SUMMARY_BYTES: usize = 4096;
 const MAX_REVISIONS: usize = 8;
 
@@ -62,6 +64,35 @@ pub struct ChangeQuery {
 pub struct IngestOutcome {
     pub accepted: usize,
     pub duplicates: usize,
+}
+
+/// A sign-in that is waiting for the identity provider's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub state: String,
+    pub nonce: String,
+    pub pkce_verifier: String,
+}
+
+/// A signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The identity provider's stable id for the user.
+    pub subject: String,
+    /// What the audit log and the UI call the user: an email address when
+    /// the provider gives one.
+    pub name: String,
+    pub groups: Vec<String>,
+}
+
+/// One signed-in request, as the read audit log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Read {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub reader: String,
+    pub path: String,
+    pub status: u16,
 }
 
 /// Who made a change, read from an audit log after the change was sent.
@@ -163,10 +194,19 @@ impl Store {
 
     /// Changes in the window, newest first by when they happened, not by
     /// when Tidemark heard about them.
-    pub async fn changes(&self, q: &ChangeQuery) -> anyhow::Result<Vec<ChangeEvent>> {
+    /// Only changes inside `scope` are returned.
+    pub async fn changes(
+        &self,
+        q: &ChangeQuery,
+        scope: &Scope,
+    ) -> anyhow::Result<Vec<ChangeEvent>> {
         let mut sql =
             QueryBuilder::<Sqlite>::new("SELECT * FROM change_events WHERE occurred_at >= ");
         sql.push_bind(unix_millis(q.since));
+        if let Scope::Limited(grants) = scope {
+            sql.push(" AND ");
+            push_grants(&mut sql, grants);
+        }
         sql.push(" AND occurred_at < ");
         sql.push_bind(unix_millis(q.until));
         let filters = [
@@ -217,6 +257,10 @@ impl Store {
         let cutoff = unix_millis(cutoff);
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM change_events WHERE occurred_at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM read_audit WHERE at < ?")
             .bind(cutoff)
             .execute(&mut *tx)
             .await?;
@@ -296,6 +340,149 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Remembers a sign-in until the identity provider sends the user back.
+    pub async fn start_login(&self, login: &Login, now: OffsetDateTime) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO logins (state, nonce, pkce_verifier, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&login.state)
+        .bind(&login.nonce)
+        .bind(&login.pkce_verifier)
+        .bind(unix_millis(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Takes the sign-in that `state` names, if it started after `started_after`.
+    /// It can only be taken once.
+    pub async fn take_login(
+        &self,
+        state: &str,
+        started_after: OffsetDateTime,
+    ) -> anyhow::Result<Option<Login>> {
+        let row: Option<(String, String, i64)> = sqlx::query_as(
+            "DELETE FROM logins WHERE state = ? RETURNING nonce, pkce_verifier, created_at",
+        )
+        .bind(state)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .filter(|(_, _, created_at)| *created_at > unix_millis(started_after))
+            .map(|(nonce, pkce_verifier, _)| Login {
+                state: state.to_owned(),
+                nonce,
+                pkce_verifier,
+            }))
+    }
+
+    pub async fn create_session(
+        &self,
+        token_hash: &str,
+        session: &Session,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, subject, name, groups, expires_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(&session.subject)
+        .bind(&session.name)
+        .bind(serde_json::to_string(&session.groups)?)
+        .bind(unix_millis(expires_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The session `token_hash` names, unless it has expired.
+    pub async fn session(
+        &self,
+        token_hash: &str,
+        now: OffsetDateTime,
+    ) -> anyhow::Result<Option<Session>> {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT subject, name, groups FROM sessions WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(unix_millis(now))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(subject, name, groups)| {
+            Ok(Session {
+                subject,
+                name,
+                groups: serde_json::from_str(&groups).context("stored groups are not JSON")?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Deletes expired sessions and sign-ins that started before `logins_before`.
+    pub async fn expire_sign_ins(
+        &self,
+        now: OffsetDateTime,
+        logins_before: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+            .bind(unix_millis(now))
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM logins WHERE created_at <= ?")
+            .bind(unix_millis(logins_before))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record_read(&self, read: &Read) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO read_audit (at, reader, path, status) VALUES (?, ?, ?, ?)")
+            .bind(unix_millis(read.at))
+            .bind(&read.reader)
+            .bind(&read.path)
+            .bind(i64::from(read.status))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Recorded reads in the window, newest first.
+    pub async fn reads(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Read>> {
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT at, reader, path, status FROM read_audit \
+             WHERE at >= ? AND at < ? ORDER BY at DESC LIMIT ?",
+        )
+        .bind(unix_millis(since))
+        .bind(unix_millis(until))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(at, reader, path, status)| {
+                Ok(Read {
+                    at: from_unix_millis(at)?,
+                    reader,
+                    path,
+                    status: u16::try_from(status).context("stored status is out of range")?,
+                })
+            })
+            .collect()
     }
 
     /// How far history for `scope` has been loaded, if a backfill finished.
@@ -592,6 +779,47 @@ async fn insert(
 }
 
 /// The serde name of a unit enum variant, such as `cloudtrail`.
+/// The SQL form of `Scope::allows`: a change is visible when any grant
+/// covers it, and nothing is when there are no grants.
+fn push_grants(sql: &mut QueryBuilder<Sqlite>, grants: &Grants) {
+    sql.push("(1 = 0");
+    for (cluster, namespaces) in &grants.clusters {
+        sql.push(" OR (cluster = ");
+        sql.push_bind(cluster.clone());
+        if let Some(namespaces) = namespaces {
+            sql.push(" AND namespace IN (");
+            let mut list = sql.separated(", ");
+            for namespace in namespaces {
+                list.push_bind(namespace.clone());
+            }
+            sql.push(")");
+        }
+        sql.push(")");
+    }
+    if !grants.aws_accounts.is_empty() {
+        sql.push(" OR aws_account IN (");
+        let mut list = sql.separated(", ");
+        for account in &grants.aws_accounts {
+            list.push_bind(account.clone());
+        }
+        sql.push(")");
+    }
+    for path in &grants.gitlab {
+        // A path covers itself and what is under it, as `teams::covers` says.
+        let under = format!("{path}/");
+        sql.push(" OR (source = ");
+        sql.push_bind(wire_name(&Source::Gitlab));
+        sql.push(" AND (name = ");
+        sql.push_bind(path.clone());
+        sql.push(" OR substr(name, 1, ");
+        sql.push_bind(i64::try_from(under.chars().count()).unwrap_or(i64::MAX));
+        sql.push(") = ");
+        sql.push_bind(under);
+        sql.push("))");
+    }
+    sql.push(")");
+}
+
 fn wire_name<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(name)) => name,
@@ -1034,7 +1262,7 @@ pub(crate) mod tests {
         ];
         for (query, expected) in cases {
             assert_eq!(
-                refs(store.changes(&query).await.unwrap()),
+                refs(store.changes(&query, &Scope::All).await.unwrap()),
                 [expected],
                 "{query:?}"
             );
@@ -1043,12 +1271,18 @@ pub(crate) mod tests {
             source: Some(Source::Gitlab),
             ..q.clone()
         };
-        assert_eq!(refs(store.changes(&by_source).await.unwrap()), ["actor"]);
+        assert_eq!(
+            refs(store.changes(&by_source, &Scope::All).await.unwrap()),
+            ["actor"]
+        );
         let by_cluster = ChangeQuery {
             cluster: Some("prod-eu-1".into()),
             ..q
         };
-        assert_eq!(store.changes(&by_cluster).await.unwrap().len(), 6);
+        assert_eq!(
+            store.changes(&by_cluster, &Scope::All).await.unwrap().len(),
+            6
+        );
     }
 
     #[tokio::test]
@@ -1074,7 +1308,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let refs: Vec<_> = store
-            .changes(&window())
+            .changes(&window(), &Scope::All)
             .await
             .unwrap()
             .into_iter()
@@ -1103,7 +1337,7 @@ pub(crate) mod tests {
             ..window()
         };
         let refs: Vec<_> = store
-            .changes(&until_c)
+            .changes(&until_c, &Scope::All)
             .await
             .unwrap()
             .into_iter()
@@ -1116,7 +1350,7 @@ pub(crate) mod tests {
             ..window()
         };
         let refs: Vec<_> = store
-            .changes(&newest_two)
+            .changes(&newest_two, &Scope::All)
             .await
             .unwrap()
             .into_iter()
@@ -1138,7 +1372,11 @@ pub(crate) mod tests {
         full.links = vec!["https://console.aws.amazon.com/cloudtrail".into()];
         store.ingest(vec![full.clone()], NOW).await.unwrap();
 
-        let stored = store.changes(&window()).await.unwrap().remove(0);
+        let stored = store
+            .changes(&window(), &Scope::All)
+            .await
+            .unwrap()
+            .remove(0);
         let expected = ChangeEvent::from_incoming(full, stored.id, NOW, stored.change_set_id);
         assert_eq!(stored, expected);
         assert_eq!(store.change(stored.id).await.unwrap(), Some(expected));
@@ -1166,7 +1404,7 @@ pub(crate) mod tests {
 
         assert_eq!(deleted, 1);
         let refs: Vec<_> = store
-            .changes(&window())
+            .changes(&window(), &Scope::All)
             .await
             .unwrap()
             .into_iter()

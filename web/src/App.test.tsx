@@ -38,6 +38,38 @@ describe('App', () => {
     expect(screen.getByRole('button', { name: 'Sources' })).toHaveAttribute('aria-current', 'page');
   });
 
+  function stubMe(me: object) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url === '/v1/me' ? Response.json(me) : Response.json({ status: 'ok', version: '0.0.0' }),
+        ),
+      ),
+    );
+  }
+
+  it('names the signed-in user and offers to sign out', async () => {
+    stubMe({ signed_in: true, name: 'ana@example.com', admin: false, teams: ['payments'] });
+    render(<App />);
+    expect(await screen.findByText('ana@example.com')).toBeInTheDocument();
+    const signOut = screen.getByRole('button', { name: 'Sign out' });
+    expect(signOut.closest('form')).toHaveAttribute('action', '/auth/logout');
+  });
+
+  it('says in words when no team gives the user access', async () => {
+    stubMe({ signed_in: true, name: 'eve@example.com', admin: false, teams: [] });
+    render(<App />);
+    expect(await screen.findByRole('status')).toHaveTextContent('No team gives you access yet.');
+  });
+
+  it('shows no sign-in controls without sign-in', async () => {
+    stubMe({ signed_in: false, admin: true, teams: [] });
+    render(<App />);
+    expect(await screen.findByText('Server v0.0.0')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Sign out' })).not.toBeInTheDocument();
+  });
+
   it('labels demo data as sample data', async () => {
     stubFetch(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
     render(<App />);

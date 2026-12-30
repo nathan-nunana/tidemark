@@ -1,0 +1,693 @@
+//! OIDC sign-in, sessions, and the reader every API read runs as.
+//!
+//! Without OIDC the server only listens on loopback and every read is
+//! `Reader::Local`. With OIDC, reads need a session cookie, each reader sees
+//! only what their teams cover, and every request under `/v1` is recorded in
+//! the read audit log.
+
+use std::{future::Future, pin::Pin};
+
+use anyhow::Context;
+use axum::{
+    Json, Router,
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use openidconnect::{
+    AccessTokenHash, AdditionalClaims, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdToken, IssuerUrl,
+    Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    Scope as OidcScope, TokenResponse, UserInfoClaims,
+    core::{
+        CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm, CoreProviderMetadata,
+    },
+    http,
+    url::{self, Url},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+
+use crate::{
+    api::ApiError,
+    app::AppState,
+    store::{Login, Read, Session},
+    teams::{Access, Scope, Teams},
+};
+
+/// How long a session lasts. There is no refresh: users sign in again.
+const SESSION_LIFETIME: Duration = Duration::hours(12);
+/// How long a sign-in may wait for the identity provider.
+pub const LOGIN_LIFETIME: Duration = Duration::minutes(10);
+/// Holds a sign-in's `state`, so only the browser that started it can finish it.
+const LOGIN_COOKIE: &str = "tidemark_login";
+
+type Client = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+/// The `groups` claim, from the ID token or from userinfo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Groups {
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+}
+
+impl AdditionalClaims for Groups {}
+
+type GroupsIdToken =
+    IdToken<Groups, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
+
+/// Settings for signing in, from the command line.
+#[derive(Debug)]
+pub struct OidcSettings {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub public_url: Url,
+    pub scopes: Vec<String>,
+    pub teams: Teams,
+}
+
+/// Sign-in through one OIDC provider.
+#[derive(Debug)]
+pub struct Oidc {
+    client: Client,
+    http: reqwest::Client,
+    scopes: Vec<String>,
+    pub teams: Teams,
+    /// HTTPS public URLs get a `Secure` cookie with the `__Host-` prefix.
+    secure: bool,
+}
+
+/// Who a read runs as.
+#[derive(Debug, Clone)]
+pub enum Reader {
+    /// Loopback without OIDC: the person at the machine, who sees everything.
+    Local,
+    User {
+        name: String,
+        access: Access,
+    },
+}
+
+impl Reader {
+    pub fn scope(&self) -> &Scope {
+        match self {
+            Self::Local => &Scope::All,
+            Self::User { access, .. } => &access.scope,
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::User { access, .. } => access.admin,
+        }
+    }
+}
+
+impl Oidc {
+    /// Reads the provider's discovery document.
+    pub async fn discover(settings: OidcSettings) -> anyhow::Result<Self> {
+        check_public_url(&settings.public_url)?;
+        let http = reqwest::Client::builder()
+            // Following redirects would let a provider point Tidemark anywhere.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        let issuer = IssuerUrl::new(settings.issuer.clone())
+            .with_context(|| format!("--oidc-issuer {} is not a URL", settings.issuer))?;
+        let metadata = CoreProviderMetadata::discover_async(issuer, &http_client(&http))
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .with_context(|| format!("could not read OIDC discovery from {}", settings.issuer))?;
+        Self::new(metadata, settings, http)
+    }
+
+    fn new(
+        metadata: CoreProviderMetadata,
+        settings: OidcSettings,
+        http: reqwest::Client,
+    ) -> anyhow::Result<Self> {
+        let redirect = settings
+            .public_url
+            .join("auth/callback")
+            .context("could not build the callback URL")?;
+        let client = CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new(settings.client_id),
+            Some(ClientSecret::new(settings.client_secret)),
+        )
+        .set_redirect_uri(RedirectUrl::from_url(redirect));
+        Ok(Self {
+            client,
+            http,
+            scopes: settings.scopes,
+            teams: settings.teams,
+            secure: settings.public_url.scheme() == "https",
+        })
+    }
+
+    fn session_cookie(&self) -> &'static str {
+        if self.secure {
+            "__Host-tidemark_session"
+        } else {
+            "tidemark_session"
+        }
+    }
+
+    fn cookie(&self, name: &str, value: &str, max_age: Duration) -> HeaderValue {
+        let secure = if self.secure { "; Secure" } else { "" };
+        let cookie = format!(
+            "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure}",
+            max_age.whole_seconds()
+        );
+        HeaderValue::from_str(&cookie).expect("cookie values are URL-safe")
+    }
+}
+
+/// The public URL is where the provider sends users back to. Only HTTPS keeps
+/// the session cookie off the network, so plain HTTP is for loopback alone.
+fn check_public_url(url: &Url) -> anyhow::Result<()> {
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        "--public-url {url} must use https, unless it is a loopback address"
+    );
+    anyhow::ensure!(
+        url.path().ends_with('/') && url.query().is_none(),
+        "--public-url {url} must end with / and have no query"
+    );
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HttpError {
+    #[error(transparent)]
+    Reqwest(#[from] reqwest::Error),
+    #[error(transparent)]
+    Http(#[from] http::Error),
+}
+
+type HttpFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
+
+/// openidconnect's HTTP calls, sent with our reqwest client.
+fn http_client(client: &reqwest::Client) -> impl Fn(HttpRequest) -> HttpFuture + use<> {
+    let client = client.clone();
+    move |request: HttpRequest| -> HttpFuture {
+        let client = client.clone();
+        Box::pin(async move {
+            let response = client.execute(request.try_into()?).await?;
+            let mut builder = http::Response::builder().status(response.status());
+            for (name, value) in response.headers() {
+                builder = builder.header(name, value);
+            }
+            Ok(builder.body(response.bytes().await?.to_vec())?)
+        })
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/auth/login", get(login))
+        .route("/auth/callback", get(callback))
+        .route("/auth/logout", post(logout))
+}
+
+async fn login(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let oidc = oidc(&state)?;
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let mut request = oidc.client.authorize_url(
+        CoreAuthenticationFlow::AuthorizationCode,
+        CsrfToken::new_random,
+        Nonce::new_random,
+    );
+    for scope in &oidc.scopes {
+        if scope != "openid" {
+            request = request.add_scope(OidcScope::new(scope.clone()));
+        }
+    }
+    let (url, csrf, nonce) = request.set_pkce_challenge(challenge).url();
+    let login = Login {
+        state: csrf.secret().clone(),
+        nonce: nonce.secret().clone(),
+        pkce_verifier: verifier.secret().clone(),
+    };
+    state
+        .store
+        .start_login(&login, OffsetDateTime::now_utc())
+        .await?;
+    let mut response = Redirect::to(url.as_str()).into_response();
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        oidc.cookie(LOGIN_COOKIE, &login.state, LOGIN_LIFETIME),
+    );
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<CallbackParams>,
+) -> Result<Response, ApiError> {
+    let oidc = oidc(&state)?;
+    if let Some(error) = params.error {
+        let detail = params.error_description.unwrap_or_default();
+        tracing::warn!(error, detail, "the identity provider refused a sign-in");
+        return Ok(sign_in_failed(&format!(
+            "The identity provider said: {error} {detail}"
+        )));
+    }
+    let (Some(code), Some(login_state)) = (params.code, params.state) else {
+        return Ok(sign_in_failed("The identity provider sent no code."));
+    };
+    // Only the browser that started this sign-in may finish it.
+    if cookie(&headers, LOGIN_COOKIE) != Some(login_state.as_str()) {
+        return Ok(sign_in_failed(
+            "This sign-in was started in another browser.",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let Some(login) = state
+        .store
+        .take_login(&login_state, now - LOGIN_LIFETIME)
+        .await?
+    else {
+        return Ok(sign_in_failed(
+            "This sign-in took too long or was already used.",
+        ));
+    };
+    let session = match finish(oidc, code, login).await {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::warn!(error = format!("{err:#}"), "sign-in failed");
+            return Ok(sign_in_failed(
+                "Tidemark could not check the identity provider's answer.",
+            ));
+        }
+    };
+    tracing::info!(user = session.name, "signed in");
+
+    let token = CsrfToken::new_random_len(32);
+    state
+        .store
+        .create_session(
+            &token_hash(token.secret()),
+            &session,
+            now + SESSION_LIFETIME,
+        )
+        .await?;
+    let mut response = Redirect::to("/").into_response();
+    let cookies = response.headers_mut();
+    cookies.append(
+        header::SET_COOKIE,
+        oidc.cookie(oidc.session_cookie(), token.secret(), SESSION_LIFETIME),
+    );
+    cookies.append(
+        header::SET_COOKIE,
+        oidc.cookie(LOGIN_COOKIE, "", Duration::ZERO),
+    );
+    Ok(response)
+}
+
+/// Swaps the code for tokens, checks the ID token, and reads who signed in.
+async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Session> {
+    let http = http_client(&oidc.http);
+    let tokens = oidc
+        .client
+        .exchange_code(AuthorizationCode::new(code))?
+        .set_pkce_verifier(PkceCodeVerifier::new(login.pkce_verifier))
+        .request_async(&http)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("the token request failed")?;
+    let raw = tokens
+        .id_token()
+        .context("the identity provider sent no ID token")?
+        .to_string();
+    let id_token: GroupsIdToken = raw.parse().context("the ID token is malformed")?;
+    let verifier = oidc.client.id_token_verifier();
+    let claims = id_token
+        .claims(&verifier, &Nonce::new(login.nonce))
+        .context("the ID token did not verify")?;
+    if let Some(expected) = claims.access_token_hash() {
+        let actual = AccessTokenHash::from_token(
+            tokens.access_token(),
+            id_token.signing_alg()?,
+            id_token.signing_key(&verifier)?,
+        )?;
+        anyhow::ensure!(
+            actual == *expected,
+            "the access token does not match the ID token"
+        );
+    }
+
+    let groups = if let Some(groups) = &claims.additional_claims().groups {
+        groups.clone()
+    } else {
+        let info: UserInfoClaims<Groups, CoreGenderClaim> = oidc
+            .client
+            .user_info(
+                tokens.access_token().clone(),
+                Some(claims.subject().clone()),
+            )?
+            .request_async(&http)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .context("the userinfo request failed")?;
+        info.additional_claims().groups.clone().unwrap_or_default()
+    };
+    let subject = claims.subject().to_string();
+    let name = claims
+        .email()
+        .map(|email| email.to_string())
+        .or_else(|| claims.preferred_username().map(|name| name.to_string()))
+        .unwrap_or_else(|| subject.clone());
+    Ok(Session {
+        subject,
+        name,
+        groups,
+    })
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let oidc = oidc(&state)?;
+    if let Some(token) = cookie(&headers, oidc.session_cookie()) {
+        state.store.delete_session(&token_hash(token)).await?;
+    }
+    let mut response = Html(
+        "<!doctype html><title>Signed out</title>\
+         <p>You are signed out of Tidemark. <a href=\"/auth/login\">Sign in again</a></p>",
+    )
+    .into_response();
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        oidc.cookie(oidc.session_cookie(), "", Duration::ZERO),
+    );
+    Ok(response)
+}
+
+fn sign_in_failed(reason: &str) -> Response {
+    let reason = reason.replace('&', "&amp;").replace('<', "&lt;");
+    (
+        StatusCode::BAD_REQUEST,
+        Html(format!(
+            "<!doctype html><title>Sign-in failed</title>\
+             <p>Sign-in failed. {reason} <a href=\"/auth/login\">Try again</a></p>"
+        )),
+    )
+        .into_response()
+}
+
+fn oidc(state: &AppState) -> Result<&Oidc, ApiError> {
+    state
+        .oidc
+        .as_deref()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "sign-in is not set up"))
+}
+
+/// The signed-in reader for a request, if its session cookie is valid.
+pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Option<Reader>> {
+    let Some(oidc) = state.oidc.as_deref() else {
+        return Ok(Some(Reader::Local));
+    };
+    let Some(token) = cookie(headers, oidc.session_cookie()) else {
+        return Ok(None);
+    };
+    let session = state
+        .store
+        .session(&token_hash(token), OffsetDateTime::now_utc())
+        .await?;
+    Ok(session.map(|session| Reader::User {
+        access: oidc.teams.access(&session.groups),
+        name: session.name,
+    }))
+}
+
+/// Runs a read as its reader. Without OIDC this is the loopback Host guard;
+/// with it, a session is required and the request goes in the audit log.
+pub async fn require_reader(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if state.oidc.is_none() {
+        request.extensions_mut().insert(Reader::Local);
+        return crate::api::loopback_host_only(request, next).await;
+    }
+    let Some(reader) = signed_in(&state, request.headers()).await? else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "sign in at /auth/login to read changes",
+        ));
+    };
+    let Reader::User { name, .. } = &reader else {
+        unreachable!("OIDC readers are users");
+    };
+    let read_by = name.clone();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    request.extensions_mut().insert(reader);
+    let response = next.run(request).await;
+    let read = Read {
+        at: OffsetDateTime::now_utc(),
+        reader: read_by,
+        path,
+        status: response.status().as_u16(),
+    };
+    if let Err(err) = state.store.record_read(&read).await {
+        tracing::error!(
+            error = format!("{err:#}"),
+            "could not record a read in the audit log"
+        );
+    }
+    Ok(response)
+}
+
+/// What `GET /v1/me` says about the reader.
+#[derive(Debug, Serialize)]
+pub struct Me {
+    signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    admin: bool,
+    teams: Vec<String>,
+}
+
+impl From<&Reader> for Me {
+    fn from(reader: &Reader) -> Self {
+        match reader {
+            Reader::Local => Self {
+                signed_in: false,
+                name: None,
+                admin: true,
+                teams: Vec::new(),
+            },
+            Reader::User { name, access } => Self {
+                signed_in: true,
+                name: Some(name.clone()),
+                admin: access.admin,
+                teams: access.teams.clone(),
+            },
+        }
+    }
+}
+
+pub async fn me(axum::Extension(reader): axum::Extension<Reader>) -> Json<Me> {
+    Json(Me::from(&reader))
+}
+
+fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key == name && !value.is_empty()).then_some(value)
+        })
+}
+
+/// Sessions are stored by this hash, so the database never holds a token
+/// that would sign anyone in.
+fn token_hash(token: &str) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use openidconnect::{
+        AuthUrl, JsonWebKeySetUrl, ResponseTypes, core::CoreResponseType,
+        core::CoreSubjectIdentifierType,
+    };
+
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// An `Oidc` built from fixed metadata, for tests that never reach the
+    /// provider.
+    pub(crate) fn offline(teams: Teams, public_url: &str) -> Oidc {
+        let metadata = CoreProviderMetadata::new(
+            IssuerUrl::new("https://idp.test".into()).unwrap(),
+            AuthUrl::new("https://idp.test/authorize".into()).unwrap(),
+            JsonWebKeySetUrl::new("https://idp.test/jwks".into()).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            openidconnect::EmptyAdditionalProviderMetadata {},
+        );
+        let settings = OidcSettings {
+            issuer: "https://idp.test".into(),
+            client_id: "tidemark".into(),
+            client_secret: "secret".into(),
+            public_url: Url::parse(public_url).unwrap(),
+            scopes: vec!["openid".into(), "email".into(), "groups".into()],
+            teams,
+        };
+        Oidc::new(metadata, settings, reqwest::Client::new()).unwrap()
+    }
+
+    /// Signs a user in by writing their session straight to the store, and
+    /// returns the cookie header to send.
+    pub(crate) async fn session_cookie(state: &AppState, name: &str, groups: &[&str]) -> String {
+        let token = CsrfToken::new_random_len(32);
+        let session = Session {
+            subject: format!("sub-{name}"),
+            name: name.into(),
+            groups: groups.iter().map(|&group| group.to_owned()).collect(),
+        };
+        state
+            .store
+            .create_session(
+                &token_hash(token.secret()),
+                &session,
+                OffsetDateTime::now_utc() + SESSION_LIFETIME,
+            )
+            .await
+            .unwrap();
+        let oidc = state.oidc.as_deref().unwrap();
+        format!("{}={}", oidc.session_cookie(), token.secret())
+    }
+
+    #[test]
+    fn public_url_must_be_https_beyond_loopback() {
+        let ok = |url: &str| check_public_url(&Url::parse(url).unwrap()).is_ok();
+        assert!(ok("https://tidemark.example.com/"));
+        assert!(ok("http://localhost:7800/"));
+        assert!(ok("http://127.0.0.1:7800/"));
+        assert!(!ok("http://tidemark.example.com/"));
+        assert!(!ok("https://tidemark.example.com/app"));
+    }
+
+    #[test]
+    fn cookies_are_read_by_exact_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; tidemark_session_x=2; tidemark_session=abc"),
+        );
+        assert_eq!(cookie(&headers, "tidemark_session"), Some("abc"));
+        assert_eq!(cookie(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn https_sessions_use_a_secure_host_cookie() {
+        let oidc = offline(Teams::default(), "https://tidemark.example.com/");
+        assert_eq!(oidc.session_cookie(), "__Host-tidemark_session");
+        let cookie = oidc.cookie(oidc.session_cookie(), "t", SESSION_LIFETIME);
+        assert_eq!(
+            cookie,
+            "__Host-tidemark_session=t; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200; Secure"
+        );
+        let local = offline(Teams::default(), "http://localhost:7800/");
+        assert_eq!(local.session_cookie(), "tidemark_session");
+    }
+
+    #[test]
+    fn session_tokens_are_stored_hashed() {
+        let hash = token_hash("abc");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_redirects_to_the_provider_with_pkce_and_a_browser_cookie() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let response = login(State(state)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(
+            location.starts_with("https://idp.test/authorize?"),
+            "{location}"
+        );
+        assert!(
+            location.contains("code_challenge_method=S256"),
+            "{location}"
+        );
+        assert!(location.contains("scope=openid+email+groups"), "{location}");
+        assert!(
+            location.contains("redirect_uri=https%3A%2F%2Ftm.example.com%2Fauth%2Fcallback"),
+            "{location}"
+        );
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("tidemark_login="), "{cookie}");
+    }
+
+    #[tokio::test]
+    async fn callback_needs_the_browser_that_started_the_sign_in() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some("state".into()),
+            error: None,
+            error_description: None,
+        };
+        let response = callback(State(state), HeaderMap::new(), Query(params))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}

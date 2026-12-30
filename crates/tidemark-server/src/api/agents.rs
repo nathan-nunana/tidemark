@@ -2,7 +2,7 @@
 //! `GET /v1/gaps`, the times they weren't.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State, rejection::JsonRejection, rejection::QueryRejection},
     middleware,
     routing::{get, post},
@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::{ApiError, changes::window, ingest::require_ingest_token};
-use crate::{app::AppState, store::Gap};
+use crate::{
+    app::AppState,
+    auth::{self, Reader},
+    store::Gap,
+};
 
 /// Kubernetes object names are at most 253 bytes; a cluster name is no
 /// longer in practice.
@@ -28,7 +32,10 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/v1/gaps",
-            get(gaps).layer(middleware::from_fn(super::loopback_host_only)),
+            get(gaps).layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_reader,
+            )),
         )
 }
 
@@ -77,12 +84,14 @@ struct GapList {
 
 async fn gaps(
     State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
     params: Result<Query<GapParams>, QueryRejection>,
 ) -> Result<Json<GapList>, ApiError> {
     let Query(params) = params.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     let now = OffsetDateTime::now_utc();
     let (since, until) = window(params.since.as_deref(), params.until.as_deref(), now)?;
-    let gaps = state.store.gaps(since, until, now).await?;
+    let mut gaps = state.store.gaps(since, until, now).await?;
+    gaps.retain(|gap| reader.scope().sees_cluster(&gap.cluster));
     Ok(Json(GapList { gaps }))
 }
 
