@@ -131,7 +131,10 @@ impl Redactor {
         apply(&self.rules, s)
     }
 
-    fn redact_identifier<'a>(&self, s: &'a str) -> Cow<'a, str> {
+    /// Masks credentials in a name, such as a change's target, with rules
+    /// that leave ordinary names alone.
+    #[must_use]
+    pub fn redact_identifier<'a>(&self, s: &'a str) -> Cow<'a, str> {
         apply(&self.identifier_rules, s)
     }
 
