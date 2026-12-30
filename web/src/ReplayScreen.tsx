@@ -36,10 +36,11 @@ const TOP = 52;
 const n = (v: number) => String(Math.round(v));
 
 /**
- * A link's path. A link to the next column curves from one card's right
- * edge to the other's left. One that skips columns runs along the gap
- * between rows, so it never passes behind a card it doesn't join. Any other
- * link loops round the left side.
+ * A link's path, in right angles: out of one card's side, along the gap
+ * between columns, and into the other card's side. A link to the next
+ * column turns once, halfway across the gap. One that skips columns runs
+ * along the gap between rows, so it never passes behind a card it doesn't
+ * join. Any other link runs round the left side.
  */
 function linkPath(
   a: MapService,
@@ -50,24 +51,19 @@ function linkPath(
   const y1 = y(a) + CARD_H / 2;
   const y2 = y(b) + CARD_H / 2;
   const x2 = x(b) - 2;
+  const turn = (COLUMN_W - CARD_W) / 2;
   if (b.column <= a.column) {
     const x1 = x(a);
-    return `M ${n(x1)} ${n(y1)} C ${n(x1 - 48)} ${n(y1)}, ${n(x2 - 48)} ${n(y2)}, ${n(x2)} ${n(y2)}`;
+    const side = Math.min(x1, x2) - turn;
+    return `M ${n(x1)} ${n(y1)} H ${n(side)} V ${n(y2)} H ${n(x2)}`;
   }
   const x1 = x(a) + CARD_W;
   if (b.column === a.column + 1) {
-    const bend = (x2 - x1) / 2;
-    return `M ${n(x1)} ${n(y1)} C ${n(x1 + bend)} ${n(y1)}, ${n(x2 - bend)} ${n(y2)}, ${n(x2)} ${n(y2)}`;
+    return `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(y2)} H ${n(x2)}`;
   }
   const gap = (ROW_H - CARD_H) / 2;
   const lane = y2 >= y1 ? y(a) + CARD_H + gap : y(a) - gap;
-  const turn = (COLUMN_W - CARD_W) / 2;
-  return [
-    `M ${n(x1)} ${n(y1)}`,
-    `C ${n(x1 + turn)} ${n(y1)}, ${n(x1)} ${n(lane)}, ${n(x1 + turn)} ${n(lane)}`,
-    `L ${n(x2 - turn)} ${n(lane)}`,
-    `C ${n(x2)} ${n(lane)}, ${n(x2 - turn)} ${n(y2)}, ${n(x2)} ${n(y2)}`,
-  ].join(' ');
+  return `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(lane)} H ${n(x2 - turn)} V ${n(y2)} H ${n(x2)}`;
 }
 
 /** How a link is drawn: grey, teal when it touches the selected card, or
@@ -348,6 +344,7 @@ function ServiceMap({
                   stroke={TONE_COLOR[tone]}
                   strokeWidth={tone === 'edge' ? 1.5 : 2}
                   strokeLinecap="round"
+                  strokeLinejoin="round"
                   strokeDasharray={unhealthy ? '6 6' : undefined}
                   className={
                     unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
