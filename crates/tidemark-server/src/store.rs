@@ -3,12 +3,14 @@
 
 use std::str::FromStr;
 
+use anyhow::Context;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sqlx::{
-    Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
 };
-use tidemark_core::{ChangeEvent, IncomingChange};
+use tidemark_core::{ChangeEvent, IncomingChange, Risk, Source, Target};
 use time::OffsetDateTime;
 use ulid::Ulid;
 
@@ -17,6 +19,23 @@ const MAX_SUMMARY_BYTES: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
+}
+
+/// A search over stored changes. `since` is inclusive and `until` exclusive;
+/// every other filter is an exact match when set.
+#[derive(Debug, Clone)]
+pub struct ChangeQuery {
+    pub since: OffsetDateTime,
+    pub until: OffsetDateTime,
+    pub source: Option<Source>,
+    pub cluster: Option<String>,
+    pub namespace: Option<String>,
+    pub service: Option<String>,
+    pub aws_account: Option<String>,
+    /// Matches the target's name or its ARN.
+    pub resource: Option<String>,
+    pub actor: Option<String>,
+    pub limit: u32,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -85,13 +104,111 @@ impl Store {
                 None => None,
             }
             .unwrap_or_else(Ulid::generate);
-            let event = ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
+            let event =
+                ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
             insert(&mut tx, &event).await?;
             outcome.accepted += 1;
         }
         tx.commit().await?;
         Ok(outcome)
     }
+
+    /// Changes in the window, newest first by when they happened, not by
+    /// when Tidemark heard about them.
+    pub async fn changes(&self, q: &ChangeQuery) -> anyhow::Result<Vec<ChangeEvent>> {
+        let mut sql =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM change_events WHERE occurred_at >= ");
+        sql.push_bind(unix_millis(q.since));
+        sql.push(" AND occurred_at < ");
+        sql.push_bind(unix_millis(q.until));
+        let filters = [
+            ("source", q.source.as_ref().map(wire_name)),
+            ("cluster", q.cluster.clone()),
+            ("namespace", q.namespace.clone()),
+            ("service", q.service.clone()),
+            ("aws_account", q.aws_account.clone()),
+            ("actor", q.actor.clone()),
+        ];
+        for (column, value) in filters {
+            if let Some(value) = value {
+                sql.push(format_args!(" AND {column} = "));
+                sql.push_bind(value);
+            }
+        }
+        if let Some(resource) = &q.resource {
+            sql.push(" AND (name = ");
+            sql.push_bind(resource.clone());
+            sql.push(" OR arn = ");
+            sql.push_bind(resource.clone());
+            sql.push(")");
+        }
+        sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ");
+        sql.push_bind(i64::from(q.limit));
+
+        sql.build()
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(row_to_event)
+            .collect()
+    }
+
+    pub async fn change(&self, id: Ulid) -> anyhow::Result<Option<ChangeEvent>> {
+        sqlx::query("SELECT * FROM change_events WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(row_to_event)
+            .transpose()
+    }
+
+    /// Deletes changes that happened before `cutoff`, and returns how many.
+    pub async fn delete_older_than(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
+        let result = sqlx::query("DELETE FROM change_events WHERE occurred_at < ?")
+            .bind(unix_millis(cutoff))
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+}
+
+fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
+    let id: String = row.try_get("id")?;
+    let risk: i64 = row.try_get("risk")?;
+    Ok(ChangeEvent {
+        id: Ulid::from_str(&id).with_context(|| format!("stored change id {id} is not a ULID"))?,
+        occurred_at: from_unix_millis(row.try_get("occurred_at")?)?,
+        observed_at: from_unix_millis(row.try_get("observed_at")?)?,
+        source: from_wire_name(row.try_get("source")?)?,
+        kind: from_wire_name(row.try_get("kind")?)?,
+        action: row.try_get("action")?,
+        actor: row.try_get("actor")?,
+        target: Target {
+            cluster: row.try_get("cluster")?,
+            namespace: row.try_get("namespace")?,
+            resource_type: row.try_get("resource_type")?,
+            name: row.try_get("name")?,
+            aws_account: row.try_get("aws_account")?,
+            region: row.try_get("region")?,
+            arn: row.try_get("arn")?,
+        },
+        service: row.try_get("service")?,
+        summary: row.try_get("summary")?,
+        diff: row
+            .try_get::<Option<String>, _>("diff")?
+            .map(|d| serde_json::from_str(&d))
+            .transpose()?,
+        risk: Risk::try_from(u8::try_from(risk)?)?,
+        links: row
+            .try_get::<Option<String>, _>("links")?
+            .map(|l| serde_json::from_str(&l))
+            .transpose()?
+            .unwrap_or_default(),
+        raw_ref: row.try_get("raw_ref")?,
+        revision: row.try_get("revision")?,
+        change_set_id: Ulid::from_str(&row.try_get::<String, _>("change_set_id")?)?,
+    })
 }
 
 fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError> {
@@ -162,6 +279,16 @@ fn wire_name<T: Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(name)) => name,
         _ => unreachable!("only unit enum variants are stored by wire name"),
     }
+}
+
+fn from_wire_name<T: DeserializeOwned>(name: String) -> anyhow::Result<T> {
+    serde_json::from_value(serde_json::Value::String(name)).context("stored enum value is unknown")
+}
+
+fn from_unix_millis(millis: i64) -> anyhow::Result<OffsetDateTime> {
+    Ok(OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(millis) * 1_000_000,
+    )?)
 }
 
 fn unix_millis(t: OffsetDateTime) -> i64 {
@@ -322,5 +449,239 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(change_set_ids(&store).await.is_empty());
+    }
+
+    fn window() -> ChangeQuery {
+        ChangeQuery {
+            since: datetime!(2026-12-30 00:00:00 UTC),
+            until: datetime!(2026-12-31 00:00:00 UTC),
+            source: None,
+            cluster: None,
+            namespace: None,
+            service: None,
+            aws_account: None,
+            resource: None,
+            actor: None,
+            limit: 100,
+        }
+    }
+
+    fn at(mut change: IncomingChange, hour: u8, minute: u8) -> IncomingChange {
+        change.occurred_at = datetime!(2026-12-30 00:00:00 UTC)
+            + time::Duration::hours(hour.into())
+            + time::Duration::minutes(minute.into());
+        change
+    }
+
+    #[tokio::test]
+    async fn filters_by_each_field() {
+        let store = memory_store().await;
+        let base = incoming(Source::Kubernetes, "base", None);
+        let mut by_service = incoming(Source::Kubernetes, "svc", None);
+        by_service.service = Some("payments".into());
+        let mut by_namespace = incoming(Source::Kubernetes, "ns", None);
+        by_namespace.target.namespace = Some("billing".into());
+        let mut by_account = incoming(Source::Cloudtrail, "acct", None);
+        by_account.target.aws_account = Some("123456789012".into());
+        let mut by_actor = incoming(Source::Gitlab, "actor", None);
+        by_actor.actor = "dana".into();
+        let mut by_resource = incoming(Source::Cloudtrail, "res", None);
+        by_resource.target.arn = Some("arn:aws:ec2:eu-west-1:1:security-group/sg-1".into());
+        store
+            .ingest(
+                vec![
+                    base,
+                    by_service,
+                    by_namespace,
+                    by_account,
+                    by_actor,
+                    by_resource,
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let refs =
+            |events: Vec<ChangeEvent>| events.into_iter().map(|e| e.raw_ref).collect::<Vec<_>>();
+        let q = window();
+        let cases = [
+            (
+                ChangeQuery {
+                    service: Some("payments".into()),
+                    ..q.clone()
+                },
+                "svc",
+            ),
+            (
+                ChangeQuery {
+                    namespace: Some("billing".into()),
+                    ..q.clone()
+                },
+                "ns",
+            ),
+            (
+                ChangeQuery {
+                    aws_account: Some("123456789012".into()),
+                    ..q.clone()
+                },
+                "acct",
+            ),
+            (
+                ChangeQuery {
+                    actor: Some("dana".into()),
+                    ..q.clone()
+                },
+                "actor",
+            ),
+            (
+                ChangeQuery {
+                    resource: Some("arn:aws:ec2:eu-west-1:1:security-group/sg-1".into()),
+                    ..q.clone()
+                },
+                "res",
+            ),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                refs(store.changes(&query).await.unwrap()),
+                [expected],
+                "{query:?}"
+            );
+        }
+        let by_source = ChangeQuery {
+            source: Some(Source::Gitlab),
+            ..q.clone()
+        };
+        assert_eq!(refs(store.changes(&by_source).await.unwrap()), ["actor"]);
+        let by_cluster = ChangeQuery {
+            cluster: Some("prod-eu-1".into()),
+            ..q
+        };
+        assert_eq!(store.changes(&by_cluster).await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn changes_sort_by_occurred_at_not_arrival() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![at(incoming(Source::Kubernetes, "newer", None), 2, 0)],
+                NOW,
+            )
+            .await
+            .unwrap();
+        store
+            .ingest(
+                vec![at(
+                    incoming(Source::Cloudtrail, "older-but-late", None),
+                    1,
+                    0,
+                )],
+                NOW + time::Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = store
+            .changes(&window())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["newer", "older-but-late"]);
+    }
+
+    #[tokio::test]
+    async fn respects_time_window_and_limit() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    at(incoming(Source::Kubernetes, "a", None), 1, 0),
+                    at(incoming(Source::Kubernetes, "b", None), 2, 0),
+                    at(incoming(Source::Kubernetes, "c", None), 3, 0),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let until_c = ChangeQuery {
+            until: datetime!(2026-12-30 03:00:00 UTC),
+            ..window()
+        };
+        let refs: Vec<_> = store
+            .changes(&until_c)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["b", "a"]);
+
+        let newest_two = ChangeQuery {
+            limit: 2,
+            ..window()
+        };
+        let refs: Vec<_> = store
+            .changes(&newest_two)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["c", "b"]);
+    }
+
+    #[tokio::test]
+    async fn round_trips_every_field() {
+        let store = memory_store().await;
+        let mut full = incoming(Source::Cloudtrail, "ct:full", Some("rev-9"));
+        full.target.resource_type = Some("security-group".into());
+        full.target.name = Some("sg-1".into());
+        full.target.aws_account = Some("123456789012".into());
+        full.target.region = Some("eu-west-1".into());
+        full.target.arn = Some("arn:aws:ec2:eu-west-1:123456789012:security-group/sg-1".into());
+        full.diff = Some(json!({"ingress": {"removed": [5432]}}));
+        full.links = vec!["https://console.aws.amazon.com/cloudtrail".into()];
+        store.ingest(vec![full.clone()], NOW).await.unwrap();
+
+        let stored = store.changes(&window()).await.unwrap().remove(0);
+        let expected = ChangeEvent::from_incoming(full, stored.id, NOW, stored.change_set_id);
+        assert_eq!(stored, expected);
+        assert_eq!(store.change(stored.id).await.unwrap(), Some(expected));
+        assert_eq!(store.change(Ulid::nil()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_changes_older_than_cutoff() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    at(incoming(Source::Kubernetes, "old", None), 1, 0),
+                    at(incoming(Source::Kubernetes, "new", None), 3, 0),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let deleted = store
+            .delete_older_than(datetime!(2026-12-30 02:00:00 UTC))
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 1);
+        let refs: Vec<_> = store
+            .changes(&window())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        assert_eq!(refs, ["new"]);
     }
 }
