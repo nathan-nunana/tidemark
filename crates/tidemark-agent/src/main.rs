@@ -2,6 +2,7 @@ mod audit;
 mod audit_source;
 mod configmap;
 mod diff;
+mod health;
 mod object;
 mod permissions;
 mod push;
@@ -24,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     audit::Attribution,
     configmap::Hasher,
+    health::{Health, HealthReport},
     object::Watched,
     push::{Beat, Buffer, SendError},
 };
@@ -155,14 +157,16 @@ async fn main() -> anyhow::Result<()> {
 
     let buffer = Buffer::default();
     let mut tasks = JoinSet::new();
+    let health = spawn_health(&mut tasks, &client, &server, &cluster);
     let mut watch =
-        |task: fn(kube::Client, Arc<str>, Hasher, Option<OffsetDateTime>, Buffer) -> _| {
+        |task: fn(kube::Client, Arc<str>, Hasher, Option<OffsetDateTime>, Buffer, Health) -> _| {
             tasks.spawn(task(
                 client.clone(),
                 cluster.clone(),
                 hasher.clone(),
                 offline_since,
                 buffer.clone(),
+                health.clone(),
             ));
         };
     watch(watch_type::<Deployment>);
@@ -211,6 +215,25 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Watches Warning Events for health and sends health reports. Returns the
+/// health board the workload watchers report their counts to.
+fn spawn_health(
+    tasks: &mut JoinSet<()>,
+    client: &kube::Client,
+    server: &push::Server,
+    cluster: &Arc<str>,
+) -> Health {
+    let reports = Buffer::<HealthReport>::default();
+    let health = Health::new(cluster.clone(), reports.clone());
+    tasks.spawn(health::watch_warnings(client.clone(), health.clone()));
+    let server = server.clone();
+    tasks.spawn(push::run(reports, move |batch| {
+        let server = server.clone();
+        async move { server.report_health(batch).await }
+    }));
+    health
 }
 
 /// The audit log readers that are on, by the names heartbeats use.
@@ -295,6 +318,7 @@ fn watch_type<K: Watched>(
     hasher: Hasher,
     offline_since: Option<OffsetDateTime>,
     buffer: Buffer,
+    health: Health,
 ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(watch::run::<K>(
         client,
@@ -302,6 +326,7 @@ fn watch_type<K: Watched>(
         hasher,
         offline_since,
         buffer,
+        health,
     ))
 }
 

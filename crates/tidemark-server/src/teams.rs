@@ -215,6 +215,19 @@ impl Scope {
         }
     }
 
+    /// Whether the scope covers a namespace of a cluster, as it would a
+    /// change in it.
+    pub fn sees_namespace(&self, cluster: &str, namespace: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Limited(grants) => match grants.clusters.get(cluster) {
+                Some(None) => true,
+                Some(Some(namespaces)) => namespaces.contains(namespace),
+                None => false,
+            },
+        }
+    }
+
     /// Whether the scope names a cluster, so its agent's gaps may be shown.
     pub fn sees_cluster(&self, cluster: &str) -> bool {
         match self {
