@@ -250,7 +250,7 @@ Tidemark sees who changed what across prod, so it must be safer to run than to s
 - **No access to Secrets by default.** Kubernetes RBAC can’t grant metadata only, so the agent gets no Secret permission. The audit log shows that a Secret changed, never its value.
 - **ConfigMap values never leave the agent.** The agent replaces each value with a keyed hash (HMAC, one key per install) as soon as it reads it, and compares hashes to detect a change. A diff names the key that changed and shows no value. A plain hash is not enough, because weak values can be guessed.
 - **Tokens are masked before storage** in env values, diffs and Terraform output. Pattern matching can miss some, so teams can add their own rules.
-- **No write access to what it watches.** The install checks for broader permissions and warns.
+- **No write access to what it watches.** At startup the agent asks the API server whether it can write to the types it watches or read Secrets. If it can, it logs a warning and the cluster's row on the Sources screen lists those permissions. The check is cluster-wide, so a Role that grants more in one namespace isn't caught.
 - **SSO, team scopes and an audit log from v0.1.** Teams run the first release against real systems, so these can’t wait. They are free, not an enterprise tier.
   - Sign-in is OIDC with PKCE. Sessions last 12 hours, and only a hash of each session token is stored. Without OIDC settings the server serves loopback only.
   - A teams file maps OIDC groups to clusters (whole, or some namespaces), AWS accounts and GitLab paths. A user sees a change when one of their teams covers it. Someone in no team sees nothing, and admin groups see everything. A team limited to namespaces doesn’t see cluster-wide objects such as Nodes.

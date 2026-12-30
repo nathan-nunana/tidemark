@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import {
   type SourceRow,
+  describeExtraPermissions,
   describeNamesWho,
   formatWhen,
   sourceTitle,
@@ -85,12 +86,19 @@ function SourceTable({ rows }: { rows: SourceRow[] }) {
   );
 }
 
-/** An offline agent, in words. */
+/** An offline agent, or one that can do more than read, in words. */
 function Status({ row }: { row: SourceRow }) {
   if (row.source !== 'kubernetes') return null;
   if (row.last_heard === undefined) {
     return <div className="text-t3">No heartbeat from an agent</div>;
   }
-  if (!row.offline) return null;
-  return <div className="text-failing">Agent offline since {formatWhen(row.last_heard)}</div>;
+  const extra = describeExtraPermissions(row);
+  return (
+    <>
+      {row.offline && (
+        <div className="text-failing">Agent offline since {formatWhen(row.last_heard)}</div>
+      )}
+      {extra !== null && <div className="text-affected max-w-[48ch]">{extra}</div>}
+    </>
+  );
 }

@@ -41,6 +41,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Agent heartbeats say which audit log readers are on.
 - Docker images for the server and the agent, published to GHCR for each version tag.
 - Helm charts for the server and the agent in `deploy/helm`, tested in CI by installing them in kind.
+- The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
+- An install guide for EKS in `docs/install.md`.
 
 ### Changed
 

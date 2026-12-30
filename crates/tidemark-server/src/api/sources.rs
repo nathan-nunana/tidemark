@@ -47,6 +47,10 @@ struct SourceRow {
     /// True when a Kubernetes agent has missed its heartbeats. A cluster
     /// with no agent on record isn't offline: nothing is known about it.
     offline: bool,
+    /// What a Kubernetes agent may do beyond reading what it watches, such
+    /// as `patch deployments.apps`. `None` when it didn't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_permissions: Option<Vec<String>>,
     retention_days: u16,
 }
 
@@ -113,7 +117,7 @@ fn rows(
         .collect();
     for cluster in clusters {
         let agent = agents.iter().find(|agent| agent.cluster == cluster);
-        let (names_who, how) = match agent.and_then(|agent| agent.audit.as_deref()) {
+        let (names_who, how) = match agent.and_then(|agent| agent.report.audit.as_deref()) {
             None => (None, "The agent hasn't said whether it reads the audit log"),
             Some([]) => (Some(false), "No audit log reader, so actors are unknown"),
             Some(readers) if readers.iter().any(|r| r == "cloudwatch") => {
@@ -131,6 +135,7 @@ fn rows(
             }),
             last_heard: agent.map(|agent| agent.last_seen),
             offline: agent.is_some_and(|agent| now - agent.last_seen > GAP_AFTER),
+            extra_permissions: agent.and_then(|agent| agent.report.extra_permissions.clone()),
             retention_days: 0,
         });
     }
@@ -152,6 +157,7 @@ fn rows(
         last_event,
         last_heard: None,
         offline: false,
+        extra_permissions: None,
         retention_days: 0,
     };
     if accounts.is_empty() && configured.cloudtrail {
@@ -171,6 +177,7 @@ fn rows(
             last_event: gitlab_last,
             last_heard: None,
             offline: false,
+            extra_permissions: None,
             retention_days: 0,
         });
     }
@@ -182,6 +189,7 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+    use crate::store::AgentReport;
 
     const NOW: OffsetDateTime = datetime!(2026-12-30 12:00 UTC);
 
@@ -203,7 +211,10 @@ mod tests {
         Agent {
             cluster: cluster.into(),
             last_seen,
-            audit: audit.map(|readers| readers.iter().map(|&r| r.to_owned()).collect()),
+            report: AgentReport {
+                audit: audit.map(|readers| readers.iter().map(|&r| r.to_owned()).collect()),
+                extra_permissions: None,
+            },
         }
     }
 
@@ -344,12 +355,14 @@ mod tests {
         )
         .unwrap();
         state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
+        let extra = json!(["patch deployments.apps", "get secrets"]);
         for (cluster, audit) in [("prod", json!(["webhook"])), ("staging", json!([]))] {
             let beat = Request::post("/v1/heartbeat")
                 .header(header::AUTHORIZATION, "Bearer dev")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"cluster": cluster, "audit": audit}).to_string(),
+                    json!({"cluster": cluster, "audit": audit, "extra_permissions": extra})
+                        .to_string(),
                 ))
                 .unwrap();
             assert_eq!(send(state.clone(), beat).await.0, StatusCode::OK);
@@ -368,6 +381,7 @@ mod tests {
         assert_eq!(sources[0]["names_who"], true);
         assert_eq!(sources[0]["how"], "Audit log webhook");
         assert_eq!(sources[0]["offline"], false);
+        assert_eq!(sources[0]["extra_permissions"], extra);
         assert_eq!(sources[0]["retention_days"], 90);
     }
 }
