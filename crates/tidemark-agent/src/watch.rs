@@ -231,16 +231,30 @@ impl<K: Watched> Tracker<K> {
             diff: diff.map(Value::Array),
             risk: risk(kind),
             links: Vec::new(),
-            raw_ref: format!(
-                "k8s:{}/{resource_type}/{qualified}/{}{}",
-                self.cluster,
-                object.resource_version().unwrap_or_default(),
-                if action == "delete" { "/deleted" } else { "" },
+            raw_ref: raw_ref(
+                &self.cluster,
+                &resource_type,
+                &qualified,
+                &object.resource_version().unwrap_or_default(),
+                action == "delete",
             ),
             revision: object.revision(),
             found_late: false,
         }
     }
+}
+
+/// The key the server dedupes a Kubernetes change on. The audit reader builds
+/// the same key, so an actor finds its change.
+pub fn raw_ref(
+    cluster: &str,
+    kind: &str,
+    qualified: &str,
+    resource_version: &str,
+    deleted: bool,
+) -> String {
+    let suffix = if deleted { "/deleted" } else { "" };
+    format!("k8s:{cluster}/{kind}/{qualified}/{resource_version}{suffix}")
 }
 
 fn qualified<K: Watched>(object: &K) -> String {
@@ -291,7 +305,7 @@ fn to_offset(t: &Time) -> Option<OffsetDateTime> {
 }
 
 /// How risky a kind of change is, by rule.
-fn risk(kind: Kind) -> Risk {
+pub fn risk(kind: Kind) -> Risk {
     let value = match kind {
         Kind::Scale => 10,
         Kind::Deploy => 40,
