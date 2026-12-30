@@ -16,9 +16,10 @@ pub const REDACTED: &str = "[redacted]";
 /// Words that mark a key or setting as holding a credential. Both the key
 /// check and the `NAME=value` pattern are built from this one list.
 ///
-/// `auth` only counts as a word of its own (`AUTH`, `BASIC_AUTH`, `x-auth`),
-/// so `author` and `oauth2-proxy` are left alone.
-const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|credential|private[_-]?key|authorization|cookie|(?:^|[^a-z0-9])auth\b";
+/// `auth` only counts as a word of its own (`AUTH`, `BASIC_AUTH`, `AUTH_KEY`,
+/// `x-auth`) or a camelCase part (`basicAuth`), so `author` and `oauth2Proxy`
+/// are left alone.
+const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|credential|private[_-]?key|authorization|cookie|(?:^|[^a-z0-9])auth(?:\b|_)|(?-i:[a-z]Auth)(?:\b|_|[A-Z])";
 
 /// Keys that, next to a `value` key, name what that value is, as in a
 /// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
@@ -44,7 +45,10 @@ impl std::error::Error for CredentialInField {}
 
 #[derive(Debug)]
 pub struct Redactor {
+    /// For free text: summaries, actions, links and diff values.
     rules: Vec<(Regex, &'static str)>,
+    /// For fields that name things: target fields, service, `raw_ref`, revision.
+    identifier_rules: Vec<(Regex, &'static str)>,
     sensitive_name: Regex,
 }
 
@@ -54,84 +58,92 @@ impl Redactor {
     /// Never in practice: the patterns are fixed and covered by tests.
     #[must_use]
     pub fn builtin() -> Self {
-        let setting = format!(
-            // A setting such as DB_PASSWORD=..., "api_key": "...", api_key: ...
-            // or ?token=... in a URL. No leading \b, because in DB_PASSWORD the
-            // underscore is a word character. A colon only counts when followed
-            // by whitespace or after a closing quote, so identifiers such as
-            // arn:aws:secretsmanager:... are left whole.
-            //
-            // Values: quoted ones are masked whole, honouring escaped quotes (an
-            // escape may be a newline, hence the s flag) and a trailing
-            // backslash, and run to the end if the quote never closes. A
-            // `Bearer` or `Basic` scheme is masked with its credential.
-            // Unquoted values run to whitespace or `&`: masking too much is the
-            // safe direction.
-            r#"(?is)((?:{SENSITIVE_WORDS})[\w-]*(?:\s*=\s*|\s*:\s+|["']\s*:\s*))(?:"(?:\\.|[^"\\])*(?:"|\\)?|'(?:\\.|[^'\\])*(?:'|\\)?|(?:bearer|basic)\s+[^\s&'"]+|[^\s&]+)"#
+        // Values: quoted ones are masked whole, honouring escaped quotes (an
+        // escape may be a newline, hence the s flag) and a trailing backslash,
+        // and run to the end if the quote never closes. A `Bearer` or `Basic`
+        // scheme is masked with its credential. Unquoted values run to
+        // whitespace or `&`: masking too much is the safe direction.
+        const VALUE: &str = r#"(?:"(?:\\.|[^"\\])*(?:"|\\)?|'(?:\\.|[^'\\])*(?:'|\\)?|(?:bearer|basic)\s+[^\s&'"]+|[^\s&]+)"#;
+
+        // A setting such as DB_PASSWORD=..., password:..., "api_key": "..." or
+        // ?token=... in free text. No leading \b, because in DB_PASSWORD the
+        // underscore is a word character. A keyword straight after a colon is
+        // skipped, so arn:aws:secretsmanager:... in a summary stays whole.
+        let free_text_setting = (
+            format!(
+                r#"(?is)(^|[^:])((?:{SENSITIVE_WORDS})[\w-]*(?:\s*[:=]\s*|["']\s*:\s*)){VALUE}"#
+            ),
+            "${1}${2}[redacted]",
         );
-        let rules = [
-            (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b".to_owned(), REDACTED),
-            (r"\bglpat-[0-9A-Za-z_-]{20,}".to_owned(), REDACTED),
-            (r"\bgh[pousr]_[A-Za-z0-9]{36,}".to_owned(), REDACTED),
-            (r"\bgithub_pat_[A-Za-z0-9_]{20,}".to_owned(), REDACTED),
-            (r"\bxox[abprs]-[0-9A-Za-z-]{10,}".to_owned(), REDACTED),
-            (
-                r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+".to_owned(),
-                REDACTED,
-            ),
-            (setting, "${1}[redacted]"),
-            (
-                r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+".to_owned(),
-                "${1}[redacted]",
-            ),
-            (
-                r"(https://hooks\.slack\.com/services/)[A-Za-z0-9/_-]+".to_owned(),
-                "${1}[redacted]",
-            ),
-            // user:password@ in a URL, where the password may hold ? or #.
-            (r"://[^/\s:@]*:[^/\s]*@".to_owned(), "://[redacted]@"),
-            // Any other userinfo, such as a bare token, up to the last @.
-            (r"://[^/\s?#]*@".to_owned(), "://[redacted]@"),
-        ];
+        // Fields that name things (ARNs, refs, resource names) are full of
+        // colons, so there a bare colon never starts a value.
+        let identifier_setting = (
+            format!(r#"(?is)((?:{SENSITIVE_WORDS})[\w-]*(?:\s*=\s*|\s*:\s+|["']\s*:\s*)){VALUE}"#),
+            "${1}[redacted]",
+        );
+
+        let compile = |setting: (String, &'static str)| -> Vec<(Regex, &'static str)> {
+            [
+                (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b".to_owned(), REDACTED),
+                (r"\bglpat-[0-9A-Za-z_-]{20,}".to_owned(), REDACTED),
+                (r"\bgh[pousr]_[A-Za-z0-9]{36,}".to_owned(), REDACTED),
+                (r"\bgithub_pat_[A-Za-z0-9_]{20,}".to_owned(), REDACTED),
+                (r"\bxox[abprs]-[0-9A-Za-z-]{10,}".to_owned(), REDACTED),
+                (
+                    r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+".to_owned(),
+                    REDACTED,
+                ),
+                setting,
+                (
+                    r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+".to_owned(),
+                    "${1}[redacted]",
+                ),
+                (
+                    r"(https://hooks\.slack\.com/services/)[A-Za-z0-9/_-]+".to_owned(),
+                    "${1}[redacted]",
+                ),
+                // user:password@ in a URL, where the password may hold ? or #.
+                (r"://[^/\s:@]*:[^/\s]*@".to_owned(), "://[redacted]@"),
+                // Any other userinfo, such as a bare token, up to the last @.
+                (r"://[^/\s?#]*@".to_owned(), "://[redacted]@"),
+            ]
+            .into_iter()
+            .map(|(pattern, replacement)| {
+                (
+                    Regex::new(&pattern).expect("built-in redaction pattern is valid"),
+                    replacement,
+                )
+            })
+            .collect()
+        };
+
         Self {
-            rules: rules
-                .into_iter()
-                .map(|(pattern, replacement)| {
-                    (
-                        Regex::new(&pattern).expect("built-in redaction pattern is valid"),
-                        replacement,
-                    )
-                })
-                .collect(),
+            rules: compile(free_text_setting),
+            identifier_rules: compile(identifier_setting),
             sensitive_name: Regex::new(&format!("(?i)({SENSITIVE_WORDS})"))
                 .expect("sensitive name pattern is valid"),
         }
     }
 
+    /// Masks credentials in free text.
     #[must_use]
     pub fn redact_str<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        let mut current = Cow::Borrowed(s);
-        for (re, replacement) in &self.rules {
-            let replaced = match re.replace_all(&current, *replacement) {
-                Cow::Owned(owned) => Some(owned),
-                Cow::Borrowed(_) => None,
-            };
-            if let Some(owned) = replaced {
-                current = Cow::Owned(owned);
-            }
-        }
-        current
+        apply(&self.rules, s)
+    }
+
+    fn redact_identifier<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        apply(&self.identifier_rules, s)
     }
 
     /// Masks credentials in a change's free-text fields and diff.
     ///
     /// `actor` is left alone: it names who made the change.
     pub fn redact(&self, change: &mut IncomingChange) -> Result<(), CredentialInField> {
-        if matches!(self.redact_str(&change.raw_ref), Cow::Owned(_)) {
+        if matches!(self.redact_identifier(&change.raw_ref), Cow::Owned(_)) {
             return Err(CredentialInField("raw_ref"));
         }
         if let Some(revision) = &change.revision
-            && matches!(self.redact_str(revision), Cow::Owned(_))
+            && matches!(self.redact_identifier(revision), Cow::Owned(_))
         {
             return Err(CredentialInField("revision"));
         }
@@ -151,7 +163,9 @@ impl Redactor {
         .into_iter()
         .flatten()
         {
-            self.redact_in_place(field);
+            if let Cow::Owned(owned) = self.redact_identifier(field) {
+                *field = owned;
+            }
         }
         for link in &mut change.links {
             self.redact_in_place(link);
@@ -191,6 +205,16 @@ impl Redactor {
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
+}
+
+fn apply<'a>(rules: &[(Regex, &'static str)], s: &'a str) -> Cow<'a, str> {
+    let mut current = Cow::Borrowed(s);
+    for (pattern, replacement) in rules {
+        if let Cow::Owned(owned) = pattern.replace_all(&current, *replacement) {
+            current = Cow::Owned(owned);
+        }
+    }
+    current
 }
 
 #[cfg(test)]
@@ -272,6 +296,17 @@ mod tests {
                 "Authorization: Bearer abc.def-ghi",
                 "Authorization: [redacted]",
             ),
+            ("password:hunter2", "password:[redacted]"),
+            ("X-Api-Key:abc123 next", "X-Api-Key:[redacted] next"),
+            (
+                "Authorization:Basic dXNlcjpwYXNz",
+                "Authorization:[redacted]",
+            ),
+            ("token:abc", "token:[redacted]"),
+            (r#"api_key:"abc""#, "api_key:[redacted]"),
+            ("AUTH_KEY=abc", "AUTH_KEY=[redacted]"),
+            ("AUTH_HEADER: abc", "AUTH_HEADER: [redacted]"),
+            ("basicAuth=abc", "basicAuth=[redacted]"),
             (
                 "curl -H 'X: Bearer abc.def'",
                 "curl -H 'X: Bearer [redacted]'",
@@ -465,6 +500,30 @@ mod tests {
             change.diff,
             Some(
                 json!({"headers": {"Authorization": "[redacted]"}, "env": [{"name": "AUTH", "value": "[redacted]"}]})
+            )
+        );
+    }
+
+    #[test]
+    fn keeps_target_arns_whole() {
+        let mut change = change_with(&Value::Null, &[]);
+        let arn = "arn:aws:iam::123456789012:role/secret-reader:v2";
+        change.target.arn = Some(arn.into());
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(change.target.arn.as_deref(), Some(arn));
+    }
+
+    #[test]
+    fn redacts_auth_keys_with_suffix_or_camel_case() {
+        let mut change = change_with(
+            &json!({"AUTH_PASS": "a", "basicAuth": "b", "author_name": "dana", "oauth2Proxy": "on"}),
+            &[],
+        );
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(
+            change.diff,
+            Some(
+                json!({"AUTH_PASS": "[redacted]", "basicAuth": "[redacted]", "author_name": "dana", "oauth2Proxy": "on"})
             )
         );
     }
