@@ -101,6 +101,16 @@ pub async fn handle(
     let Ok(envelope) = serde_json::from_str::<Envelope>(body) else {
         return Handled::Unreadable;
     };
+    handle_envelope(envelope, store, redactor, now).await
+}
+
+/// Collects, redacts and stores one event, whatever it was read from.
+pub async fn handle_envelope(
+    envelope: Envelope,
+    store: &Store,
+    redactor: &Redactor,
+    now: OffsetDateTime,
+) -> Handled {
     let mut changes = Cloudtrail.collect(envelope, now);
     if changes.is_empty() {
         return Handled::Ignored;

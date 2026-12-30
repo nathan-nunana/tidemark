@@ -16,6 +16,7 @@ tidemark-core.workspace = true
 
 anyhow.workspace = true
 aws-config.workspace = true
+aws-sdk-cloudtrail.workspace = true
 aws-sdk-sqs.workspace = true
 axum.workspace = true
 clap.workspace = true

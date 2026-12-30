@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod cloudtrail;
+mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
 mod gitlab;
@@ -60,6 +61,26 @@ struct Args {
     #[arg(long, env = "TIDEMARK_CLOUDTRAIL_QUEUE_URL", conflicts_with = "demo")]
     cloudtrail_queue_url: Option<String>,
 
+    /// Regions to load past CloudTrail write calls from at startup, from the
+    /// event history. Needs cloudtrail:LookupEvents. Off without it.
+    #[arg(
+        long,
+        env = "TIDEMARK_CLOUDTRAIL_BACKFILL_REGIONS",
+        value_delimiter = ',',
+        conflicts_with = "demo"
+    )]
+    cloudtrail_backfill_regions: Vec<String>,
+
+    /// How many days back the first backfill of a region reaches. CloudTrail
+    /// keeps 90.
+    #[arg(
+        long,
+        env = "TIDEMARK_CLOUDTRAIL_BACKFILL_DAYS",
+        default_value_t = cloudtrail_backfill::MAX_DAYS,
+        value_parser = clap::value_parser!(u16).range(1..=90)
+    )]
+    cloudtrail_backfill_days: u16,
+
     /// Days to keep changes, counted from when each change happened.
     #[arg(
         long,
@@ -88,6 +109,11 @@ impl fmt::Debug for Args {
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
             )
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
+            .field(
+                "cloudtrail_backfill_regions",
+                &self.cloudtrail_backfill_regions,
+            )
+            .field("cloudtrail_backfill_days", &self.cloudtrail_backfill_days)
             .field("retention_days", &self.retention_days)
             .field("demo", &self.demo)
             .finish()
@@ -157,6 +183,21 @@ async fn main() -> anyhow::Result<()> {
     if let Some(queue_url) = args.cloudtrail_queue_url {
         tokio::spawn(cloudtrail_source::poll(
             queue_url,
+            store.clone(),
+            state.redactor.clone(),
+        ));
+    }
+
+    let backfill_regions: Vec<String> = args
+        .cloudtrail_backfill_regions
+        .into_iter()
+        .map(|region| region.trim().to_owned())
+        .filter(|region| !region.is_empty())
+        .collect();
+    if !backfill_regions.is_empty() {
+        tokio::spawn(cloudtrail_backfill::run(
+            backfill_regions,
+            args.cloudtrail_backfill_days,
             store.clone(),
             state.redactor.clone(),
         ));
@@ -258,6 +299,19 @@ mod tests {
             "s3cret-value",
         ]);
         assert!(!format!("{args:?}").contains("s3cret-value"), "{args:?}");
+    }
+
+    #[test]
+    fn backfill_takes_a_region_list_and_at_most_90_days() {
+        let args = Args::parse_from([
+            "tidemark",
+            "--cloudtrail-backfill-regions",
+            "eu-west-1,us-east-1",
+        ]);
+        assert_eq!(args.cloudtrail_backfill_regions, ["eu-west-1", "us-east-1"]);
+        assert_eq!(args.cloudtrail_backfill_days, 90);
+        assert!(Args::try_parse_from(["tidemark", "--cloudtrail-backfill-days", "91"]).is_err());
+        assert!(Args::try_parse_from(["tidemark", "--cloudtrail-backfill-days", "0"]).is_err());
     }
 
     #[test]
