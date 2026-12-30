@@ -109,7 +109,7 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
 ```
 
-The chart gives the agent get, list and watch on the seven types it watches, and nothing else: no Secrets, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
+The chart gives the agent get, list and watch on the seven types it watches and on Events, which explain why a workload is unhealthy, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
 
 Check it: on the Sources screen, `Kubernetes prod-eu-1` says **Yes** under "Names who", with "Audit log from CloudWatch Logs", and no warning. Then make a change and find it on the Changes screen with your IAM identity as the actor, usually within a minute:
 

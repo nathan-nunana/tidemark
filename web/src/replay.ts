@@ -46,6 +46,34 @@ const replaySchema = z.object({
   ),
 });
 
+const workloadFields = {
+  cluster: z.string(),
+  namespace: z.string(),
+  workload_kind: z.string(),
+  workload: z.string(),
+  service: z.string(),
+  text: z.string(),
+};
+
+const healthListSchema = z.object({
+  spans: z.array(
+    z.object({
+      ...workloadFields,
+      status: z.enum(['affected', 'failing']),
+      from: iso,
+      to: iso.optional(),
+    }),
+  ),
+  workloads: z.array(
+    z.object({ ...workloadFields, status: z.enum(['healthy', 'affected', 'failing']), since: iso }),
+  ),
+});
+
+/** Workload health an agent reported: unhealthy spans, and how each is now. */
+export type HealthList = z.infer<typeof healthListSchema>;
+
+const noHealth: HealthList = { spans: [], workloads: [] };
+
 export type Replay = z.infer<typeof replaySchema>;
 export type MapService = Replay['services'][number];
 export type Alert = Replay['alerts'][number];
@@ -59,8 +87,13 @@ export function statusAt(
   service: MapService,
   t: number,
 ): { status: HealthStatus; text: string } {
+  // A span still open at the end of the window covers the end too.
+  const end = ms(replay.end);
   const span = replay.health.find(
-    (s) => s.service === service.id && ms(s.from) <= t && t < ms(s.to),
+    (s) =>
+      s.service === service.id &&
+      ms(s.from) <= t &&
+      (t < ms(s.to) || (t === end && ms(s.to) === end)),
   );
   return span
     ? { status: span.status, text: span.text }
@@ -132,29 +165,37 @@ export type ReplayState =
 /** How far back Replay looks when there is no demo to play. */
 const WINDOW_MS = 2 * 60 * 60 * 1000;
 
-/** Nothing records health yet, so outside the demo Replay shows changes alone. */
-async function changesOnly(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps] = await Promise.all([
+/** Workload health from agents. A server that can't answer has none. */
+async function fetchHealth(init: RequestInit): Promise<HealthList> {
+  const response = await fetch('/v1/health-spans?since=2h', init);
+  if (!response.ok) return noHealth;
+  return healthListSchema.parse(await response.json());
+}
+
+/** The last 2 hours as recorded: changes, and workload health from agents. */
+async function recorded(init: RequestInit): Promise<ReplayState> {
+  const [response, gaps, health] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
+    fetchHealth(init),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
   }
   const { changes } = changeListSchema.parse(await response.json());
-  if (changes.length === 0) {
+  if (changes.length === 0 && health.workloads.length === 0 && health.spans.length === 0) {
     return {
       state: 'unavailable',
       reason:
-        'No changes in the last 2 hours. Replay shows changes until Tidemark collects health; start the server with --demo to see a sample incident',
+        'No changes in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
     };
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now()),
+    replay: replayFromChanges(changes, Date.now(), health),
     changes,
     gaps,
-    health: false,
+    health: health.workloads.length > 0 || health.spans.length > 0,
   };
 }
 
@@ -163,10 +204,15 @@ const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform
 
 /**
  * A replay of the last 2 hours with a node for each service that changed, or
- * for each target when a change names no service. It has no health spans,
- * alerts or links, because nothing records those yet.
+ * for each target when a change names no service, and for each workload an
+ * agent reported health for. Workloads are named by service, as changes are.
+ * It has no alerts or links, because nothing records those yet.
  */
-export function replayFromChanges(changes: readonly Change[], now: number): Replay {
+export function replayFromChanges(
+  changes: readonly Change[],
+  now: number,
+  health: HealthList = noHealth,
+): Replay {
   const nodes = new Map<
     string,
     { service?: string; resource?: string; source: Change['source']; count: number }
@@ -183,6 +229,16 @@ export function replayFromChanges(changes: readonly Change[], now: number): Repl
         count: 1,
       });
   }
+  for (const workload of [...health.workloads, ...health.spans]) {
+    if (!nodes.has(workload.service))
+      nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
+  }
+  // A node's text when no span covers the moment shown. A workload that is
+  // unhealthy now has a span saying so, and its text belongs to that span.
+  const current = new Map(
+    health.workloads.filter((w) => w.status === 'healthy').map((w) => [w.service, w.text]),
+  );
+  const end = new Date(now).toISOString();
   const rows = [0, 0, 0];
   let inside = 0;
   const services = [...nodes.entries()].map(([id, node]): MapService => {
@@ -197,15 +253,31 @@ export function replayFromChanges(changes: readonly Change[], now: number): Repl
       row,
       ...(node.service === undefined ? {} : { service: node.service }),
       ...(node.resource === undefined ? {} : { resource: node.resource }),
-      healthy: node.count === 1 ? '1 change' : `${String(node.count)} changes`,
+      healthy:
+        [
+          current.get(id),
+          node.count === 0
+            ? undefined
+            : node.count === 1
+              ? '1 change'
+              : `${String(node.count)} changes`,
+        ]
+          .filter((part) => part !== undefined)
+          .join(' · ') || 'No problems reported',
     };
   });
   return {
     start: new Date(now - WINDOW_MS).toISOString(),
-    end: new Date(now).toISOString(),
+    end,
     services,
     links: [],
-    health: [],
+    health: health.spans.map((span) => ({
+      service: span.service,
+      from: span.from,
+      to: span.to ?? end,
+      status: span.status,
+      text: span.text,
+    })),
     alerts: [],
   };
 }
@@ -215,7 +287,7 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
   try {
     const response = await fetch('/v1/demo/replay', init);
     if (response.status === 404) {
-      return await changesOnly(init);
+      return await recorded(init);
     }
     if (!response.ok) {
       return { state: 'failed', reason: `The server answered ${String(response.status)}` };

@@ -49,7 +49,7 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
-| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/webhooks/gitlab`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
+| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
@@ -110,11 +110,11 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | `--audit-tls-cert` | `TIDEMARK_AUDIT_TLS_CERT` | PEM certificate chain the audit intake serves; the webhook kubeconfig's `certificate-authority` must trust it |
 | `--audit-tls-key` | `TIDEMARK_AUDIT_TLS_KEY` | PEM private key for `--audit-tls-cert` |
 
-The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or read on Secrets it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types and on Events, with no access to Secrets or Pods and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or read on Secrets it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
 
 The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy, a certificate and the webhook config. The intake serves HTTPS only, because the API server reads the webhook config as a kubeconfig and client-go sends a kubeconfig's token only over TLS: with an `http://` server, every batch arrives without its token and is refused. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. A `kubectl scale` also has to match the replica count it asked for, because Kubernetes records no write time for a scale. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 
-Nothing records health yet, so without `--demo` the Replay screen shows changes alone.
+The agent also reports each workload's health from its ready, desired and updated pod counts, with the first Warning Event that explains any trouble. A workload is failing when no pod it wants is ready, and affected when some aren't or when a rollout's new pods fail while old ones still serve. The Replay screen colours it for as long as it was unhealthy.
 
 ## API
 
@@ -126,7 +126,9 @@ Nothing records health yet, so without `--demo` the Replay screen shows changes 
 | `GET /v1/changes/{id}` | One change |
 | `POST /v1/heartbeat` | Agents send `{"cluster", "audit", "extra_permissions"}` every 30 seconds with the ingest token: the cluster, its audit log readers, and what the agent can do beyond reading, such as `["patch deployments.apps"]`. Answers `{"previous": "<RFC 3339>"}`, or `null` the first time. A heartbeat more than 2 minutes after the last records a gap |
 | `GET /v1/gaps` | Times an agent wasn't heard from, overlapping `since` and `until` (as for changes): `{"gaps": [{"cluster", "from", "to"}]}`. `to` is left out while the agent is still silent |
-| `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404, because nothing records health yet |
+| `POST /v1/health-reports` | Agents send 1 to 1000 `{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "at"}` with the ingest token when a workload's health moves. `status` is `healthy`, `affected`, `failing` or `gone`. Credentials in `text` are masked, and a report that repeats the latest is skipped. Answers `202 {"stored": n}` |
+| `GET /v1/health-spans` | Workload health overlapping `since` and `until` (as for changes): `{"spans": [{"cluster", "namespace", "workload_kind", "workload", "service", "status", "text", "from", "to"}], "workloads": [{..., "status", "text", "since"}]}`. `to` is left out while a span is current. `workloads` is each workload's state now. Scoped to the reader's namespaces |
+| `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 
 Errors are JSON: `{"error": "..."}`.

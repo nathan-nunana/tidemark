@@ -249,7 +249,12 @@ describe('Replay screen', () => {
     observed_at: '2026-12-30T02:17:00Z',
   });
 
-  function stubReplay(replay: Response, changes = [revoke], gaps: Gap[] = []) {
+  function stubReplay(
+    replay: Response,
+    changes = [revoke],
+    gaps: Gap[] = [],
+    health: unknown = { spans: [], workloads: [] },
+  ) {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) => {
@@ -257,6 +262,7 @@ describe('Replay screen', () => {
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
+        if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
         return Promise.resolve(Response.json({ changes }));
       }),
     );
@@ -304,6 +310,33 @@ describe('Replay screen', () => {
       "Health isn't collected yet",
     );
     expect(screen.getByRole('button', { name: /^orders-db/ })).toHaveTextContent('1 change');
+  });
+
+  it('shows a failing workload from the health an agent reported', async () => {
+    const now = new Date();
+    const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
+    const checkout = {
+      cluster: 'prod',
+      namespace: 'shop',
+      workload_kind: 'Deployment',
+      workload: 'checkout',
+      service: 'checkout',
+    };
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [], [], {
+      spans: [
+        { ...checkout, status: 'failing', text: '0 of 3 ready: BackOff', from: minutesAgo(5) },
+      ],
+      workloads: [
+        { ...checkout, status: 'failing', text: '0 of 3 ready: BackOff', since: minutesAgo(5) },
+      ],
+    });
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    fireEvent.change(slider, { target: { value: String(Date.parse(minutesAgo(1))) } });
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('1 service not healthy');
+    expect(screen.getByRole('button', { name: /^checkout/ })).toHaveTextContent(
+      '0 of 3 ready: BackOff',
+    );
   });
 
   it('draws agent gaps on the changes row', async () => {

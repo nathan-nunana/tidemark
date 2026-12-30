@@ -12,7 +12,7 @@ use reqwest::{StatusCode, header};
 use serde_json::Value;
 use tidemark_core::IncomingChange;
 
-use crate::audit::Attribution;
+use crate::{audit::Attribution, health::HealthReport};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Notify;
 
@@ -210,6 +210,11 @@ impl Server {
 
     pub async fn send(&self, batch: Vec<IncomingChange>) -> Result<(), SendError> {
         self.post("/v1/events", &batch).await.map(drop)
+    }
+
+    /// Sends workload health transitions.
+    pub async fn report_health(&self, batch: Vec<HealthReport>) -> Result<(), SendError> {
+        self.post("/v1/health-reports", &batch).await.map(drop)
     }
 
     /// Names who made changes sent earlier.

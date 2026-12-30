@@ -4,6 +4,7 @@ mod agents;
 mod audit;
 mod changes;
 mod demo;
+mod health;
 mod ingest;
 mod sources;
 mod webhooks;
@@ -23,6 +24,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
         .merge(agents::heartbeat_routes(state))
+        .merge(health::report_routes(state))
+        .merge(health::routes(state))
         .merge(agents::routes(state))
         .merge(changes::routes(state))
         .merge(audit::routes(state))
@@ -36,6 +39,7 @@ pub fn intake_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
         .merge(agents::heartbeat_routes(state))
+        .merge(health::report_routes(state))
         .merge(webhooks::routes(state))
 }
 

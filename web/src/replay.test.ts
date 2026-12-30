@@ -95,3 +95,75 @@ describe('replayFromChanges', () => {
     expect(nodeFor(replay, searchChange)?.id).toBe('search-config');
   });
 });
+
+describe('replayFromChanges with workload health', () => {
+  const now = ms('2026-12-30T04:00:00Z');
+  const workload = {
+    cluster: 'prod',
+    namespace: 'shop',
+    workload_kind: 'Deployment',
+  };
+  const replay = replayFromChanges(
+    [change({ id: 'a', service: 'checkout', occurred_at: '2026-12-30T03:10:00Z' })],
+    now,
+    {
+      spans: [
+        {
+          ...workload,
+          workload: 'checkout',
+          service: 'checkout',
+          status: 'failing',
+          text: '0 of 3 ready: BackOff',
+          from: '2026-12-30T03:12:00Z',
+          to: '2026-12-30T03:30:00Z',
+        },
+        {
+          ...workload,
+          workload: 'orders',
+          service: 'orders',
+          status: 'affected',
+          text: '1 of 2 ready',
+          from: '2026-12-30T03:50:00Z',
+        },
+      ],
+      workloads: [
+        {
+          ...workload,
+          workload: 'checkout',
+          service: 'checkout',
+          status: 'healthy',
+          text: '3 of 3 ready',
+          since: '2026-12-30T03:30:00Z',
+        },
+        {
+          ...workload,
+          workload: 'orders',
+          service: 'orders',
+          status: 'affected',
+          text: '1 of 2 ready',
+          since: '2026-12-30T03:50:00Z',
+        },
+      ],
+    },
+  );
+
+  it('adds a node for each workload, with the text of a healthy one now', () => {
+    expect(replay.services.map((s) => [s.id, s.healthy])).toEqual([
+      ['checkout', '3 of 3 ready · 1 change'],
+      // Its trouble is told by its span, not by the times before it.
+      ['orders', 'No problems reported'],
+    ]);
+  });
+
+  it('colours a workload while it was unhealthy, up to now when still', () => {
+    const [checkout, orders] = replay.services;
+    if (!checkout || !orders) throw new Error('both nodes are drawn');
+    expect(statusAt(replay, checkout, ms('2026-12-30T03:20:00Z'))).toEqual({
+      status: 'failing',
+      text: '0 of 3 ready: BackOff',
+    });
+    expect(statusAt(replay, checkout, ms('2026-12-30T03:31:00Z')).status).toBe('healthy');
+    expect(statusAt(replay, orders, ms('2026-12-30T03:59:59Z')).status).toBe('affected');
+    expect(statusAt(replay, orders, ms(replay.end)).status).toBe('affected');
+  });
+});

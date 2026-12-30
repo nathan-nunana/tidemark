@@ -29,6 +29,7 @@ use time::OffsetDateTime;
 use crate::{
     configmap::Hasher,
     diff,
+    health::Health,
     object::{Watched, summarise},
     push::Buffer,
 };
@@ -343,6 +344,7 @@ pub async fn run<K: Watched>(
     hasher: Hasher,
     offline_since: Option<OffsetDateTime>,
     buffer: Buffer,
+    health: Health,
 ) {
     let mut tracker = Tracker::<K>::new(cluster, hasher, offline_since);
     let kind = K::kind(&()).into_owned();
@@ -355,7 +357,9 @@ pub async fn run<K: Watched>(
                 if matches!(event, watcher::Event::InitDone) {
                     tracing::info!(kind, "listed");
                 }
-                for change in tracker.collect(event, OffsetDateTime::now_utc()) {
+                let now = OffsetDateTime::now_utc();
+                health.observe(&event, now);
+                for change in tracker.collect(event, now) {
                     tracing::debug!(kind, summary = change.summary, "change");
                     buffer.push(change);
                 }

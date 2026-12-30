@@ -96,6 +96,20 @@ pub struct AgentReport {
     pub extra_permissions: Option<Vec<String>>,
 }
 
+/// A workload's health from `at` until the next report for the same
+/// workload. `status` is `healthy`, `affected`, `failing` or `gone`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    pub cluster: String,
+    pub namespace: String,
+    pub workload_kind: String,
+    pub workload: String,
+    pub service: String,
+    pub status: String,
+    pub text: String,
+    pub at: OffsetDateTime,
+}
+
 /// A sign-in that is waiting for the identity provider's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Login {
@@ -322,8 +336,104 @@ impl Store {
             .bind(kubernetes)
             .execute(&mut *tx)
             .await?;
+        // Keep each workload's latest report, which says how it is now,
+        // unless the workload is gone.
+        sqlx::query(
+            "DELETE FROM health WHERE at < ? AND (status = 'gone' OR id <> \
+             (SELECT latest.id FROM health latest \
+              WHERE latest.cluster = health.cluster AND latest.namespace = health.namespace \
+              AND latest.workload_kind = health.workload_kind \
+              AND latest.workload = health.workload \
+              ORDER BY latest.at DESC, latest.id DESC LIMIT 1))",
+        )
+        .bind(kubernetes)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(deleted)
+    }
+
+    /// Stores health reports, skipping any that repeat the workload's latest
+    /// status and text. Returns how many were stored.
+    pub async fn record_health(&self, reports: &[HealthReport]) -> anyhow::Result<usize> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut stored = 0;
+        for report in reports {
+            let latest: Option<(String, String)> = sqlx::query_as(
+                "SELECT status, text FROM health \
+                 WHERE cluster = ? AND namespace = ? AND workload_kind = ? AND workload = ? \
+                 ORDER BY at DESC, id DESC LIMIT 1",
+            )
+            .bind(&report.cluster)
+            .bind(&report.namespace)
+            .bind(&report.workload_kind)
+            .bind(&report.workload)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if latest.is_some_and(|(status, text)| status == report.status && text == report.text) {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO health \
+                 (cluster, namespace, workload_kind, workload, service, status, text, at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&report.cluster)
+            .bind(&report.namespace)
+            .bind(&report.workload_kind)
+            .bind(&report.workload)
+            .bind(&report.service)
+            .bind(&report.status)
+            .bind(&report.text)
+            .bind(unix_millis(report.at))
+            .execute(&mut *tx)
+            .await?;
+            stored += 1;
+        }
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Health reports from `since` to `until`, plus each workload's last
+    /// report before `since`, which says how it was when the window opened.
+    /// Ordered by workload, then time.
+    pub async fn health_history(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> anyhow::Result<Vec<HealthReport>> {
+        /// cluster, namespace, workload kind, workload, service, status, text, at
+        type Row = (String, String, String, String, String, String, String, i64);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT cluster, namespace, workload_kind, workload, service, status, text, at \
+                 FROM health WHERE (at >= ?1 AND at <= ?2) OR id = \
+                 (SELECT before.id FROM health before \
+                  WHERE before.cluster = health.cluster AND before.namespace = health.namespace \
+                  AND before.workload_kind = health.workload_kind \
+                  AND before.workload = health.workload AND before.at < ?1 \
+                  ORDER BY before.at DESC, before.id DESC LIMIT 1) \
+                 ORDER BY cluster, namespace, workload_kind, workload, at, id",
+        )
+        .bind(unix_millis(since))
+        .bind(unix_millis(until))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(cluster, namespace, workload_kind, workload, service, status, text, at)| {
+                    Ok(HealthReport {
+                        cluster,
+                        namespace,
+                        workload_kind,
+                        workload,
+                        service,
+                        status,
+                        text,
+                        at: from_unix_millis(at)?,
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Names who made changes that were stored as `unknown`. An actor only
@@ -1577,6 +1687,51 @@ pub(crate) mod tests {
             .collect();
         refs.sort();
         assert_eq!(refs, ["aws-1h", "gitlab-1h", "k8s-3h"]);
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_each_workloads_latest_health_unless_gone() {
+        let store = memory_store().await;
+        let report = |workload: &str, status: &str, at| HealthReport {
+            cluster: "prod".into(),
+            namespace: "shop".into(),
+            workload_kind: "Deployment".into(),
+            workload: workload.into(),
+            service: workload.into(),
+            status: status.into(),
+            text: status.into(),
+            at,
+        };
+        store
+            .record_health(&[
+                report("web", "failing", datetime!(2026-12-30 00:00 UTC)),
+                report("web", "healthy", datetime!(2026-12-30 01:00 UTC)),
+                report("old", "gone", datetime!(2026-12-30 00:30 UTC)),
+                report("api", "affected", datetime!(2026-12-30 03:00 UTC)),
+            ])
+            .await
+            .unwrap();
+        store
+            .delete_older_than(&everything_before(datetime!(2026-12-30 02:00 UTC)))
+            .await
+            .unwrap();
+        let kept: Vec<(String, String)> = store
+            .health_history(
+                datetime!(2026-12-30 00:00 UTC),
+                datetime!(2026-12-31 00:00 UTC),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.workload, r.status))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("api".to_owned(), "affected".to_owned()),
+                ("web".to_owned(), "healthy".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

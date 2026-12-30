@@ -15,7 +15,7 @@ use kube::Resource;
 use serde_json::Value;
 use tidemark_core::{Kind, commit_sha};
 
-use crate::{configmap::Hasher, diff};
+use crate::{configmap::Hasher, diff, health::Readiness};
 
 /// How many changed fields a summary names before it says "and N more".
 const SUMMARY_FIELDS: usize = 3;
@@ -39,6 +39,11 @@ pub trait Watched:
     /// Commit SHAs, image digests or pipeline IDs shared with other sources.
     fn revisions(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// For a workload, how many of the pods it wants are ready.
+    fn readiness(&self) -> Option<Readiness> {
+        None
     }
 }
 
@@ -125,6 +130,21 @@ impl Watched for Deployment {
     fn revisions(&self) -> Vec<String> {
         workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
     }
+    fn readiness(&self) -> Option<Readiness> {
+        Some(Readiness {
+            ready: self
+                .status
+                .as_ref()
+                .and_then(|s| s.ready_replicas)
+                .unwrap_or(0),
+            desired: self.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1),
+            updated: self
+                .status
+                .as_ref()
+                .and_then(|s| s.updated_replicas)
+                .unwrap_or(0),
+        })
+    }
 }
 
 impl Watched for StatefulSet {
@@ -137,6 +157,21 @@ impl Watched for StatefulSet {
     fn revisions(&self) -> Vec<String> {
         workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
     }
+    fn readiness(&self) -> Option<Readiness> {
+        Some(Readiness {
+            ready: self
+                .status
+                .as_ref()
+                .and_then(|s| s.ready_replicas)
+                .unwrap_or(0),
+            desired: self.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1),
+            updated: self
+                .status
+                .as_ref()
+                .and_then(|s| s.updated_replicas)
+                .unwrap_or(0),
+        })
+    }
 }
 
 impl Watched for DaemonSet {
@@ -148,6 +183,15 @@ impl Watched for DaemonSet {
     }
     fn revisions(&self) -> Vec<String> {
         workload_revisions(&self.metadata, self.spec.as_ref().map(|s| &s.template))
+    }
+    /// A `DaemonSet` wants one pod on each node it is scheduled to.
+    fn readiness(&self) -> Option<Readiness> {
+        let status = self.status.as_ref();
+        Some(Readiness {
+            ready: status.map_or(0, |s| s.number_ready),
+            desired: status.map_or(0, |s| s.desired_number_scheduled),
+            updated: status.and_then(|s| s.updated_number_scheduled).unwrap_or(0),
+        })
     }
 }
 

@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- The agent reports workload health: failing, affected or healthy from each Deployment, StatefulSet and DaemonSet's ready, desired and updated pods, with the first Warning Event that explains it. A rollout whose new pods fail while old ones serve is affected. `POST /v1/health-reports` and `GET /v1/health-spans`.
+- The Replay screen colours real workloads while they were unhealthy, without `--demo`.
+
+### Changed
+
+- The agent's ClusterRole reads Events. It still has no access to Secrets or Pods.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

@@ -3,7 +3,8 @@
 # the RBAC from the agent's Helm chart, and checks that an image change
 # on a Deployment reaches the server within 30 seconds. The cluster posts its
 # audit log to the agent, so the test also checks that the change names who
-# made it and that a Secret change shows up without its value.
+# made it and that a Secret change shows up without its value, and that a
+# Deployment whose image cannot be pulled is reported failing with the reason.
 #
 # Needs kind, kubectl, helm, docker, cargo, curl, python3 and openssl. Set KEEP_CLUSTER=1 to
 # keep the cluster.
@@ -235,3 +236,18 @@ rows = [r for r in json.load(sys.stdin)["sources"] if r["source"] == "kubernetes
 print(" ".join("%s=%s" % (r.get("name"), r["names_who"]) for r in rows))')
 [[ $names_who == *"=True"* ]] || fail "the Sources list doesn't say the cluster names who: $names_who"
 echo "PASS: the Sources list says the cluster names who"
+
+# A Deployment whose image can't be pulled fails, and its health says why.
+kubectl create deployment broken --image=registry.invalid/tidemark/missing:1
+broken_health() {
+  curl -fsS "http://127.0.0.1:$port/v1/health-spans?since=10m" | python3 -c 'import json, sys
+spans = [s for s in json.load(sys.stdin)["spans"] if s["workload"] == "broken"]
+print("%s|%s" % (spans[-1]["status"], spans[-1]["text"]) if spans else "none")'
+}
+for _ in $(seq 90); do
+  [[ $(broken_health) == failing*[Pp]ull* ]] && break
+  sleep 1
+done
+[[ $(broken_health) == failing*[Pp]ull* ]] ||
+  fail "the broken Deployment's health is \"$(broken_health)\", not failing with a pull error, after 90 seconds"
+echo "PASS: a Deployment that can't pull its image is failing, with the reason"
