@@ -12,6 +12,7 @@ use axum::{
     response::Response,
     routing::post,
 };
+use axum_server::tls_rustls::RustlsConfig;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
@@ -38,9 +39,12 @@ struct Intake {
     actors: Buffer<Attribution>,
 }
 
-/// Serves `POST /audit` on a bound listener until the process stops.
+/// Serves `POST /audit` over HTTPS on a bound listener until the process
+/// stops. It must be HTTPS: the API server reads its audit webhook config as
+/// a kubeconfig, and client-go sends a kubeconfig's token only over TLS.
 pub async fn serve_intake(
     listener: tokio::net::TcpListener,
+    tls: RustlsConfig,
     token: Arc<str>,
     cluster: Arc<str>,
     changes: Buffer,
@@ -49,7 +53,15 @@ pub async fn serve_intake(
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(%addr, "receiving audit events");
     }
-    if let Err(err) = axum::serve(listener, intake(token, cluster, changes, actors)).await {
+    let app = intake(token, cluster, changes, actors).into_make_service();
+    let served = match listener.into_std() {
+        Ok(listener) => match axum_server::tls_rustls::from_tcp_rustls(listener, tls) {
+            Ok(server) => server.serve(app).await,
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = served {
         tracing::error!(error = %err, "the audit intake stopped");
     }
 }
@@ -90,6 +102,8 @@ async fn require_token(
     if presented.is_some_and(|t| bool::from(t.as_bytes().ct_eq(intake.token.as_bytes()))) {
         Ok(next.run(request).await)
     } else {
+        // Said out loud: a webhook config without the token loses every actor.
+        tracing::warn!("refused audit events without the right token");
         Err(StatusCode::UNAUTHORIZED)
     }
 }

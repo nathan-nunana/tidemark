@@ -5,7 +5,7 @@
 # audit log to the agent, so the test also checks that the change names who
 # made it and that a Secret change shows up without its value.
 #
-# Needs kind, kubectl, docker, cargo, curl and python3. Set KEEP_CLUSTER=1 to
+# Needs kind, kubectl, docker, cargo, curl, python3 and openssl. Set KEEP_CLUSTER=1 to
 # keep the cluster.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ fail() {
   exit 1
 }
 
-for tool in kind kubectl docker cargo curl python3; do
+for tool in kind kubectl docker cargo curl python3 openssl; do
   command -v "$tool" >/dev/null || { echo "kind-test needs $tool on PATH" >&2; exit 1; }
 done
 
@@ -52,8 +52,13 @@ else
     tr ' ' '\n' | grep -m1 '\.')
 fi
 [[ -n $host ]] || fail "could not find the address the API server reaches this host at"
-echo "audit webhook: http://$host:$audit_port/audit"
+echo "audit webhook: https://$host:$audit_port/audit"
 mkdir "$work/audit"
+# The API server sends the webhook's token only over TLS, so the intake
+# serves a self-signed certificate for the address the API server dials.
+if [[ $host =~ ^[0-9.]+$ ]]; then san="IP:$host"; else san="DNS:$host"; fi
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=tidemark-agent" \
+  -addext "subjectAltName=$san" -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
 # Like EKS: Secrets and ConfigMaps at Metadata level, other writes with bodies.
 cat >"$work/audit/policy.yaml" <<POLICY
 apiVersion: audit.k8s.io/v1
@@ -77,7 +82,9 @@ apiVersion: v1
 kind: Config
 clusters:
   - name: tidemark-agent
-    cluster: { server: "http://$host:$audit_port/audit" }
+    cluster:
+      server: "https://$host:$audit_port/audit"
+      certificate-authority-data: $(base64 <"$work/tls.crt" | tr -d '\n')
 users:
   - name: kube-apiserver
     user: { token: $audit_token }
@@ -147,7 +154,8 @@ pids+=($!)
 
 KUBECONFIG="$work/kubeconfig" RUST_LOG=info,tidemark_agent::audit=debug,tidemark_agent::audit_source=debug target/debug/tidemark-agent --server-url "http://127.0.0.1:$port" \
   --ingest-token "$token" --cluster kind --hmac-key "$(openssl rand -hex 32)" \
-  --audit-listen "0.0.0.0:$audit_port" --audit-token "$audit_token" >"$work/agent.log" 2>&1 &
+  --audit-listen "0.0.0.0:$audit_port" --audit-token "$audit_token" \
+  --audit-tls-cert "$work/tls.crt" --audit-tls-key "$work/tls.key" >"$work/agent.log" 2>&1 &
 pids+=($!)
 
 # Wait for the agent's baseline of Deployments, so the change isn't folded into it.
