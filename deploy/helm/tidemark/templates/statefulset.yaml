@@ -19,6 +19,7 @@ spec:
       annotations:
         checksum/teams: {{ $oidc.teams | sha256sum }}
         checksum/services: {{ .Values.services | sha256sum }}
+        checksum/ranking: {{ .Values.ranking | default "" | sha256sum }}
     spec:
       serviceAccountName: {{ include "tidemark.name" . }}
       securityContext:
@@ -56,6 +57,9 @@ spec:
             {{- end }}
             {{- if .Values.services }}
             - --services-file=/etc/tidemark-services/services.yaml
+            {{- end }}
+            {{- if .Values.ranking }}
+            - --ranking-file=/etc/tidemark-ranking/ranking.yaml
             {{- end }}
           env:
             - name: TIDEMARK_INGEST_TOKEN
@@ -126,11 +130,16 @@ spec:
               mountPath: /etc/tidemark-services
               readOnly: true
             {{- end }}
+            {{- if .Values.ranking }}
+            - name: ranking
+              mountPath: /etc/tidemark-ranking
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if or $oidc.enabled .Values.services }}
+      {{- if or $oidc.enabled .Values.services .Values.ranking }}
       volumes:
         {{- if $oidc.enabled }}
         - name: teams
@@ -141,6 +150,11 @@ spec:
         - name: services
           configMap:
             name: {{ include "tidemark.name" . }}-services
+        {{- end }}
+        {{- if .Values.ranking }}
+        - name: ranking
+          configMap:
+            name: {{ include "tidemark.name" . }}-ranking
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

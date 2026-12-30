@@ -9,6 +9,7 @@ import {
   ms,
   nodeFor,
   statusAt,
+  useCauses,
   useReplay,
 } from './replay.ts';
 
@@ -166,6 +167,7 @@ function Replayer({
   };
 
   const node = replay.services.find((s) => s.id === selected);
+  const firing = alertAt(replay, t);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5">
@@ -178,7 +180,14 @@ function Replayer({
           selected={selected}
           onSelect={setSelected}
         />
-        {node && <ThenAndNow replay={replay} changes={changes} node={node} t={t} health={health} />}
+        <div className="flex min-h-0 min-w-0 flex-col gap-2.5">
+          {firing?.id !== undefined && (
+            <LikelyCauses replay={replay} alertId={firing.id} onSelect={setSelected} />
+          )}
+          {node && (
+            <ThenAndNow replay={replay} changes={changes} node={node} t={t} health={health} />
+          )}
+        </div>
       </div>
       <TimeSlider
         replay={replay}
@@ -393,6 +402,78 @@ function ServiceMap({
   );
 }
 
+/** The top causes the server ranked for the alert firing now, with why. */
+function LikelyCauses({
+  replay,
+  alertId,
+  onSelect,
+}: {
+  replay: Replay;
+  alertId: number;
+  onSelect: (id: string) => void;
+}) {
+  const causes = useCauses(alertId);
+  let body: ReactNode;
+  if (causes.state === 'loading') {
+    body = <p className="text-t3 m-0">Ranking the changes before the alert</p>;
+  } else if (causes.state === 'failed') {
+    body = <p className="text-t3 m-0">Could not rank the changes: {causes.reason}</p>;
+  } else if (causes.causes.length === 0) {
+    body = <p className="text-t3 m-0">No changes you can see came before the alert.</p>;
+  } else {
+    body = (
+      <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
+        {causes.causes.slice(0, 3).map((cause, index) => {
+          const last = cause.changes[cause.changes.length - 1] ?? cause.changes[0];
+          const node = last ? nodeFor(replay, last) : undefined;
+          return (
+            <li key={cause.change_set_id}>
+              <button
+                type="button"
+                disabled={!node}
+                onClick={() => {
+                  if (node) onSelect(node.id);
+                }}
+                className="bg-surface enabled:hover:bg-hover flex w-full gap-2.5 rounded-[11px] px-3 py-2 text-left"
+              >
+                <span className="text-accent font-semibold tabular-nums">{index + 1}</span>
+                <span className="flex min-w-0 flex-col gap-1">
+                  <span className="leading-tight font-semibold">{last?.summary}</span>
+                  <span className="text-secondary text-t2 flex flex-col leading-snug">
+                    {cause.reasons.map((reason) => (
+                      <span key={reason.rule}>
+                        <span className="text-t3 inline-block w-7 tabular-nums">
+                          {reason.points > 0 ? '+' : ''}
+                          {reason.points}
+                        </span>
+                        {reason.text}
+                      </span>
+                    ))}
+                  </span>
+                  {cause.late && (
+                    <span className="text-secondary text-t3">
+                      Arrived after the alert fired, so a ranking at the time would have missed it
+                    </span>
+                  )}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    );
+  }
+  return (
+    <section
+      aria-label="Likely causes"
+      className="bg-panel flex max-h-[60%] min-h-0 shrink-0 flex-col gap-2 overflow-auto rounded-2xl px-4 py-3.5"
+    >
+      <h3 className="text-title m-0 leading-tight font-semibold">Likely causes</h3>
+      {body}
+    </section>
+  );
+}
+
 function ThenAndNow({
   replay,
   changes,
@@ -416,7 +497,7 @@ function ThenAndNow({
   return (
     <aside
       aria-label="Then and now"
-      className="bg-panel flex min-h-0 min-w-0 flex-col gap-4 overflow-auto rounded-2xl px-4 py-3.5"
+      className="bg-panel flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-auto rounded-2xl px-4 py-3.5"
     >
       <div>
         <h3 className="text-title m-0 leading-tight font-semibold">{node.name}</h3>

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tidemark_core::{IncomingChange, Redactor};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
-use crate::store::Store;
+use crate::{services::Services, store::Store};
 
 const FIXTURE: &str = include_str!("../demo/checkout-outage.json");
 const REPLAY_FIXTURE: &str = include_str!("../demo/checkout-outage-replay.json");
@@ -84,6 +84,9 @@ pub enum HealthStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Alert {
+    /// The stored alert's id, once [`record_alert`] has stored it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
     pub service: String,
     pub title: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -117,6 +120,52 @@ pub fn replay(now: OffsetDateTime) -> anyhow::Result<Replay> {
         alert.resolved_at = alert.resolved_at.map(|at| at + shift);
     }
     Ok(replay)
+}
+
+/// The demo's alert as Tidemark stores alerts.
+pub fn alert(replay: &Replay) -> Option<crate::store::Alert> {
+    replay.alerts.first().map(|alert| crate::store::Alert {
+        source: "demo".to_owned(),
+        fingerprint: "checkout-outage".to_owned(),
+        name: alert.title.clone(),
+        summary: alert.title.clone(),
+        severity: None,
+        cluster: None,
+        namespace: None,
+        service: Some(alert.service.clone()),
+        aws_account: None,
+        url: None,
+        started_at: alert.fired_at,
+        ended_at: alert.resolved_at,
+    })
+}
+
+/// Stores the demo's alert, so it can be ranked, and notes its id in the
+/// replay.
+pub async fn record_alert(store: &Store, replay: &mut Replay) -> anyhow::Result<()> {
+    let Some(alert) = alert(replay) else {
+        return Ok(());
+    };
+    store.record_alerts(std::slice::from_ref(&alert)).await?;
+    let stored = store
+        .alerts_between(alert.started_at, alert.started_at)
+        .await?
+        .into_iter()
+        .find(|stored| stored.alert.fingerprint == alert.fingerprint)
+        .context("the demo alert was not stored")?;
+    replay.alerts[0].id = Some(stored.id);
+    Ok(())
+}
+
+/// What each service in the demo depends on, from the links its map draws,
+/// which run from what is depended on to what depends on it.
+pub fn services(replay: &Replay) -> Services {
+    Services::from_links(
+        replay
+            .links
+            .iter()
+            .map(|[upstream, downstream]| (downstream.as_str(), upstream.as_str())),
+    )
 }
 
 /// Redacts and stores the demo changes the way agent data is stored, each with

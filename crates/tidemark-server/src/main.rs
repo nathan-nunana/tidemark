@@ -6,6 +6,7 @@ mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
 mod gitlab;
+mod ranking;
 mod retention;
 mod services;
 mod store;
@@ -159,6 +160,11 @@ struct Args {
     #[arg(long, env = "TIDEMARK_SERVICES_FILE")]
     services_file: Option<std::path::PathBuf>,
 
+    /// YAML file with the ranking rules' weights and windows. See
+    /// deploy/ranking.example.yaml. Without it, the defaults there apply.
+    #[arg(long, env = "TIDEMARK_RANKING_FILE")]
+    ranking_file: Option<std::path::PathBuf>,
+
     /// Start with a sample incident in a throwaway in-memory database, so the
     /// UI has something to show before any source is connected.
     #[arg(long, env = "TIDEMARK_DEMO")]
@@ -200,9 +206,32 @@ impl fmt::Debug for Args {
             .field("public_url", &self.public_url)
             .field("teams_file", &self.teams_file)
             .field("services_file", &self.services_file)
+            .field("ranking_file", &self.ranking_file)
             .field("demo", &self.demo)
             .finish()
     }
+}
+
+/// Loads the demo incident and its alert. Without a services file, the demo's
+/// map says what depends on what.
+async fn load_demo(
+    store: &store::Store,
+    state: &mut app::AppState,
+    own_services: bool,
+) -> anyhow::Result<()> {
+    let now = time::OffsetDateTime::now_utc();
+    let loaded = demo::load_changes(store, &state.redactor, now).await?;
+    let mut replay = demo::replay(now)?;
+    demo::record_alert(store, &mut replay).await?;
+    if own_services {
+        state.services = Arc::new(demo::services(&replay));
+    }
+    state.demo = Some(Arc::new(replay));
+    tracing::info!(
+        changes = loaded,
+        "loaded the demo incident into an in-memory database"
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -251,6 +280,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = &args.services_file {
         state.services = Arc::new(services::Services::load(path)?);
     }
+    if let Some(path) = &args.ranking_file {
+        state.ranking = Arc::new(ranking::Rules::load(path)?);
+    }
     if let Some(token) = args.alert_token.take() {
         // A blank token would let a blank Authorization header through.
         anyhow::ensure!(!token.trim().is_empty(), "--alert-token must not be blank");
@@ -285,13 +317,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     if args.demo {
-        let now = time::OffsetDateTime::now_utc();
-        let loaded = demo::load_changes(&store, &state.redactor, now).await?;
-        state.demo = Some(std::sync::Arc::new(demo::replay(now)?));
-        tracing::info!(
-            changes = loaded,
-            "loaded the demo incident into an in-memory database"
-        );
+        load_demo(&store, &mut state, args.services_file.is_none()).await?;
     }
     tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
 

@@ -80,12 +80,12 @@ v0.2 started before v0.1's gate was met, with the parts ranking builds on.
 | --- | --- | --- |
 | 1. Service links | `services.yaml` with what each service depends on, `GET /v1/service-links`, and links on the Replay map that colour when both ends are unhealthy | A failing dependency shows its link to the service that needs it |
 | 2. Alert webhooks | `/v1/alerts` for Alertmanager, Grafana and PagerDuty, stored with their labels and start time, and alert markers on Replay from real alerts | An Alertmanager alert appears on the slider at its start time |
-| 3. Ranking | The design doc's scoring rules with weights in a config file, the rules that fired shown with each result, re-ranking at 5 and 15 minutes, and mapping of unlabelled workloads and AWS resources onto services in `services.yaml` | The demo incident ranks the security group edit first, with its reasons |
+| 3. Ranking | The design doc's scoring rules with weights in a config file, the rules that fired shown with each result, ranking that counts late events, and mapping of unlabelled workloads and AWS resources onto services in `services.yaml` | The demo incident ranks the security group edit first, with its reasons |
 | 4. Ranking test suite | Past incidents from the teams as fixtures, scored in CI | The gate is measured on every change |
 | 5. Terraform and Argo CD | Plan and apply output posted from CI, and the Argo CD collector | A Terraform apply and an Argo sync join the rollout they caused |
-| 6. Notifications | Slack summaries and PagerDuty notes with the top causes | An alert's top 3 causes reach Slack within a minute |
+| 6. Notifications | Slack summaries and PagerDuty notes with the top causes, posted again at 5 and 15 minutes when late events change them | An alert's top 3 causes reach Slack within a minute |
 
-Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ranking first needs it. Slice 2 is built: Alertmanager, Grafana and PagerDuty. PagerDuty incidents name no cluster or namespace, so they are shown only to those who see everything until slice 3 maps services to teams.
+Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ranking first needs it. Slice 2 is built: Alertmanager, Grafana and PagerDuty. PagerDuty incidents name no cluster or namespace, so they are shown only to those who see everything until services can be mapped to teams. Slice 3 is built. It ranks when the causes are asked for, so late events count at once; ranking again on its own at 5 and 15 minutes moved to slice 6, where results are posted.
 
 ## v0.3: Agents and scale
 

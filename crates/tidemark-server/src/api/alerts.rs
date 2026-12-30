@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use axum::{
     Extension, Json, Router,
     extract::{
-        DefaultBodyLimit, Query, Request, State, rejection::JsonRejection,
-        rejection::QueryRejection,
+        DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection,
+        rejection::PathRejection, rejection::QueryRejection,
     },
     http::StatusCode,
     middleware::{self, Next},
@@ -24,7 +24,8 @@ use super::{ApiError, changes::window, ingest::bearer_matches};
 use crate::{
     app::AppState,
     auth::{self, Reader},
-    store::Alert,
+    ranking::Cause,
+    store::{Alert, StoredAlert},
     teams::Scope,
 };
 
@@ -41,17 +42,16 @@ pub fn receive_routes(state: &AppState) -> Router<AppState> {
     Router::new().route("/v1/alerts", receive(state))
 }
 
-/// `GET /v1/alerts` for readers, and `POST` as on the intake listener.
+/// `GET /v1/alerts` and `GET /v1/alerts/{id}/causes` for readers, and
+/// `POST` as on the intake listener.
 pub fn routes(state: &AppState) -> Router<AppState> {
-    Router::new().route(
-        "/v1/alerts",
-        get(list)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                auth::require_reader,
-            ))
-            .merge(receive(state)),
-    )
+    let reader = || middleware::from_fn_with_state(state.clone(), auth::require_reader);
+    Router::new()
+        .route(
+            "/v1/alerts",
+            get(list).layer(reader()).merge(receive(state)),
+        )
+        .route("/v1/alerts/{id}/causes", get(causes).layer(reader()))
 }
 
 fn receive(state: &AppState) -> axum::routing::MethodRouter<AppState> {
@@ -227,7 +227,8 @@ struct ListParams {
 }
 
 #[derive(Debug, Serialize)]
-struct Listed {
+pub(super) struct Listed {
+    id: i64,
     source: String,
     name: String,
     summary: String,
@@ -274,27 +275,70 @@ async fn list(
         .alerts_between(since, until)
         .await?
         .into_iter()
-        .filter(|alert| visible(scope, alert))
-        .map(|alert| Listed {
-            source: alert.source,
-            name: alert.name,
-            summary: alert.summary,
-            severity: alert.severity,
-            cluster: alert.cluster,
-            namespace: alert.namespace,
-            service: alert.service,
-            aws_account: alert.aws_account,
-            url: alert.url,
-            started_at: alert.started_at,
-            ended_at: alert.ended_at,
-        })
+        .filter(|stored| visible(scope, &stored.alert))
+        .map(listed)
         .collect();
     Ok(Json(AlertList { alerts }))
 }
 
+#[derive(Debug, Serialize)]
+struct Ranked {
+    alert: Listed,
+    /// The window ranked: changes from `since` up to, not including, `until`.
+    #[serde(with = "time::serde::rfc3339")]
+    since: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    until: OffsetDateTime,
+    causes: Vec<Cause>,
+}
+
+/// The change sets before an alert, ranked, from the changes the reader may
+/// see. Ranked when asked, so late events count as soon as they arrive.
+async fn causes(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+    id: Result<Path<i64>, PathRejection>,
+) -> Result<Json<Ranked>, ApiError> {
+    let Path(id) = id.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let scope = reader.scope();
+    // An alert the reader can't see answers as one that doesn't exist.
+    let stored = state
+        .store
+        .alert(id)
+        .await?
+        .filter(|stored| visible(scope, &stored.alert))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no alert with that id"))?;
+    let (since, until) = state.ranking.window(&stored.alert);
+    let changes = state.store.changes_between(since, until, scope).await?;
+    let causes = state.ranking.rank(&stored.alert, changes, &state.services);
+    Ok(Json(Ranked {
+        alert: listed(stored),
+        since,
+        until,
+        causes,
+    }))
+}
+
+pub(super) fn listed(StoredAlert { id, alert }: StoredAlert) -> Listed {
+    Listed {
+        id,
+        source: alert.source,
+        name: alert.name,
+        summary: alert.summary,
+        severity: alert.severity,
+        cluster: alert.cluster,
+        namespace: alert.namespace,
+        service: alert.service,
+        aws_account: alert.aws_account,
+        url: alert.url,
+        started_at: alert.started_at,
+        ended_at: alert.ended_at,
+    }
+}
+
 /// Whether the reader's teams cover an alert, by its cluster and namespace
 /// or its AWS account. An alert with neither is for those who see all.
-fn visible(scope: &Scope, alert: &Alert) -> bool {
+pub(super) fn visible(scope: &Scope, alert: &Alert) -> bool {
     match (&alert.cluster, &alert.namespace, &alert.aws_account) {
         _ if matches!(scope, Scope::All) => true,
         (Some(cluster), Some(namespace), _) => scope.sees_namespace(cluster, namespace),
@@ -495,5 +539,130 @@ mod tests {
             .map(|a| a["name"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(seen, ["Mine", "MyAccount"]);
+    }
+
+    fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut request = Request::get(path);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_demo_alerts_causes_put_the_security_group_edit_first() {
+        let mut state = state().await;
+        let now = OffsetDateTime::now_utc();
+        crate::demo::load_changes(&state.store, &state.redactor, now)
+            .await
+            .unwrap();
+        let mut replay = crate::demo::replay(now).unwrap();
+        crate::demo::record_alert(&state.store, &mut replay)
+            .await
+            .unwrap();
+        state.services = Arc::new(crate::demo::services(&replay));
+        let id = replay.alerts[0].id.unwrap();
+
+        let (status, body) = send(state, get(&format!("/v1/alerts/{id}/causes"), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["alert"]["name"], "Checkout is failing");
+        let first = &body["causes"][0];
+        assert!(
+            first["changes"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("RevokeSecurityGroupIngress"),
+            "{body}"
+        );
+        assert_eq!(first["late"], true);
+        assert_eq!(first["reasons"][0]["rule"], "depends_on");
+        assert_eq!(first["reasons"][0]["text"], "checkout depends on orders-db");
+        assert!(first["score"].as_i64().unwrap() > body["causes"][1]["score"].as_i64().unwrap());
+    }
+
+    #[tokio::test]
+    async fn causes_follow_the_readers_teams() {
+        let mut state = state().await;
+        let teams: Teams = serde_norway::from_str(
+            "teams:\n  - {name: payments, groups: [payments-eng], clusters: {prod: [payments]}}\n",
+        )
+        .unwrap();
+        state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
+        let change = |namespace: &str, raw_ref: &str| {
+            let mut change =
+                crate::store::tests::incoming(tidemark_core::Source::Kubernetes, raw_ref, None);
+            change.target.cluster = Some("prod".into());
+            change.target.namespace = Some(namespace.into());
+            change.occurred_at = OffsetDateTime::parse(
+                "2026-12-30T09:50:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap();
+            change
+        };
+        state
+            .store
+            .ingest(
+                vec![change("payments", "mine"), change("search", "theirs")],
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+        let mine = incoming(
+            "firing",
+            &json!({"alertname": "Mine", "cluster": "prod", "namespace": "payments"}),
+        );
+        let mut other = incoming(
+            "firing",
+            &json!({"alertname": "Other", "cluster": "prod", "namespace": "search"}),
+        );
+        other["fingerprint"] = json!("other");
+        let alerts = json!({"alerts": [mine, other]});
+        send(state.clone(), post(Some("alerts"), &alerts)).await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let day = |hour: &str| {
+            OffsetDateTime::parse(
+                &format!("2026-12-30T{hour}:00:00Z"),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+        };
+        let ids: Vec<i64> = state
+            .store
+            .alerts_between(day("00"), day("23"))
+            .await
+            .unwrap()
+            .iter()
+            .map(|stored| stored.id)
+            .collect();
+
+        let (status, body) = send(
+            state.clone(),
+            get(&format!("/v1/alerts/{}/causes", ids[0]), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let namespaces: Vec<&str> = body["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["changes"][0]["target"]["namespace"].as_str().unwrap())
+            .collect();
+        assert_eq!(namespaces, ["payments"], "{body}");
+
+        let (status, _) = send(
+            state.clone(),
+            get(&format!("/v1/alerts/{}/causes", ids[1]), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another team's alert is hidden"
+        );
+        let (status, _) = send(state.clone(), get("/v1/alerts/999/causes", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(state, get("/v1/alerts/x/causes", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

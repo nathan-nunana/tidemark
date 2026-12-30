@@ -41,6 +41,10 @@ oidc:
 # signed-in user in a team reads the whole file.
 services: ""
 
+# The ranking rules' weights and windows. See deploy/ranking.example.yaml.
+# Empty means the defaults.
+ranking: ""
+
 # GitLab webhooks. Secret holding the webhook's secret token.
 gitlab:
   existingSecret: ""

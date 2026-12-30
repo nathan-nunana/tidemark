@@ -4,7 +4,10 @@ use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
-use crate::{api, auth, demo::Replay, retention::Retention, services::Services, store::Store, ui};
+use crate::{
+    api, auth, demo::Replay, ranking::Rules, retention::Retention, services::Services,
+    store::Store, ui,
+};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -29,6 +32,8 @@ pub struct AppState {
     pub cloudtrail: bool,
     /// What each service depends on, from the services file.
     pub services: Arc<Services>,
+    /// The ranking rules' settings.
+    pub ranking: Arc<Rules>,
 }
 
 impl AppState {
@@ -48,6 +53,7 @@ impl AppState {
             retention: Arc::new(Retention::new(90, &[]).expect("no overrides to clash")),
             cloudtrail: false,
             services: Arc::new(Services::default()),
+            ranking: Arc::new(Rules::default()),
         }
     }
 }

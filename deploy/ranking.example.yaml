@@ -1,0 +1,41 @@
+# Settings for ranking the changes before an alert, for --ranking-file. Every
+# value here is the default, so leave out anything you don't change.
+#
+# A change set gets the points of each rule it meets, and the reasons come
+# with the result. Weights are -100 to 100.
+
+# How far before an alert to look, in minutes.
+window_minutes: 60
+
+# Other windows for alerts with these names, such as a slow leak.
+alert_windows: {}
+#   DiskFillingUp: 240
+
+# The recency points halve every this many minutes before the alert.
+recency_half_life_minutes: 15
+
+weights:
+  # A change to the service the alert names.
+  same_service: 50
+  # A change to something the alerting service depends on, directly or
+  # through others, as the services file says.
+  depends_on: 40
+  # The same namespace, else cluster, else AWS account as the alert.
+  same_scope: 10
+  # Full points for a change right before the alert, then halving.
+  recency: 20
+  # An IAM, network, config or infrastructure change.
+  high_risk: 15
+  # Made by a person, not automation. An unknown actor isn't a person.
+  person: 15
+  # Every change in the set is autoscaling or a Node coming and going.
+  routine: -30
+
+# Actors that are automation. * matches anything. Add your CI roles here,
+# such as "arn:aws:sts::111122223333:assumed-role/deploy-ci/*".
+automation_actors:
+  - "system:*"
+  - argocd
+  - "*gitlab-ci*"
+  - "*pipeline*"
+  - "*horizontal-pod-autoscaler*"

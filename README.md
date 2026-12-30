@@ -55,7 +55,8 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--pagerduty-webhook-secret` | `TIDEMARK_PAGERDUTY_WEBHOOK_SECRET` | None. The secret PagerDuty signs its webhooks with. Needs `--intake-listen`; without it, PagerDuty webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
-| `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map. See `deploy/services.example.yaml`. Read at startup |
+| `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map and used by ranking, and the workloads and AWS resources without a label or tag that belong to each. See `deploy/services.example.yaml`. Read at startup |
+| `--ranking-file` | `TIDEMARK_RANKING_FILE` | None, which means the defaults in `deploy/ranking.example.yaml`: the ranking rules' weights, the window before an alert, and which actors are automation. Read at startup |
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
@@ -134,7 +135,8 @@ The agent also reports each workload's health from its ready, desired and update
 | `GET /v1/service-links` | What the services file says each service depends on: `{"links": [{"from", "to"}]}`, sorted. Empty without `--services-file`. Every reader whose teams cover anything sees the whole file; someone in no team sees no links |
 | `POST /v1/alerts` | Alertmanager's or Grafana's webhook, with `Authorization: Bearer <alert token>`. 1 to 1000 alerts. Keeps each alert's name, summary, severity, cluster, namespace, service, AWS account, generator URL, start and end, with credentials masked. A repeat is stored once. Answers `202 {"stored": n}` |
 | `POST /v1/alerts/pagerduty` | PagerDuty's V3 webhook, signed in `X-PagerDuty-Signature`. Intake listener only. An incident that triggers, resolves or reopens is stored as an alert; other events answer `202 {"stored": 0}` |
-| `GET /v1/alerts` | Alerts firing between `since` and `until` (as for changes): `{"alerts": [{"source", "name", "summary", "severity", "cluster", "namespace", "service", "aws_account", "url", "started_at", "ended_at"}]}`, oldest first. Labels an alert lacks are left out, and so is `ended_at` while it fires. Scoped to the reader's teams |
+| `GET /v1/alerts` | Alerts firing between `since` and `until` (as for changes): `{"alerts": [{"id", "source", "name", "summary", "severity", "cluster", "namespace", "service", "aws_account", "url", "started_at", "ended_at"}]}`, oldest first. Labels an alert lacks are left out, and so is `ended_at` while it fires. Scoped to the reader's teams |
+| `GET /v1/alerts/{id}/causes` | The change sets before the alert, best first, at most 10: `{"alert", "since", "until", "causes": [{"change_set_id", "score", "late", "reasons": [{"rule", "points", "text"}], "changes"}]}`. Only changes the reader may see are ranked. `late` marks a change set that arrived after the alert started. 404 for an alert the reader can't see |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
 

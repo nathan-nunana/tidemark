@@ -247,31 +247,39 @@ describe('replayFromChanges with alerts', () => {
     [],
     [
       {
+        id: 1,
         name: 'Later',
         summary: 'Checkout errors above 5%',
         service: 'checkout',
         started_at: '2026-12-30T03:40:00Z',
       },
       {
+        id: 2,
         name: 'OrdersDown',
         summary: 'Orders is down',
         service: 'orders',
         started_at: '2026-12-30T03:10:00Z',
         ended_at: '2026-12-30T03:30:00Z',
       },
-      { name: 'Nowhere', summary: 'No service named', started_at: '2026-12-30T03:05:00Z' },
+      { id: 3, name: 'Nowhere', summary: 'No service named', started_at: '2026-12-30T03:05:00Z' },
     ],
   );
 
   it('keeps alerts that name a service, oldest first, titled by their summary', () => {
     expect(replay.alerts).toEqual([
       {
+        id: 2,
         service: 'orders',
         title: 'Orders is down',
         fired_at: '2026-12-30T03:10:00Z',
         resolved_at: '2026-12-30T03:30:00Z',
       },
-      { service: 'checkout', title: 'Checkout errors above 5%', fired_at: '2026-12-30T03:40:00Z' },
+      {
+        id: 1,
+        service: 'checkout',
+        title: 'Checkout errors above 5%',
+        fired_at: '2026-12-30T03:40:00Z',
+      },
     ]);
   });
 

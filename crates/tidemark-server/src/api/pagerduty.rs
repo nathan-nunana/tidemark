@@ -254,6 +254,9 @@ mod tests {
             .alerts_between(day("00"), day("23"))
             .await
             .unwrap()
+            .into_iter()
+            .map(|stored| stored.alert)
+            .collect()
     }
 
     #[tokio::test]
