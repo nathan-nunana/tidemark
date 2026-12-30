@@ -87,10 +87,10 @@ mod tests {
     };
     use serde_json::{Value, json};
     use tidemark_core::Source;
-    use tower::ServiceExt;
 
     use crate::{
-        app::{AppState, router},
+        api::testing::send,
+        app::AppState,
         store::tests::{incoming, memory_store, stored_by_ref},
     };
 
@@ -105,18 +105,6 @@ mod tests {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         request.body(Body::from(body.to_string())).unwrap()
-    }
-
-    async fn send(state: AppState, request: Request<Body>) -> (StatusCode, Value) {
-        let response = router(state).oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
     }
 
     fn batch(n: usize) -> Value {
