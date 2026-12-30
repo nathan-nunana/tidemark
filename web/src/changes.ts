@@ -38,7 +38,8 @@ export const changeSchema = z.object({
   service: z.string().optional(),
   summary: z.string(),
   diff: z.unknown().optional(),
-  revision: z.string().optional(),
+  /** Exact IDs it shares with related events; any one joins a change set. */
+  revisions: z.array(z.string()).optional(),
   /** The collector found it after the fact, so `occurred_at` may be late. */
   found_late: z.boolean().optional(),
   change_set_id: z.string(),
@@ -97,7 +98,7 @@ export function isLate(change: Change): boolean {
 export function isOutsideCi(events: readonly Change[]): boolean {
   return events.every(
     (e) =>
-      e.revision === undefined &&
+      (e.revisions ?? []).length === 0 &&
       e.actor.trim() !== '' &&
       e.actor !== 'unknown' &&
       !e.actor.startsWith('system:'),

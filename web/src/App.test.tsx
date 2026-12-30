@@ -52,14 +52,14 @@ describe('Changes screen', () => {
       change_set_id: 'release',
       source: 'gitlab',
       summary: 'payments 1.43 merged',
-      revision: '9f2c4e1',
+      revisions: ['9f2c4e1'],
       occurred_at: '2026-12-30T02:02:00Z',
     }),
     change({
       id: 'rollout',
       change_set_id: 'release',
       summary: 'Rollout finished',
-      revision: '9f2c4e1',
+      revisions: ['9f2c4e1'],
       occurred_at: '2026-12-30T02:06:00Z',
     }),
     change({

@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 const MAX_SUMMARY_BYTES: usize = 4096;
+const MAX_REVISIONS: usize = 8;
 
 /// An agent that hasn't sent a heartbeat for this long counts as offline, so
 /// changes in that time may be missing. Agents send one every 30 seconds.
@@ -122,9 +123,11 @@ impl Store {
         observed_at: OffsetDateTime,
     ) -> Result<IngestOutcome, IngestError> {
         for (index, change) in changes.iter_mut().enumerate() {
-            validate(index + 1, change)?;
             // A blank revision would join every change that carries one.
-            change.revision = change.revision.take().filter(|r| !r.trim().is_empty());
+            change.revisions.retain(|r| !r.trim().is_empty());
+            let mut seen = std::collections::HashSet::new();
+            change.revisions.retain(|r| seen.insert(r.clone()));
+            validate(index + 1, change)?;
         }
 
         // IMMEDIATE takes the write lock up front, so two ingests queue rather
@@ -132,9 +135,10 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut outcome = IngestOutcome::default();
         for change in changes {
-            let change_set_id = match &change.revision {
-                Some(revision) => change_set_for(&mut tx, revision).await?,
-                None => Ulid::generate(),
+            let change_set_id = if change.revisions.is_empty() {
+                Ulid::generate()
+            } else {
+                change_set_for(&mut tx, &change.revisions).await?
             };
             let mut event =
                 ChangeEvent::from_incoming(change, Ulid::generate(), observed_at, change_set_id);
@@ -397,7 +401,11 @@ fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
             .transpose()?
             .unwrap_or_default(),
         raw_ref: row.try_get("raw_ref")?,
-        revision: row.try_get("revision")?,
+        revisions: row
+            .try_get::<Option<String>, _>("revisions")?
+            .map(|r| serde_json::from_str(&r))
+            .transpose()?
+            .unwrap_or_default(),
         found_late: row.try_get::<i64, _>("found_late")? != 0,
         change_set_id: Ulid::from_str(&row.try_get::<String, _>("change_set_id")?)?,
     })
@@ -416,26 +424,55 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
             "change {position}: summary is longer than {MAX_SUMMARY_BYTES} bytes"
         )));
     }
+    if change.revisions.len() > MAX_REVISIONS {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: has more than {MAX_REVISIONS} revisions"
+        )));
+    }
     Ok(())
 }
 
-/// The change set for a revision, created on first sight. Change sets are
-/// joined on exact revisions only, never on events that merely look related.
+/// The change set for a change's revisions, created on first sight. Change
+/// sets are joined on exact revisions only, never on events that merely look
+/// related. A change whose revisions belong to several sets bridges them: the
+/// oldest set takes in the others, events and revisions both.
 async fn change_set_for(
     tx: &mut Transaction<'_, Sqlite>,
-    revision: &str,
+    revisions: &[String],
 ) -> Result<Ulid, IngestError> {
-    sqlx::query(
-        "INSERT INTO change_sets (revision, id) VALUES (?, ?) ON CONFLICT (revision) DO NOTHING",
-    )
-    .bind(revision)
-    .bind(Ulid::generate().to_string())
-    .execute(&mut **tx)
-    .await?;
-    let id: String = sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = ?")
+    let mut known = std::collections::BTreeSet::new();
+    for revision in revisions {
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = ?")
+                .bind(revision)
+                .fetch_optional(&mut **tx)
+                .await?;
+        known.extend(id);
+    }
+    // ULIDs sort by time, so the first is the oldest set.
+    let mut known = known.into_iter();
+    let id = known.next().unwrap_or_else(|| Ulid::generate().to_string());
+    for absorbed in known {
+        sqlx::query("UPDATE change_events SET change_set_id = ? WHERE change_set_id = ?")
+            .bind(&id)
+            .bind(&absorbed)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE change_sets SET id = ? WHERE id = ?")
+            .bind(&id)
+            .bind(&absorbed)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for revision in revisions {
+        sqlx::query(
+            "INSERT INTO change_sets (revision, id) VALUES (?, ?) ON CONFLICT (revision) DO NOTHING",
+        )
         .bind(revision)
-        .fetch_one(&mut **tx)
+        .bind(&id)
+        .execute(&mut **tx)
         .await?;
+    }
     Ulid::from_str(&id).map_err(|e| IngestError::Database(sqlx::Error::Decode(Box::new(e))))
 }
 
@@ -474,7 +511,7 @@ async fn insert(
     let result = sqlx::query(
         "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
          cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
-         diff, risk, links, raw_ref, revision, found_late, change_set_id) \
+         diff, risk, links, raw_ref, revisions, found_late, change_set_id) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (source, raw_ref) DO NOTHING",
     )
@@ -502,7 +539,11 @@ async fn insert(
             .flatten(),
     )
     .bind(&event.raw_ref)
-    .bind(&event.revision)
+    .bind(
+        (!event.revisions.is_empty())
+            .then(|| serde_json::to_string(&event.revisions).ok())
+            .flatten(),
+    )
     .bind(i64::from(event.found_late))
     .bind(event.change_set_id.to_string())
     .execute(&mut **tx)
@@ -557,7 +598,7 @@ pub(crate) mod tests {
             "summary": "image web:1.42 → web:1.43",
             "risk": 40,
             "raw_ref": raw_ref,
-            "revision": revision,
+            "revisions": revision.into_iter().collect::<Vec<_>>(),
         }))
         .unwrap()
     }
@@ -663,6 +704,104 @@ pub(crate) mod tests {
         assert_eq!(ids[2].0, "k8s:scale");
         assert_eq!(ids[0].1, ids[1].1);
         assert_ne!(ids[0].1, ids[2].1);
+    }
+
+    #[tokio::test]
+    async fn bridging_event_merges_change_sets() {
+        let store = memory_store().await;
+        let mut pipeline = incoming(Source::Gitlab, "gl:pipeline", Some("9f2c4e1"));
+        pipeline
+            .revisions
+            .push("gitlab-pipeline:gitlab.example.com/42".into());
+        store
+            .ingest(
+                vec![
+                    incoming(Source::Gitlab, "gl:merge", Some("9f2c4e1")),
+                    incoming(Source::Kubernetes, "k8s:rollout", Some("sha256:abc")),
+                    incoming(
+                        Source::Gitlab,
+                        "gl:job",
+                        Some("gitlab-pipeline:gitlab.example.com/42"),
+                    ),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+        let before = change_set_ids(&store).await;
+        assert_ne!(before[0].1, before[1].1);
+
+        let mut rollout_commit = incoming(Source::Kubernetes, "k8s:annotated", Some("sha256:abc"));
+        rollout_commit.revisions.push("9f2c4e1".into());
+        store
+            .ingest(vec![pipeline, rollout_commit], NOW)
+            .await
+            .unwrap();
+
+        let after = change_set_ids(&store).await;
+        let sets: std::collections::HashSet<_> = after.iter().map(|(_, id)| id).collect();
+        assert_eq!(sets.len(), 1, "{after:?}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT id) FROM change_sets")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn too_many_revisions_are_refused() {
+        let store = memory_store().await;
+        let mut change = incoming(Source::Gitlab, "gl:many", None);
+        change.revisions = (0..9).map(|i| format!("rev-{i}")).collect();
+        let err = store.ingest(vec![change], NOW).await.unwrap_err();
+        assert!(
+            matches!(&err, IngestError::Invalid(m) if m == "change 1: has more than 8 revisions"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_existing_revisions() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("../migrations/0001_change_events.sql"),
+            include_str!("../migrations/0002_change_sets.sql"),
+            include_str!("../migrations/0003_found_late_and_gaps.sql"),
+            include_str!("../migrations/0004_attributions.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, \
+             actor, summary, risk, raw_ref, revision, change_set_id) VALUES \
+             ('01J0', 0, 0, 'gitlab', 'deploy', 'update', 'unknown', 's', 40, 'a', 'rev \"1\"', 'set'), \
+             ('01J1', 0, 0, 'gitlab', 'deploy', 'update', 'unknown', 's', 40, 'b', NULL, 'set2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(include_str!("../migrations/0005_revisions.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT raw_ref, revisions FROM change_events ORDER BY raw_ref")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a".to_owned(), Some(r#"["rev \"1\""]"#.to_owned())),
+                ("b".to_owned(), None)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1156,7 +1295,7 @@ pub(crate) mod tests {
         assert_eq!(outcomes.iter().map(|o| o.accepted).sum::<usize>(), 1);
 
         let distinct: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT change_set_id) FROM change_events WHERE revision IS NOT NULL",
+            "SELECT COUNT(DISTINCT change_set_id) FROM change_events WHERE revisions IS NOT NULL",
         )
         .fetch_one(&store.pool)
         .await
@@ -1197,6 +1336,6 @@ pub(crate) mod tests {
 
         let ids = change_set_ids(&store).await;
         assert_ne!(ids[0].1, ids[1].1);
-        assert_eq!(stored_by_ref(&store, "a").await.revision, None);
+        assert!(stored_by_ref(&store, "a").await.revisions.is_empty());
     }
 }

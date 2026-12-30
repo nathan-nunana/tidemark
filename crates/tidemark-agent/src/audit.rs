@@ -347,7 +347,7 @@ fn secret_change(
             "k8s:{cluster}/Secret/{}/audit/{event_key}",
             key_safe(&scope)
         ),
-        revision: None,
+        revisions: Vec::new(),
         found_late: false,
     })
 }

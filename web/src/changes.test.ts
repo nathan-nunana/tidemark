@@ -35,7 +35,7 @@ describe('groupChangeSets', () => {
 describe('isOutsideCi', () => {
   it('marks outside CI only for named people without a revision', () => {
     expect(isOutsideCi([change({ id: 'a' })])).toBe(true);
-    expect(isOutsideCi([change({ id: 'a', revision: '9f2c4e1' })])).toBe(false);
+    expect(isOutsideCi([change({ id: 'a', revisions: ['9f2c4e1'] })])).toBe(false);
     expect(isOutsideCi([change({ id: 'a', actor: 'unknown' })])).toBe(false);
     expect(
       isOutsideCi([

@@ -16,7 +16,7 @@
       "risk": 40,
       "links": ["https://gitlab.example.com/shop/payments/-/merge_requests/482"],
       "raw_ref": "demo:gitlab/merge_request/482",
-      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+      "revisions": ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
     }
   },
   {
@@ -32,7 +32,7 @@
       "risk": 30,
       "links": ["https://gitlab.example.com/shop/payments/-/pipelines/9107"],
       "raw_ref": "demo:gitlab/pipeline/9107",
-      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+      "revisions": ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
     }
   },
   {
@@ -47,7 +47,7 @@
       "summary": "Synced payments to the merged commit",
       "risk": 40,
       "raw_ref": "demo:argocd/payments/sync/2041",
-      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+      "revisions": ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
     }
   },
   {
@@ -66,7 +66,7 @@
       ],
       "risk": 40,
       "raw_ref": "demo:kubernetes/prod-eu-1/shop/deployment/payments/rev-18",
-      "revision": "9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"
+      "revisions": ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
     }
   },
   {
@@ -83,7 +83,7 @@
       "risk": 50,
       "links": ["https://gitlab.example.com/platform/infra/-/pipelines/9113"],
       "raw_ref": "demo:terraform/platform-infra/apply/9113",
-      "revision": "9113"
+      "revisions": ["gitlab-pipeline:gitlab.example.com/9113"]
     }
   },
   {
@@ -98,7 +98,7 @@
       "summary": "PutBucketLifecycle on the reports bucket",
       "risk": 50,
       "raw_ref": "demo:cloudtrail/3f6b1c2d-0a4e-4b7f-9c1d-5e2a8b9c0d11",
-      "revision": "9113"
+      "revisions": ["gitlab-pipeline:gitlab.example.com/9113"]
     },
     "received_at": "2026-12-30T02:11:00Z"
   },
