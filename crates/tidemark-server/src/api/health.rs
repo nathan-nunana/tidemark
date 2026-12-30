@@ -138,6 +138,19 @@ async fn report(
                  and text at most {MAX_TEXT_BYTES}"
             )));
         }
+        // The names key a workload's rows, so one carrying a credential is
+        // refused rather than masked, as `raw_ref` is for changes.
+        for (field, name) in [
+            ("cluster", &report.cluster),
+            ("namespace", &report.namespace),
+            ("workload", &report.workload),
+            ("service", &report.service),
+        ] {
+            state
+                .redactor
+                .check_identity(field, name)
+                .map_err(|err| ApiError::bad_request(format!("report {index}: {err}")))?;
+        }
         stored.push(HealthReport {
             text: state.redactor.redact_str(&report.text).into_owned(),
             cluster: report.cluster,
@@ -427,6 +440,10 @@ mod tests {
         blank["workload_kind"] = json!("Pod");
         let (status, _) = send(state.clone(), post(&json!([blank]))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let mut named = report("shop", "web", "healthy", "ok", now);
+        named["service"] = json!("glpat-abcdefghijklmnopqrst");
+        let (status, _) = send(state.clone(), post(&json!([named]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a name with a credential");
 
         let request = Request::post("/v1/health-reports")
             .header(header::CONTENT_TYPE, "application/json")
