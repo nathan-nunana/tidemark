@@ -1,0 +1,24 @@
+# Which OIDC groups may read which changes. Pass it with --teams-file.
+# Group names are the values of the provider's `groups` claim.
+
+# Members of these groups see everything, including the read audit log.
+admins: [platform-admins]
+
+teams:
+  - name: payments
+    groups: [payments-eng]
+    # Cluster name, as the agent's --cluster says, to namespaces.
+    # ["*"] is the whole cluster, including cluster-wide objects such as Nodes.
+    clusters:
+      prod-eu-1: [payments, payments-jobs]
+      staging: ["*"]
+    # Quote account IDs so YAML keeps leading zeros.
+    aws_accounts: ["111122223333"]
+    # GitLab group or project paths. A group covers every project under it.
+    gitlab: [payments]
+
+  - name: search
+    groups: [search-eng]
+    clusters:
+      prod-eu-1: [search]
+    gitlab: [search/indexer]

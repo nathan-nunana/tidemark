@@ -3,6 +3,11 @@ all-features = true
 
 [advisories]
 version = 2
+ignore = [
+    # chrono is unmaintained, with no known vulnerability. openidconnect needs
+    # it for token times; nothing else here uses it. Drop this when it moves on.
+    { id = "RUSTSEC-2026-0543", reason = "only through openidconnect" },
+]
 
 [licenses]
 version = 2

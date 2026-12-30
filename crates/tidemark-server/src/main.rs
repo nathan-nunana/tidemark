@@ -1,11 +1,13 @@
 mod api;
 mod app;
+mod auth;
 mod cloudtrail;
 mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
 mod gitlab;
 mod store;
+mod teams;
 mod ui;
 
 use std::{fmt, future::IntoFuture, net::SocketAddr};
@@ -90,6 +92,49 @@ struct Args {
     )]
     retention_days: u16,
 
+    /// OIDC issuer URL. With the other --oidc flags, --public-url and
+    /// --teams-file, reads need a sign-in and --listen may be any address.
+    #[arg(
+        long,
+        env = "TIDEMARK_OIDC_ISSUER",
+        requires_all = ["oidc_client_id", "oidc_client_secret", "public_url", "teams_file"],
+        conflicts_with = "demo"
+    )]
+    oidc_issuer: Option<String>,
+
+    /// Client ID registered with the OIDC provider.
+    #[arg(long, env = "TIDEMARK_OIDC_CLIENT_ID", requires = "oidc_issuer")]
+    oidc_client_id: Option<String>,
+
+    /// Client secret registered with the OIDC provider.
+    #[arg(
+        long,
+        env = "TIDEMARK_OIDC_CLIENT_SECRET",
+        hide_env_values = true,
+        requires = "oidc_issuer"
+    )]
+    oidc_client_secret: Option<String>,
+
+    /// Scopes to ask the OIDC provider for. Okta and Dex only send groups
+    /// when asked for `groups`.
+    #[arg(
+        long,
+        env = "TIDEMARK_OIDC_SCOPES",
+        value_delimiter = ',',
+        default_value = "openid,email,profile"
+    )]
+    oidc_scopes: Vec<String>,
+
+    /// The URL users reach Tidemark at, ending in /. The provider sends them
+    /// back to <public-url>auth/callback. Must be HTTPS beyond loopback.
+    #[arg(long, env = "TIDEMARK_PUBLIC_URL", requires = "oidc_issuer")]
+    public_url: Option<openidconnect::url::Url>,
+
+    /// YAML file mapping OIDC groups to the clusters, namespaces, AWS
+    /// accounts and GitLab paths they may read. See deploy/teams.example.yaml.
+    #[arg(long, env = "TIDEMARK_TEAMS_FILE", requires = "oidc_issuer")]
+    teams_file: Option<std::path::PathBuf>,
+
     /// Start with a sample incident in a throwaway in-memory database, so the
     /// UI has something to show before any source is connected.
     #[arg(long, env = "TIDEMARK_DEMO")]
@@ -115,6 +160,15 @@ impl fmt::Debug for Args {
             )
             .field("cloudtrail_backfill_days", &self.cloudtrail_backfill_days)
             .field("retention_days", &self.retention_days)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_client_id", &self.oidc_client_id)
+            .field(
+                "oidc_client_secret",
+                &self.oidc_client_secret.as_ref().map(|_| "***"),
+            )
+            .field("oidc_scopes", &self.oidc_scopes)
+            .field("public_url", &self.public_url)
+            .field("teams_file", &self.teams_file)
             .field("demo", &self.demo)
             .finish()
     }
@@ -127,8 +181,13 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let args = Args::parse();
-    check_listen(args.listen)?;
+    let mut args = Args::parse();
+    let oidc = args
+        .oidc_issuer
+        .as_deref()
+        .map(|issuer| oidc_settings(&args, issuer))
+        .transpose()?;
+    check_listen(args.listen, oidc.is_some())?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| {
@@ -149,12 +208,17 @@ async fn main() -> anyhow::Result<()> {
                 "could not open the database at {database_url}; check --database-url or TIDEMARK_DATABASE_URL"
             )
         })?;
-    let mut state = app::AppState::new(store.clone(), args.ingest_token);
+    let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
+    if let Some(settings) = oidc {
+        let oidc = auth::Oidc::discover(settings).await?;
+        state.oidc = Some(std::sync::Arc::new(oidc));
+    }
     let webhook_listener = match args.webhook_listen {
         Some(addr) => {
             // A blank secret would let a blank X-Gitlab-Token header through.
             let secret = args
                 .gitlab_webhook_secret
+                .take()
                 .filter(|secret| !secret.trim().is_empty())
                 .context("--gitlab-webhook-secret must not be blank")?;
             state.gitlab_secret = Some(secret.into());
@@ -178,30 +242,9 @@ async fn main() -> anyhow::Result<()> {
             "loaded the demo incident into an in-memory database"
         );
     }
-    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), demo = args.demo, "listening");
+    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
 
-    if let Some(queue_url) = args.cloudtrail_queue_url {
-        tokio::spawn(cloudtrail_source::poll(
-            queue_url,
-            store.clone(),
-            state.redactor.clone(),
-        ));
-    }
-
-    let backfill_regions: Vec<String> = args
-        .cloudtrail_backfill_regions
-        .into_iter()
-        .map(|region| region.trim().to_owned())
-        .filter(|region| !region.is_empty())
-        .collect();
-    if !backfill_regions.is_empty() {
-        tokio::spawn(cloudtrail_backfill::run(
-            backfill_regions,
-            args.cloudtrail_backfill_days,
-            store.clone(),
-            state.redactor.clone(),
-        ));
-    }
+    spawn_cloudtrail(&args, &store, &state.redactor);
 
     tokio::spawn(expire_old_changes(
         store.clone(),
@@ -223,15 +266,74 @@ async fn main() -> anyhow::Result<()> {
     .context("server stopped unexpectedly")
 }
 
-/// The read API has no authentication until the security work lands, so the
-/// server must not be reachable from other machines.
-fn check_listen(addr: SocketAddr) -> anyhow::Result<()> {
+/// Starts the CloudTrail queue reader and backfill, when they are set up.
+fn spawn_cloudtrail(
+    args: &Args,
+    store: &store::Store,
+    redactor: &std::sync::Arc<tidemark_core::Redactor>,
+) {
+    if let Some(queue_url) = args.cloudtrail_queue_url.clone() {
+        tokio::spawn(cloudtrail_source::poll(
+            queue_url,
+            store.clone(),
+            redactor.clone(),
+        ));
+    }
+
+    let backfill_regions: Vec<String> = args
+        .cloudtrail_backfill_regions
+        .iter()
+        .map(|region| region.trim().to_owned())
+        .filter(|region| !region.is_empty())
+        .collect();
+    if !backfill_regions.is_empty() {
+        tokio::spawn(cloudtrail_backfill::run(
+            backfill_regions,
+            args.cloudtrail_backfill_days,
+            store.clone(),
+            redactor.clone(),
+        ));
+    }
+}
+
+/// Without sign-in anyone who can reach the server reads every change, so it
+/// must not be reachable from other machines.
+fn check_listen(addr: SocketAddr, sign_in: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        addr.ip().is_loopback(),
-        "refusing to listen on {addr}: the read API has no authentication yet, so \
+        sign_in || addr.ip().is_loopback(),
+        "refusing to listen on {addr}: reads need no sign-in until OIDC is set up, so \
          Tidemark only listens on a loopback address such as 127.0.0.1"
     );
     Ok(())
+}
+
+fn oidc_settings(args: &Args, issuer: &str) -> anyhow::Result<auth::OidcSettings> {
+    // clap's requires_all guarantees these are present with --oidc-issuer.
+    let required = |value: Option<&str>, flag: &str| {
+        value
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .with_context(|| format!("{flag} must not be blank"))
+    };
+    let teams_file = args
+        .teams_file
+        .as_deref()
+        .context("--teams-file is required")?;
+    anyhow::ensure!(
+        args.oidc_scopes.iter().any(|scope| scope == "openid"),
+        "--oidc-scopes must include openid"
+    );
+    Ok(auth::OidcSettings {
+        issuer: required(Some(issuer), "--oidc-issuer")?,
+        client_id: required(args.oidc_client_id.as_deref(), "--oidc-client-id")?,
+        client_secret: required(args.oidc_client_secret.as_deref(), "--oidc-client-secret")?,
+        public_url: args
+            .public_url
+            .clone()
+            .context("--public-url is required")?,
+        scopes: args.oidc_scopes.clone(),
+        teams: teams::Teams::load(teams_file)?,
+    })
 }
 
 /// Deletes changes past retention at startup and then every hour, and
@@ -249,6 +351,10 @@ async fn expire_old_changes(store: store::Store, retention: time::Duration) {
         let day_ago = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         if let Err(err) = store.expire_pending_actors(day_ago).await {
             tracing::error!(error = format!("{err:#}"), "could not expire held actors");
+        }
+        let now = time::OffsetDateTime::now_utc();
+        if let Err(err) = store.expire_sign_ins(now, now - auth::LOGIN_LIFETIME).await {
+            tracing::error!(error = format!("{err:#}"), "could not expire sessions");
         }
     }
 }
@@ -331,15 +437,60 @@ mod tests {
     }
 
     #[test]
-    fn refuses_non_loopback_listen_until_reads_are_authenticated() {
+    fn refuses_non_loopback_listen_without_sign_in() {
         for ok in ["127.0.0.1:7800", "[::1]:7800"] {
-            assert!(check_listen(ok.parse().unwrap()).is_ok(), "{ok}");
+            assert!(check_listen(ok.parse().unwrap(), false).is_ok(), "{ok}");
         }
-        let err = check_listen("0.0.0.0:7800".parse().unwrap()).unwrap_err();
+        let err = check_listen("0.0.0.0:7800".parse().unwrap(), false).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "refusing to listen on 0.0.0.0:7800: the read API has no authentication yet, so \
+            "refusing to listen on 0.0.0.0:7800: reads need no sign-in until OIDC is set up, so \
              Tidemark only listens on a loopback address such as 127.0.0.1"
         );
+        assert!(check_listen("0.0.0.0:7800".parse().unwrap(), true).is_ok());
+    }
+
+    #[test]
+    fn oidc_needs_its_other_settings() {
+        let err = Args::try_parse_from(["tidemark", "--oidc-issuer", "https://idp.test"])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--oidc-client-id"), "{err}");
+        let err = Args::try_parse_from([
+            "tidemark",
+            "--demo",
+            "--oidc-issuer",
+            "https://idp.test",
+            "--oidc-client-id",
+            "a",
+            "--oidc-client-secret",
+            "b",
+            "--public-url",
+            "https://tm.test/",
+            "--teams-file",
+            "teams.yaml",
+        ])
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn args_debug_hides_oidc_client_secret() {
+        let args = Args::parse_from([
+            "tidemark",
+            "--oidc-issuer",
+            "https://idp.test",
+            "--oidc-client-id",
+            "a",
+            "--oidc-client-secret",
+            "hunter2",
+            "--public-url",
+            "https://tm.test/",
+            "--teams-file",
+            "teams.yaml",
+        ]);
+        let debug = format!("{args:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

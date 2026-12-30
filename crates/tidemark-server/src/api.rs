@@ -1,6 +1,7 @@
 //! The `/v1` HTTP API. Errors are JSON: `{"error": "..."}`.
 
 mod agents;
+mod audit;
 mod changes;
 mod demo;
 mod ingest;
@@ -21,7 +22,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
         .merge(agents::routes(state))
-        .merge(changes::routes())
+        .merge(changes::routes(state))
+        .merge(audit::routes(state))
         .merge(demo::routes())
 }
 
@@ -66,7 +68,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Until reads are authenticated, refuse any Host other than a loopback name.
+/// Without sign-in, refuse any Host other than a loopback name.
 /// The server only binds to loopback, but a web page could still reach it
 /// through DNS rebinding, and the browser would then send the page's host.
 pub async fn loopback_host_only(request: Request, next: Next) -> Result<Response, ApiError> {
@@ -79,7 +81,7 @@ pub async fn loopback_host_only(request: Request, next: Next) -> Result<Response
     } else {
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "reads are only served to localhost until the read API has authentication",
+            "reads are only served to localhost unless sign-in is set up",
         ))
     }
 }

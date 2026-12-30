@@ -167,18 +167,21 @@ mod tests {
             .await
             .unwrap();
         let changes = store
-            .changes(&ChangeQuery {
-                since: NOW - Duration::hours(2),
-                until: NOW,
-                source: None,
-                cluster: None,
-                namespace: None,
-                service: None,
-                aws_account: None,
-                resource: None,
-                actor: None,
-                limit: 1000,
-            })
+            .changes(
+                &ChangeQuery {
+                    since: NOW - Duration::hours(2),
+                    until: NOW,
+                    source: None,
+                    cluster: None,
+                    namespace: None,
+                    service: None,
+                    aws_account: None,
+                    resource: None,
+                    actor: None,
+                    limit: 1000,
+                },
+                &crate::teams::Scope::All,
+            )
             .await
             .unwrap();
         (store, changes)
