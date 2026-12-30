@@ -13,11 +13,14 @@ Tidemark is in early development and nothing here is ready to run against a real
 | Path | What it is |
 | --- | --- |
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
+| `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
 | `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
 | `web` | React web UI, embedded in the server binary by release builds |
+| `deploy/kubernetes` | RBAC for the agent |
+| `scripts` | The kind integration test |
 | `docs` | Design doc and logo |
 
-The per-cluster agent, the `tm` CLI and the collectors will get their own crates when work on them starts.
+The `tm` CLI and the other collectors will get their own crates when work on them starts.
 
 ## Development
 
@@ -28,6 +31,7 @@ just server   # API and UI on 127.0.0.1:7800
 just web      # UI with hot reload on localhost:5173, proxying API calls to the server
 just check    # everything CI runs
 just build    # release binary at target/release/tidemark, with the UI embedded
+just kind-test  # the agent against a throwaway kind cluster; needs kind and docker
 ```
 
 To see Tidemark with data before any source is connected, start it with the built-in demo incident, a 30-minute checkout outage that ends when the server starts:
@@ -49,6 +53,21 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 | `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
+
+## Kubernetes agent
+
+`tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HorizontalPodAutoscalers and Nodes, and posts their spec changes to the server. It starts with a list of what exists and reports only what changes after that. It reads its cluster from the pod's service account or from `KUBECONFIG`.
+
+| Flag | Environment variable | What it is |
+| --- | --- | --- |
+| `--server-url` | `TIDEMARK_SERVER_URL` | The server's base URL |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | The server's `--ingest-token` |
+| `--cluster` | `TIDEMARK_CLUSTER` | The name the cluster is shown under |
+| `--hmac-key` | `TIDEMARK_HMAC_KEY` | 32 bytes or more, for example from `openssl rand -hex 32`. Keep it the same across restarts |
+
+`deploy/kubernetes/agent.yaml` creates its namespace, ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value. The actor is `unknown` until audit log support lands.
+
+Nothing records health yet, so without `--demo` the Replay screen shows changes alone.
 
 ## API
 

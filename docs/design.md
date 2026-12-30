@@ -128,7 +128,7 @@ Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-s
 | target | object | cluster, namespace, resource type, name, AWS account, region, ARN |
 | service | string | Taken from labels, tags or a mapping file |
 | summary | string | “image web:1.42 → web:1.43” |
-| diff | JSON patch, optional | Spec and ConfigMap changes; sensitive ConfigMap values shown only as “changed” |
+| diff | JSON patch, optional | Spec and ConfigMap changes; ConfigMap values shown only as “changed” |
 | risk | int 0–100 | How risky this kind of change is, set by rules |
 | links | list of URLs | PR, pipeline run, CloudTrail event, Argo app |
 | raw_ref | string | Pointer to the original event, not a copy |
@@ -239,7 +239,7 @@ The logo is a rewind arrow around a wave. The arrow is the time slider going bac
 Tidemark sees who changed what across prod, so it must be safer to run than to skip. These rules are fixed in the design, not options.
 
 - **No access to Secrets by default.** Kubernetes RBAC can’t grant metadata only, so the agent gets no Secret permission. The audit log shows that a Secret changed, never its value.
-- **Sensitive ConfigMap values are never stored.** Tidemark keeps a keyed hash (HMAC, one key per install) to detect a change. A plain hash is not enough, because weak values can be guessed.
+- **ConfigMap values never leave the agent.** The agent replaces each value with a keyed hash (HMAC, one key per install) as soon as it reads it, and compares hashes to detect a change. A diff names the key that changed and shows no value. A plain hash is not enough, because weak values can be guessed.
 - **Tokens are masked before storage** in env values, diffs and Terraform output. Pattern matching can miss some, so teams can add their own rules.
 - **No write access to what it watches.** The install checks for broader permissions and warns.
 - **SSO, team scopes and an audit log from v0.1.** Teams run the first release against real systems, so these can’t wait. They are free, not an enterprise tier.

@@ -17,3 +17,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changes screen: change sets newest first, source filters, "Outside CI" and late-arrival labels.
 - Replay screen: service map, time slider with play and pause, change and alert markers, health lanes, and then and now for any service. "Replay from here" on the Changes screen opens it at a change.
 - `GET /v1/demo/replay` serves the demo's service map and health under `--demo`.
+- `tidemark-agent` watches Deployments, StatefulSets, DaemonSets, Services, ConfigMaps, HPAs and Nodes and pushes spec changes to the server. ConfigMap values never leave the agent.
+- RBAC manifest for the agent, and a kind integration test in CI.
+- Without `--demo`, the Replay screen shows the last 2 hours of changes, without health.

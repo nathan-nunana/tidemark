@@ -50,6 +50,8 @@ These are open questions from the design doc. They decide whether, and how, the 
 
 Slice 2 ships in two parts, and both are built. The first has the demo fixture, `--demo`, the embedded UI and the Changes screen. The second has the Replay screen and `GET /v1/demo/replay`, which serves the demo's service map and health timeline until the Kubernetes agent reports real health. Ranked causes and the "Go to the cause" button from the mock wait for v0.2.
 
+Slice 3 ships in three parts. The first has the agent crate, its watches and diffs, ConfigMap hashing, pushing with retries, the RBAC manifest and the kind test. The second adds resync after an outage, with "found late" and gap marks. The third adds the optional EKS audit log reader for actors. Kubernetes Events describe health rather than spec changes, so they move to a later slice that records health: pod readiness and Events. Until then, Replay shows real changes without health.
+
 **Gate:** 3 teams keep v0.1 running for a month.
 
 ## v0.2: Explain alerts
