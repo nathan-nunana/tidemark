@@ -361,7 +361,9 @@ function ThenAndNow({
               ))}
             </div>
           )}
-          <div className="text-t2 break-all">By {last.actor}</div>
+          <div className="text-t2 break-all">
+            {last.actor === 'unknown' ? 'Who made it is unknown' : `By ${last.actor}`}
+          </div>
         </div>
       ) : (
         <div className="text-t3">
