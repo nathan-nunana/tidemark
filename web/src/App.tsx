@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
+import { type Me, useMe } from './me.ts';
 import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
 
@@ -20,6 +21,7 @@ export function App() {
     key: 0,
   });
   const health = useServerHealth();
+  const me = useMe();
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
   return (
@@ -30,7 +32,10 @@ export function App() {
       </div>
       <header className="flex items-center justify-between">
         <h1 className="text-heading m-0 font-semibold">{current.label}</h1>
-        <HealthBadge health={health} />
+        <div className="flex items-center gap-4">
+          <HealthBadge health={health} />
+          <SignedIn me={me} />
+        </div>
       </header>
 
       <nav aria-label="Screens" className="flex flex-col gap-1">
@@ -49,7 +54,13 @@ export function App() {
         ))}
       </nav>
 
-      {screen === 'replay' ? (
+      {me && !me.admin && me.teams.length === 0 ? (
+        <main className="bg-panel text-t3 flex min-h-0 items-center justify-center rounded-2xl p-6">
+          <p role="status" className="max-w-md text-center">
+            No team gives you access yet. Ask an admin to add one of your groups to the teams file.
+          </p>
+        </main>
+      ) : screen === 'replay' ? (
         <main className="min-h-0 min-w-0">
           <ReplayScreen key={replayStart.key} start={replayStart.start} />
         </main>
@@ -70,6 +81,18 @@ export function App() {
         </main>
       )}
     </div>
+  );
+}
+
+function SignedIn({ me }: { me: Me }) {
+  if (!me) return null;
+  return (
+    <form method="post" action="/auth/logout" className="text-secondary flex items-center gap-2">
+      <span className="text-t3">{me.name}</span>
+      <button type="submit" className="hover:bg-hover min-h-8 rounded-lg px-2">
+        Sign out
+      </button>
+    </form>
   );
 }
 

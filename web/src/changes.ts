@@ -157,7 +157,11 @@ export async function fetchGaps(query: string, init: RequestInit): Promise<Gap[]
 /** A response that wasn't a success, with the reason in words. */
 export class HttpError extends Error {
   constructor(status: number) {
-    super(`The server answered ${String(status)}`);
+    super(
+      status === 401
+        ? 'Your sign-in has ended. Reload the page to sign in again'
+        : `The server answered ${String(status)}`,
+    );
   }
 }
 
