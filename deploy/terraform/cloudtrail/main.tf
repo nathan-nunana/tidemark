@@ -30,6 +30,16 @@ data "aws_iam_policy_document" "reader" {
   }
 }
 
+# Optional: only for --cloudtrail-backfill-regions. LookupEvents is read-only
+# and can't be limited to one resource.
+data "aws_iam_policy_document" "backfill" {
+  statement {
+    sid       = "TidemarkReadsEventHistory"
+    actions   = ["cloudtrail:LookupEvents"]
+    resources = ["*"]
+  }
+}
+
 data "aws_region" "home" {}
 
 data "aws_caller_identity" "current" {}
