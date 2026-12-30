@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
 
-const healthSchema = z.object({ status: z.literal('ok'), version: z.string() });
+const healthSchema = z.object({
+  status: z.literal('ok'),
+  version: z.string(),
+  demo: z.boolean().default(false),
+});
 
 export type ServerHealth =
   | { state: 'checking' }
-  | { state: 'reachable'; version: string }
+  | { state: 'reachable'; version: string; demo: boolean }
   | { state: 'unreachable'; reason: string };
 
 export async function fetchHealth(signal?: AbortSignal): Promise<ServerHealth> {
@@ -15,7 +19,7 @@ export async function fetchHealth(signal?: AbortSignal): Promise<ServerHealth> {
       return { state: 'unreachable', reason: `Server answered ${String(response.status)}` };
     }
     const health = healthSchema.parse(await response.json());
-    return { state: 'reachable', version: health.version };
+    return { state: 'reachable', version: health.version, demo: health.demo };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { state: 'unreachable', reason: 'Server sent an unexpected health response' };
