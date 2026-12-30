@@ -23,7 +23,7 @@ use kube::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tidemark_core::{IncomingChange, Kind, Redactor, Risk, Source, Target};
+use tidemark_core::{Collector, IncomingChange, Kind, Redactor, Risk, Source, Target};
 use time::OffsetDateTime;
 
 use crate::{
@@ -62,24 +62,11 @@ struct Known {
     resource_version: Option<String>,
 }
 
-impl<K: Watched> Tracker<K> {
-    pub fn new(cluster: Arc<str>, hasher: Hasher, offline_since: Option<OffsetDateTime>) -> Self {
-        Self {
-            cluster,
-            hasher,
-            offline_since,
-            listed: false,
-            known: HashMap::new(),
-            listing: None,
-            _kind: PhantomData,
-        }
-    }
+impl<K: Watched> Collector for Tracker<K> {
+    type Record = watcher::Event<K>;
+    const SOURCE: Source = Source::Kubernetes;
 
-    pub fn on_event(
-        &mut self,
-        event: watcher::Event<K>,
-        now: OffsetDateTime,
-    ) -> Vec<IncomingChange> {
+    fn collect(&mut self, event: Self::Record, now: OffsetDateTime) -> Vec<IncomingChange> {
         match event {
             watcher::Event::Init => {
                 self.listing = Some(HashMap::new());
@@ -127,6 +114,20 @@ impl<K: Watched> Tracker<K> {
                 self.known.remove(&key(&object));
                 vec![self.change(&object, "delete", None, now)]
             }
+        }
+    }
+}
+
+impl<K: Watched> Tracker<K> {
+    pub fn new(cluster: Arc<str>, hasher: Hasher, offline_since: Option<OffsetDateTime>) -> Self {
+        Self {
+            cluster,
+            hasher,
+            offline_since,
+            listed: false,
+            known: HashMap::new(),
+            listing: None,
+            _kind: PhantomData,
         }
     }
 
@@ -221,7 +222,7 @@ impl<K: Watched> Tracker<K> {
         };
         IncomingChange {
             occurred_at: occurred_at(object, action, now),
-            source: Source::Kubernetes,
+            source: Self::SOURCE,
             kind,
             action: action.to_owned(),
             // The watch API doesn't say who made a change; audit logs will.
@@ -245,7 +246,7 @@ impl<K: Watched> Tracker<K> {
                 &object.resource_version().unwrap_or_default(),
                 action == "delete",
             ),
-            revisions: object.revision().into_iter().collect(),
+            revisions: object.revisions(),
             found_late: false,
         }
     }
@@ -366,7 +367,7 @@ pub async fn run<K: Watched>(
                 if matches!(event, watcher::Event::InitDone) {
                     tracing::info!(kind, "listed");
                 }
-                for change in tracker.on_event(event, OffsetDateTime::now_utc()) {
+                for change in tracker.collect(event, OffsetDateTime::now_utc()) {
                     tracing::debug!(kind, summary = change.summary, "change");
                     buffer.push(change);
                 }
@@ -409,11 +410,11 @@ mod tests {
 
     /// Runs one full list through the tracker and returns what it reported.
     fn list(tracker: &mut Tracker<Deployment>, objects: Vec<Deployment>) -> Vec<IncomingChange> {
-        let mut found = tracker.on_event(Event::Init, NOW);
+        let mut found = tracker.collect(Event::Init, NOW);
         for object in objects {
-            found.extend(tracker.on_event(Event::InitApply(object), NOW));
+            found.extend(tracker.collect(Event::InitApply(object), NOW));
         }
-        found.extend(tracker.on_event(Event::InitDone, NOW));
+        found.extend(tracker.collect(Event::InitDone, NOW));
         found
     }
 
@@ -559,7 +560,7 @@ mod tests {
         // The same spec again is not a change.
         assert!(
             tracker
-                .on_event(
+                .collect(
                     Event::Apply(named(deployment("payments:1.42", 3), "2")),
                     NOW
                 )
@@ -575,14 +576,14 @@ mod tests {
             ready_replicas: Some(1),
             ..Default::default()
         });
-        assert!(tracker.on_event(Event::Apply(updated), NOW).is_empty());
+        assert!(tracker.collect(Event::Apply(updated), NOW).is_empty());
     }
 
     #[test]
     fn image_update_emits_deploy_change() {
         let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1")]);
         let change = tracker
-            .on_event(
+            .collect(
                 Event::Apply(named(deployment("payments:1.43", 3), "2")),
                 NOW,
             )
@@ -605,7 +606,7 @@ mod tests {
     fn delete_emits_delete_change() {
         let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1")]);
         let change = tracker
-            .on_event(
+            .collect(
                 Event::Delete(named(deployment("payments:1.42", 3), "2")),
                 NOW,
             )
@@ -627,7 +628,7 @@ mod tests {
         };
         updated.metadata.managed_fields =
             Some(vec![at("2026-12-30T01:50:00Z"), at("2026-12-30T01:58:30Z")]);
-        let change = tracker.on_event(Event::Apply(updated), NOW).pop().unwrap();
+        let change = tracker.collect(Event::Apply(updated), NOW).pop().unwrap();
         assert_eq!(change.occurred_at, datetime!(2026-12-30 01:58:30 UTC));
     }
 
@@ -636,11 +637,11 @@ mod tests {
         let mut tracker = Tracker::<ConfigMap>::new("kind".into(), hasher(), None);
         let mut old = configmap(&[("password", "hunter2hunter2")]);
         old.metadata.name = Some("app".into());
-        tracker.on_event(Event::InitApply(old), NOW);
-        tracker.on_event(Event::InitDone, NOW);
+        tracker.collect(Event::InitApply(old), NOW);
+        tracker.collect(Event::InitDone, NOW);
         let mut new = configmap(&[("password", "correct-horse")]);
         new.metadata.name = Some("app".into());
-        let change = tracker.on_event(Event::Apply(new), NOW).pop().unwrap();
+        let change = tracker.collect(Event::Apply(new), NOW).pop().unwrap();
         let json = serde_json::to_string(&change).unwrap();
         assert!(
             !json.contains("hunter2") && !json.contains("correct-horse"),
