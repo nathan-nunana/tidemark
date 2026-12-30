@@ -207,9 +207,18 @@ impl Server {
 
     /// Tells the server this agent is running, and returns when it last
     /// heard from it before this.
-    pub async fn heartbeat(&self, cluster: &str) -> Result<Option<OffsetDateTime>, SendError> {
+    /// `audit` names the audit log readers that are on, so the server can say
+    /// whether this cluster's changes name who made them.
+    pub async fn heartbeat(
+        &self,
+        cluster: &str,
+        audit: &[&str],
+    ) -> Result<Option<OffsetDateTime>, SendError> {
         let reply = self
-            .post("/v1/heartbeat", &serde_json::json!({ "cluster": cluster }))
+            .post(
+                "/v1/heartbeat",
+                &serde_json::json!({ "cluster": cluster, "audit": audit }),
+            )
             .await?;
         let invalid = || SendError::Retry(format!("unexpected heartbeat reply: {reply}"));
         match &reply["previous"] {

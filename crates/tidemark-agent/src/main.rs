@@ -136,10 +136,17 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let cluster: Arc<str> = args.cluster.into();
+    let audit: Arc<[&'static str]> = [
+        args.audit_log_group.as_ref().map(|_| "cloudwatch"),
+        intake.as_ref().map(|_| "webhook"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     // Wait for the server before watching: its answer says which changes
     // this agent may have missed.
     let offline_since = tokio::select! {
-        previous = first_heartbeat(&server, &cluster) => previous?,
+        previous = first_heartbeat(&server, &cluster, &audit) => previous?,
         _ = tokio::signal::ctrl_c() => return Ok(()),
     };
     tracing::info!(
@@ -186,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
             actors.clone(),
         ));
     }
-    tasks.spawn(heartbeats(server.clone(), cluster.clone()));
+    tasks.spawn(heartbeats(server.clone(), cluster.clone(), audit));
     let attributing = server.clone();
     tasks.spawn(push::run(actors, move |batch| {
         let server = attributing.clone();
@@ -239,10 +246,11 @@ async fn bind_intake(
 async fn first_heartbeat(
     server: &push::Server,
     cluster: &str,
+    audit: &[&str],
 ) -> anyhow::Result<Option<OffsetDateTime>> {
     let mut delay = Duration::from_secs(1);
     loop {
-        match server.heartbeat(cluster).await {
+        match server.heartbeat(cluster, audit).await {
             Ok(previous) => return Ok(previous),
             Err(SendError::Rejected(reason)) => {
                 anyhow::bail!("the server refused this agent's heartbeat: {reason}")
@@ -258,14 +266,14 @@ async fn first_heartbeat(
 
 /// Sends a heartbeat every 30 seconds after the first, so the server can
 /// tell when this agent stops.
-async fn heartbeats(server: push::Server, cluster: Arc<str>) {
+async fn heartbeats(server: push::Server, cluster: Arc<str>, audit: Arc<[&'static str]>) {
     let mut every = tokio::time::interval(HEARTBEAT_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     every.tick().await;
     loop {
         every.tick().await;
         if let Err(SendError::Retry(reason) | SendError::Rejected(reason)) =
-            server.heartbeat(&cluster).await
+            server.heartbeat(&cluster, &audit).await
         {
             tracing::warn!(reason, "could not send a heartbeat");
         }
