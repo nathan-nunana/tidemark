@@ -4,7 +4,7 @@
 
 Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab and Terraform changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
 
-Tidemark is in early development and nothing here is ready to run against a real cluster yet. The plan, scope and trade-offs are in the [design doc](docs/design.md).
+Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and [docs/install.md](docs/install.md) installs it on EKS.
 
 "Tidemark" is a working name.
 
@@ -59,7 +59,7 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 
 ## Sources screen
 
-The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, and GitLab. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. Signed-in users only see the rows their teams cover.
+The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, and GitLab. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in amber. Signed-in users only see the rows their teams cover.
 
 ## Sign-in and teams
 
@@ -92,7 +92,7 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
 ```
 
-Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidemark port-forward statefulset/tidemark 7800` and open http://localhost:7800. Set `oidc.*` in the server chart to serve it to your team. `just helm-test` installs both charts in a kind cluster with images built from this checkout.
+Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidemark port-forward statefulset/tidemark 7800` and open http://localhost:7800. Set `oidc.*` in the server chart to serve it to your team. [docs/install.md](docs/install.md) walks through a full EKS install with the audit log, CloudTrail, sign-in and GitLab. `just helm-test` installs both charts in a kind cluster with images built from this checkout.
 
 ## Kubernetes agent
 
@@ -110,7 +110,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | `--audit-tls-cert` | `TIDEMARK_AUDIT_TLS_CERT` | PEM certificate chain the audit intake serves; the webhook kubeconfig's `certificate-authority` must trust it |
 | `--audit-tls-key` | `TIDEMARK_AUDIT_TLS_KEY` | PEM private key for `--audit-tls-cert` |
 
-The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, with no access to Secrets and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or read on Secrets it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
 
 The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy, a certificate and the webhook config. The intake serves HTTPS only, because the API server reads the webhook config as a kubeconfig and client-go sends a kubeconfig's token only over TLS: with an `http://` server, every batch arrives without its token and is refused. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. A `kubectl scale` also has to match the replica count it asked for, because Kubernetes records no write time for a scale. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 
@@ -124,7 +124,7 @@ Nothing records health yet, so without `--demo` the Replay screen shows changes 
 | `POST /v1/actors` | Agents send `[{"raw_ref", "actor"}]` from audit logs with the ingest token. Sets the actor of the Kubernetes change with that exact `raw_ref` while it is still `unknown`, and holds one whose change hasn't arrived for up to a day. Answers `202 {"attributed": n, "pending": m, "unchanged": k}` |
 | `GET /v1/changes` | Changes newest first. Filters: `since` (`2h` or RFC 3339, default `2h`), `until`, `source`, `cluster`, `namespace`, `service`, `aws_account`, `resource` (name or ARN), `actor`, `limit` (1 to 1000, default 200) |
 | `GET /v1/changes/{id}` | One change |
-| `POST /v1/heartbeat` | Agents send `{"cluster": "..."}` every 30 seconds with the ingest token. Answers `{"previous": "<RFC 3339>"}`, or `null` the first time. A heartbeat more than 2 minutes after the last records a gap |
+| `POST /v1/heartbeat` | Agents send `{"cluster", "audit", "extra_permissions"}` every 30 seconds with the ingest token: the cluster, its audit log readers, and what the agent can do beyond reading, such as `["patch deployments.apps"]`. Answers `{"previous": "<RFC 3339>"}`, or `null` the first time. A heartbeat more than 2 minutes after the last records a gap |
 | `GET /v1/gaps` | Times an agent wasn't heard from, overlapping `since` and `until` (as for changes): `{"gaps": [{"cluster", "from", "to"}]}`. `to` is left out while the agent is still silent |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404, because nothing records health yet |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |

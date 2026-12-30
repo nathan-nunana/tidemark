@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { type SourceRow, describeNamesWho, formatWhen, sourceTitle } from './sources.ts';
+import {
+  type SourceRow,
+  describeExtraPermissions,
+  describeNamesWho,
+  formatWhen,
+  sourceTitle,
+} from './sources.ts';
 
 const row = (fields: Partial<SourceRow>): SourceRow => ({
   source: 'kubernetes',
@@ -25,6 +31,18 @@ describe('sources', () => {
     expect(describeNamesWho(row({ names_who: true }))).toBe('Yes');
     expect(describeNamesWho(row({ names_who: false }))).toBe('No');
     expect(describeNamesWho(row({ names_who: null }))).toBe('Not reported');
+  });
+
+  it('names what an agent can do beyond reading', () => {
+    expect(describeExtraPermissions(row({}))).toBeNull();
+    expect(describeExtraPermissions(row({ extra_permissions: [] }))).toBeNull();
+    expect(
+      describeExtraPermissions(
+        row({ extra_permissions: ['patch deployments.apps', 'get secrets'] }),
+      ),
+    ).toBe(
+      'Agent can also patch deployments.apps, get secrets. It only needs to read; remove these from its service account.',
+    );
   });
 
   it('adds the date to times before today', () => {

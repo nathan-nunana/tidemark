@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the server and agent charts from deploy/helm into a kind cluster,
 # with images built from this checkout, and checks that a Deployment change
-# reaches the server and the Sources list shows the cluster.
+# reaches the server and the Sources list shows the cluster, and that an
+# agent given more than it needs says so.
 #
 # Needs kind, kubectl, helm, docker, curl and python3. Set KEEP_CLUSTER=1 to
 # keep the cluster.
@@ -98,3 +99,22 @@ rows=$(curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, 
 print(" ".join("%s:offline=%s" % (r.get("name"), r["offline"]) for r in json.load(sys.stdin)["sources"]))')
 [[ $rows == *"kind:offline=False"* ]] || fail "the Sources list doesn't show the cluster online: $rows"
 echo "PASS: the Sources list shows the cluster"
+extra() {
+  curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, sys
+rows = [r for r in json.load(sys.stdin)["sources"] if r.get("name") == "kind"]
+print(",".join(rows[0].get("extra_permissions", ["unchecked"])) if rows else "no row")'
+}
+[[ -z $(extra) ]] || fail "the chart's agent reports permissions beyond reading: $(extra)"
+echo "PASS: the agent reports no permissions beyond reading"
+
+# Grant more than the agent needs: after a restart it must say so.
+kubectl create clusterrolebinding tidemark-agent-edit --clusterrole=edit --serviceaccount="$ns:tidemark-agent"
+kubectl -n "$ns" rollout restart deployment/tidemark-agent
+kubectl -n "$ns" rollout status deployment/tidemark-agent --timeout=2m || fail "the agent did not restart"
+for _ in $(seq 30); do
+  [[ $(extra) == *"patch deployments.apps"*"get secrets"* ]] && break
+  sleep 1
+done
+[[ $(extra) == *"patch deployments.apps"*"get secrets"* ]] ||
+  fail "the Sources list doesn't show the agent's extra permissions: $(extra)"
+echo "PASS: the Sources list shows the agent's extra permissions"

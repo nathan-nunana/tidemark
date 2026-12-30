@@ -14,12 +14,16 @@ use super::{ApiError, changes::window, ingest::require_ingest_token};
 use crate::{
     app::AppState,
     auth::{self, Reader},
-    store::Gap,
+    store::{AgentReport, Gap},
 };
 
 /// Kubernetes object names are at most 253 bytes; a cluster name is no
 /// longer in practice.
 const MAX_CLUSTER_BYTES: usize = 253;
+
+/// An agent asks about 38 permissions, each named in well under 100 bytes.
+const MAX_EXTRA_PERMISSIONS: usize = 64;
+const MAX_PERMISSION_BYTES: usize = 100;
 
 /// `POST /v1/heartbeat`, which the intake listener serves too.
 pub fn heartbeat_routes(state: &AppState) -> Router<AppState> {
@@ -49,6 +53,11 @@ struct Heartbeat {
     /// The agent's audit log readers. Agents before this field send none.
     #[serde(default)]
     audit: Option<Vec<AuditReader>>,
+    /// What the agent may do beyond reading what it watches, such as
+    /// `patch deployments.apps`. `None` when it couldn't check, and from
+    /// agents before this field.
+    #[serde(default)]
+    extra_permissions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -79,27 +88,39 @@ async fn heartbeat(
     State(state): State<AppState>,
     body: Result<Json<Heartbeat>, JsonRejection>,
 ) -> Result<Json<HeartbeatReply>, ApiError> {
-    let Json(Heartbeat { cluster, audit }) =
-        body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
+    let Json(Heartbeat {
+        cluster,
+        audit,
+        extra_permissions,
+    }) = body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     if cluster.trim().is_empty() || cluster.len() > MAX_CLUSTER_BYTES {
         return Err(ApiError::bad_request(format!(
             "cluster must be 1 to {MAX_CLUSTER_BYTES} bytes"
         )));
     }
+    if extra_permissions.as_ref().is_some_and(|extra| {
+        extra.len() > MAX_EXTRA_PERMISSIONS
+            || extra
+                .iter()
+                .any(|p| p.trim().is_empty() || p.len() > MAX_PERMISSION_BYTES)
+    }) {
+        return Err(ApiError::bad_request(format!(
+            "extra_permissions takes at most {MAX_EXTRA_PERMISSIONS} names \
+             of 1 to {MAX_PERMISSION_BYTES} bytes"
+        )));
+    }
+    let report = AgentReport {
+        audit: audit.map(|readers| {
+            readers
+                .into_iter()
+                .map(|reader| reader.wire_name().to_owned())
+                .collect()
+        }),
+        extra_permissions,
+    };
     let previous = state
         .store
-        .heartbeat(
-            &cluster,
-            audit
-                .map(|readers| {
-                    readers
-                        .into_iter()
-                        .map(AuditReader::wire_name)
-                        .collect::<Vec<_>>()
-                })
-                .as_deref(),
-            OffsetDateTime::now_utc(),
-        )
+        .heartbeat(&cluster, &report, OffsetDateTime::now_utc())
         .await?;
     Ok(Json(HeartbeatReply { previous }))
 }
@@ -137,7 +158,11 @@ mod tests {
     use serde_json::json;
     use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
-    use crate::{api::testing::send, app::AppState, store::tests::memory_store};
+    use crate::{
+        api::testing::send,
+        app::AppState,
+        store::{AgentReport, tests::memory_store},
+    };
 
     fn beat(cluster: &str, token: Option<&str>) -> Request<Body> {
         let mut request =
@@ -173,13 +198,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_bounds_extra_permissions() {
+        let state = AppState::new(memory_store().await, Some("dev".into()));
+        let beat = |extra: serde_json::Value| {
+            Request::post("/v1/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer dev")
+                .body(Body::from(
+                    json!({ "cluster": "prod", "extra_permissions": extra }).to_string(),
+                ))
+                .unwrap()
+        };
+        let (status, _) = send(state.clone(), beat(json!(["get secrets"]))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(state.clone(), beat(json!([""]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(state.clone(), beat(json!(["x".repeat(101)]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(state, beat(json!(vec!["get secrets"; 65]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn gaps_endpoint_lists_window() {
         let store = memory_store().await;
         let now = OffsetDateTime::now_utc();
         let from = now - Duration::minutes(30);
         let to = now - Duration::minutes(1);
-        store.heartbeat("prod", None, from).await.unwrap();
-        store.heartbeat("prod", None, to).await.unwrap();
+        store
+            .heartbeat("prod", &AgentReport::default(), from)
+            .await
+            .unwrap();
+        store
+            .heartbeat("prod", &AgentReport::default(), to)
+            .await
+            .unwrap();
         let state = AppState::new(store, None);
 
         let request = Request::get("/v1/gaps?since=1h")

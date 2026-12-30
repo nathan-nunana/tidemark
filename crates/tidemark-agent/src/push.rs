@@ -166,6 +166,18 @@ where
     }
 }
 
+/// What every heartbeat says about this agent.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Beat {
+    pub cluster: String,
+    /// The audit log readers that are on, so the server can say whether
+    /// this cluster's changes name who made them.
+    pub audit: Vec<&'static str>,
+    /// What the agent may do beyond reading what it watches, such as
+    /// `patch deployments.apps`, or `None` when it couldn't check.
+    pub extra_permissions: Option<Vec<String>>,
+}
+
 /// Talks to the server: posts batches of changes and heartbeats.
 #[derive(Clone)]
 pub struct Server {
@@ -207,19 +219,8 @@ impl Server {
 
     /// Tells the server this agent is running, and returns when it last
     /// heard from it before this.
-    /// `audit` names the audit log readers that are on, so the server can say
-    /// whether this cluster's changes name who made them.
-    pub async fn heartbeat(
-        &self,
-        cluster: &str,
-        audit: &[&str],
-    ) -> Result<Option<OffsetDateTime>, SendError> {
-        let reply = self
-            .post(
-                "/v1/heartbeat",
-                &serde_json::json!({ "cluster": cluster, "audit": audit }),
-            )
-            .await?;
+    pub async fn heartbeat(&self, beat: &Beat) -> Result<Option<OffsetDateTime>, SendError> {
+        let reply = self.post("/v1/heartbeat", beat).await?;
         let invalid = || SendError::Retry(format!("unexpected heartbeat reply: {reply}"));
         match &reply["previous"] {
             Value::Null => Ok(None),

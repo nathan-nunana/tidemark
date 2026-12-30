@@ -83,8 +83,17 @@ pub struct SourceActivity {
 pub struct Agent {
     pub cluster: String,
     pub last_seen: OffsetDateTime,
+    pub report: AgentReport,
+}
+
+/// What an agent says about itself in each heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentReport {
     /// Its audit log readers, or `None` when it didn't say.
     pub audit: Option<Vec<String>>,
+    /// What it may do beyond reading what it watches, such as
+    /// `patch deployments.apps`, or `None` when it didn't say.
+    pub extra_permissions: Option<Vec<String>>,
 }
 
 /// A sign-in that is waiting for the identity provider's answer.
@@ -410,19 +419,25 @@ impl Store {
 
     /// Every agent that has sent a heartbeat, with what it last said.
     pub async fn agents(&self) -> anyhow::Result<Vec<Agent>> {
-        let rows: Vec<(String, i64, Option<String>)> =
-            sqlx::query_as("SELECT cluster, last_seen, audit FROM agents ORDER BY cluster")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT cluster, last_seen, audit, extra_permissions FROM agents ORDER BY cluster",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let list = |json: Option<String>| {
+            json.map(|json| serde_json::from_str(&json))
+                .transpose()
+                .context("a stored agent report is not JSON")
+        };
         rows.into_iter()
-            .map(|(cluster, last_seen, audit)| {
+            .map(|(cluster, last_seen, audit, extra_permissions)| {
                 Ok(Agent {
                     cluster,
                     last_seen: from_unix_millis(last_seen)?,
-                    audit: audit
-                        .map(|audit| serde_json::from_str(&audit))
-                        .transpose()
-                        .context("stored audit readers are not JSON")?,
+                    report: AgentReport {
+                        audit: list(audit)?,
+                        extra_permissions: list(extra_permissions)?,
+                    },
                 })
             })
             .collect()
@@ -601,11 +616,10 @@ impl Store {
     /// Records a heartbeat from the agent for `cluster` and returns the one
     /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
     /// the time between them as a gap.
-    /// `audit` names the agent's audit log readers; `None` when it didn't say.
     pub async fn heartbeat(
         &self,
         cluster: &str,
-        audit: Option<&[&str]>,
+        report: &AgentReport,
         now: OffsetDateTime,
     ) -> anyhow::Result<Option<OffsetDateTime>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -616,13 +630,28 @@ impl Store {
                 .await?;
         let previous = previous.map(from_unix_millis).transpose()?;
         sqlx::query(
-            "INSERT INTO agents (cluster, last_seen, audit) VALUES (?, ?, ?) \
+            "INSERT INTO agents (cluster, last_seen, audit, extra_permissions) \
+             VALUES (?, ?, ?, ?) \
              ON CONFLICT (cluster) DO UPDATE \
-             SET last_seen = excluded.last_seen, audit = excluded.audit",
+             SET last_seen = excluded.last_seen, audit = excluded.audit, \
+             extra_permissions = excluded.extra_permissions",
         )
         .bind(cluster)
         .bind(unix_millis(now))
-        .bind(audit.map(serde_json::to_string).transpose()?)
+        .bind(
+            report
+                .audit
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
+        .bind(
+            report
+                .extra_permissions
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
         .execute(&mut *tx)
         .await?;
         if let Some(previous) = previous.filter(|p| now - *p > GAP_AFTER) {
@@ -1553,15 +1582,27 @@ pub(crate) mod tests {
     async fn retention_deletes_old_gaps_and_agents() {
         let store = memory_store().await;
         store
-            .heartbeat("old", None, datetime!(2026-12-30 00:00 UTC))
+            .heartbeat(
+                "old",
+                &AgentReport::default(),
+                datetime!(2026-12-30 00:00 UTC),
+            )
             .await
             .unwrap();
         store
-            .heartbeat("old", None, datetime!(2026-12-30 01:00 UTC))
+            .heartbeat(
+                "old",
+                &AgentReport::default(),
+                datetime!(2026-12-30 01:00 UTC),
+            )
             .await
             .unwrap();
         store
-            .heartbeat("new", None, datetime!(2026-12-30 03:00 UTC))
+            .heartbeat(
+                "new",
+                &AgentReport::default(),
+                datetime!(2026-12-30 03:00 UTC),
+            )
             .await
             .unwrap();
 
@@ -1748,7 +1789,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn first_heartbeat_has_no_previous() {
         let store = memory_store().await;
-        assert_eq!(store.heartbeat("prod", None, NOW).await.unwrap(), None);
+        assert_eq!(
+            store
+                .heartbeat("prod", &AgentReport::default(), NOW)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1756,10 +1803,16 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let first = datetime!(2026-12-30 02:00 UTC);
         let late = datetime!(2026-12-30 02:09 UTC);
-        store.heartbeat("prod", None, first).await.unwrap();
+        store
+            .heartbeat("prod", &AgentReport::default(), first)
+            .await
+            .unwrap();
 
         assert_eq!(
-            store.heartbeat("prod", None, late).await.unwrap(),
+            store
+                .heartbeat("prod", &AgentReport::default(), late)
+                .await
+                .unwrap(),
             Some(first)
         );
 
@@ -1779,8 +1832,14 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let first = datetime!(2026-12-30 02:00 UTC);
         let next = datetime!(2026-12-30 02:00:30 UTC);
-        store.heartbeat("prod", None, first).await.unwrap();
-        store.heartbeat("prod", None, next).await.unwrap();
+        store
+            .heartbeat("prod", &AgentReport::default(), first)
+            .await
+            .unwrap();
+        store
+            .heartbeat("prod", &AgentReport::default(), next)
+            .await
+            .unwrap();
 
         assert_eq!(store.gaps(first, next, next).await.unwrap(), []);
     }
@@ -1790,9 +1849,16 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let last = datetime!(2026-12-30 02:00 UTC);
         let now = datetime!(2026-12-30 02:05 UTC);
-        store.heartbeat("prod", None, last).await.unwrap();
         store
-            .heartbeat("staging", None, datetime!(2026-12-30 02:04:30 UTC))
+            .heartbeat("prod", &AgentReport::default(), last)
+            .await
+            .unwrap();
+        store
+            .heartbeat(
+                "staging",
+                &AgentReport::default(),
+                datetime!(2026-12-30 02:04:30 UTC),
+            )
             .await
             .unwrap();
 

@@ -10,6 +10,7 @@ const sourceRowSchema = z.object({
   last_event: z.string().nullable(),
   last_heard: z.string().optional(),
   offline: z.boolean(),
+  extra_permissions: z.array(z.string()).optional(),
   retention_days: z.number(),
 });
 
@@ -68,4 +69,11 @@ export function formatWhen(iso: string, now: Date = new Date()): string {
 export function describeNamesWho(row: SourceRow): string {
   if (row.names_who === null) return 'Not reported';
   return row.names_who ? 'Yes' : 'No';
+}
+
+/** What an agent can do beyond reading, in words, or null when nothing. */
+export function describeExtraPermissions(row: SourceRow): string | null {
+  const extra = row.extra_permissions ?? [];
+  if (extra.length === 0) return null;
+  return `Agent can also ${extra.join(', ')}. It only needs to read; remove these from its service account.`;
 }
