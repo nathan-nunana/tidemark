@@ -15,7 +15,7 @@ const mapServiceSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: z.string(),
-  column: z.number().int().min(0).max(2),
+  column: z.number().int().min(0),
   row: z.number().int().min(0),
   service: z.string().optional(),
   resource: z.string().optional(),
@@ -217,6 +217,65 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   };
 }
 
+/**
+ * Places nodes as a tree that reads left to right, upstream first. Nodes
+ * outside the cluster take the first column. Inside it, a node sits one
+ * column right of the deepest node it depends on, so every link points
+ * right. Within a column, linked nodes come first, ordered by where what
+ * they depend on sits, which keeps lines from crossing. Unlinked nodes fill
+ * in below, across at least two columns.
+ */
+export function layOut(
+  ids: readonly string[],
+  outside: ReadonlySet<string>,
+  flow: readonly (readonly [string, string])[],
+): Map<string, { column: number; row: number }> {
+  const upstream = new Map<string, string[]>();
+  for (const [from, to] of flow) upstream.set(to, [...(upstream.get(to) ?? []), from]);
+  const linked = new Set(flow.flat());
+  const depth = new Map<string, number>();
+  const depthOf = (id: string, seen: ReadonlySet<string>): number => {
+    const known = depth.get(id);
+    if (known !== undefined) return known;
+    // A cycle in the services file stops here rather than looping.
+    const inside = (upstream.get(id) ?? []).filter((up) => !outside.has(up) && !seen.has(up));
+    const d = Math.max(-1, ...inside.map((up) => depthOf(up, new Set([...seen, id])))) + 1;
+    depth.set(id, d);
+    return d;
+  };
+  const column = new Map<string, number>();
+  for (const id of ids) {
+    if (outside.has(id)) column.set(id, 0);
+    else if (linked.has(id)) column.set(id, 1 + depthOf(id, new Set()));
+  }
+  const columns = Math.max(2, ...[...column.values()]);
+  const place = new Map<string, { column: number; row: number }>();
+  const rows: number[] = [];
+  const put = (id: string, c: number) => {
+    const row = rows[c] ?? 0;
+    rows[c] = row + 1;
+    place.set(id, { column: c, row });
+  };
+  for (let c = 0; c <= columns; c++) {
+    const here = ids.filter((id) => linked.has(id) && column.get(id) === c);
+    const anchor = (id: string) => {
+      const placed = (upstream.get(id) ?? []).flatMap((up) => {
+        const p = place.get(up);
+        return p ? [p.row] : [];
+      });
+      return placed.length ? placed.reduce((a, b) => a + b, 0) / placed.length : Infinity;
+    };
+    for (const id of [...here].sort((a, b) => anchor(a) - anchor(b))) put(id, c);
+  }
+  let next = 0;
+  for (const id of ids) {
+    if (place.has(id)) continue;
+    if (outside.has(id)) put(id, 0);
+    else put(id, 1 + (next++ % columns));
+  }
+  return place;
+}
+
 /** Sources whose changes happen outside the cluster, drawn in the first column. */
 const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform']);
 
@@ -263,28 +322,15 @@ export function replayFromChanges(
     health.workloads.filter((w) => w.status === 'healthy').map((w) => [w.service, w.text]),
   );
   const end = new Date(now).toISOString();
-  // Linked nodes come first, so their lines stay short and near the top.
-  // Inside the cluster, what something depends on sits in the right column
-  // and what only depends sits in the left, so a line crosses between them
-  // rather than behind the nodes of one column.
-  const dependedOn = new Set(links.map((link) => link.to));
-  const linked = new Set([...dependedOn, ...links.map((link) => link.from)]);
-  const ordered = [...nodes.entries()].sort(
-    ([a], [b]) => Number(linked.has(b)) - Number(linked.has(a)),
+  // Links run upstream to downstream, the way a failure spreads: what a
+  // service depends on, then the service.
+  const flow = links.map((link): [string, string] => [link.to, link.from]);
+  const outside = new Set(
+    [...nodes].filter(([, node]) => node.source && OUTSIDE.has(node.source)).map(([id]) => id),
   );
-  const rows = [0, 0, 0];
-  let inside = 0;
-  const services = ordered.map(([id, node]): MapService => {
-    const column =
-      node.source && OUTSIDE.has(node.source)
-        ? 0
-        : dependedOn.has(id)
-          ? 2
-          : linked.has(id)
-            ? 1
-            : 1 + (inside++ % 2);
-    const row = rows[column] ?? 0;
-    rows[column] = row + 1;
+  const place = layOut([...nodes.keys()], outside, flow);
+  const services = [...nodes.entries()].map(([id, node]): MapService => {
+    const { column, row } = place.get(id) ?? { column: 1, row: 0 };
     return {
       id,
       name: id,
@@ -310,7 +356,7 @@ export function replayFromChanges(
     start: new Date(now - WINDOW_MS).toISOString(),
     end,
     services,
-    links: links.map((link): [string, string] => [link.from, link.to]),
+    links: flow,
     health: health.spans.map((span) => ({
       service: span.service,
       from: span.from,
