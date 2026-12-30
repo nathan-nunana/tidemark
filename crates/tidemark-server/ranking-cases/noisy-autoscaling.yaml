@@ -1,0 +1,60 @@
+# Checkout's own release breaks it slowly: errors pass the alert threshold
+# 25 minutes later, while autoscaling and Node churn crowd the minutes just
+# before the alert.
+name: Checkout release drowned out by autoscaling
+origin: sample
+alert:
+  name: CheckoutErrorRate
+  service: checkout
+  cluster: prod-eu-1
+  namespace: shop
+  started_at: 2026-10-20T14:00:00Z
+cause: checkout-rollout
+changes:
+  - id: checkout-rollout
+    occurred_at: 2026-10-20T13:35:00Z
+    source: kubernetes
+    kind: deploy
+    actor: argocd
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: Deployment, name: checkout}
+    service: checkout
+    summary: Deployment shop/checkout, image checkout:3.1 → checkout:3.2
+    revisions: [sha256:5d1e0c4b8a7f6e5d4c3b2a1908f7e6d5c4b3a2918f7e6d5c4b3a2918f7e6d5c4]
+  - id: checkout-hpa-up
+    occurred_at: 2026-10-20T13:52:00Z
+    source: kubernetes
+    kind: scale
+    actor: system:serviceaccount:kube-system:horizontal-pod-autoscaler
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: HorizontalPodAutoscaler, name: checkout}
+    service: checkout
+    summary: HPA checkout, replicas 3 → 6
+  - id: checkout-hpa-up-again
+    occurred_at: 2026-10-20T13:57:00Z
+    source: kubernetes
+    kind: scale
+    actor: system:serviceaccount:kube-system:horizontal-pod-autoscaler
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: HorizontalPodAutoscaler, name: checkout}
+    service: checkout
+    summary: HPA checkout, replicas 6 → 10
+  - id: node-added
+    occurred_at: 2026-10-20T13:58:00Z
+    source: kubernetes
+    kind: infra
+    actor: system:serviceaccount:kube-system:cluster-autoscaler
+    target: {cluster: prod-eu-1, resource_type: Node, name: ip-10-0-3-17}
+    summary: Node ip-10-0-3-17 added
+  - id: node-added-2
+    occurred_at: 2026-10-20T13:59:00Z
+    source: kubernetes
+    kind: infra
+    actor: system:serviceaccount:kube-system:cluster-autoscaler
+    target: {cluster: prod-eu-1, resource_type: Node, name: ip-10-0-3-44}
+    summary: Node ip-10-0-3-44 added
+  - id: search-config
+    occurred_at: 2026-10-20T13:50:00Z
+    source: kubernetes
+    kind: config
+    actor: dev@example.com
+    target: {cluster: prod-eu-1, namespace: shop, resource_type: ConfigMap, name: search-config}
+    service: search
+    summary: ConfigMap search-config, cache_ttl 60s → 30s

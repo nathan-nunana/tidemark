@@ -85,7 +85,7 @@ v0.2 started before v0.1's gate was met, with the parts ranking builds on.
 | 5. Terraform and Argo CD | Plan and apply output posted from CI, and the Argo CD collector | A Terraform apply and an Argo sync join the rollout they caused |
 | 6. Notifications | Slack summaries and PagerDuty notes with the top causes, posted again at 5 and 15 minutes when late events change them | An alert's top 3 causes reach Slack within a minute |
 
-Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ranking first needs it. Slice 2 is built: Alertmanager, Grafana and PagerDuty. PagerDuty incidents name no cluster or namespace, so they are shown only to those who see everything until services can be mapped to teams. Slice 3 is built. It ranks when the causes are asked for, so late events count at once; ranking again on its own at 5 and 15 minutes moved to slice 6, where results are posted.
+Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ranking first needs it. Slice 2 is built: Alertmanager, Grafana and PagerDuty. PagerDuty incidents name no cluster or namespace, so they are shown only to those who see everything until services can be mapped to teams. Slice 4 is built as a suite with sample cases; the gate is measured once the teams' past incidents are added as described in [ranking-cases.md](ranking-cases.md). Slice 3 is built. It ranks when the causes are asked for, so late events count at once; ranking again on its own at 5 and 15 minutes moved to slice 6, where results are posted.
 
 ## v0.3: Agents and scale
 

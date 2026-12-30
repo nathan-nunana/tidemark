@@ -380,6 +380,9 @@ fn matches_glob(pattern: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod cases;
+
+#[cfg(test)]
 mod tests {
     use tidemark_core::Redactor;
     use time::macros::datetime;

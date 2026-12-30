@@ -1,0 +1,115 @@
+# The built-in demo incident: checkout fails after someone closes port 5432
+# on the orders database's security group from the console.
+name: Checkout outage after a security group edit
+origin: sample
+alert:
+  name: "Checkout is failing"
+  service: checkout
+  started_at: 2026-12-30T02:16:00Z
+services:
+  checkout:
+    depends_on: [orders-db, payments]
+  orders-db:
+    depends_on: [orders-db-sg]
+  reports:
+    depends_on: [reports-bucket]
+  web:
+    depends_on: [checkout, search]
+cause: revoke-orders-db-sg
+changes:
+  - id: payments-merge
+    occurred_at: 2026-12-30T02:02:00Z
+    source: gitlab
+    kind: deploy
+    action: merge
+    actor: "dev@example.com"
+    target: {"resource_type": "merge_request", "name": "shop/payments!482"}
+    service: payments
+    summary: "payments 1.43 merged"
+    revisions: ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
+  - id: payments-pipeline
+    occurred_at: 2026-12-30T02:04:00Z
+    source: gitlab
+    kind: deploy
+    action: pipeline_succeeded
+    actor: "dev@example.com"
+    target: {"resource_type": "pipeline", "name": "shop/payments#9107"}
+    service: payments
+    summary: "Pipeline passed and pushed payments:1.43"
+    revisions: ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
+  - id: payments-sync
+    occurred_at: 2026-12-30T02:05:00Z
+    source: argocd
+    kind: deploy
+    action: sync
+    actor: "argocd"
+    target: {"cluster": "prod-eu-1", "namespace": "argocd", "resource_type": "Application", "name": "payments"}
+    service: payments
+    summary: "Synced payments to the merged commit"
+    revisions: ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
+  - id: payments-rollout
+    occurred_at: 2026-12-30T02:06:00Z
+    source: kubernetes
+    kind: deploy
+    actor: "argocd"
+    target: {"cluster": "prod-eu-1", "namespace": "shop", "resource_type": "Deployment", "name": "payments"}
+    service: payments
+    summary: "Rollout finished, image payments:1.42 → payments:1.43, 3 of 3 pods ready"
+    revisions: ["9f2c4e1a7b3d5e6f8091a2b3c4d5e6f708192a3b"]
+  - id: reports-terraform-apply
+    occurred_at: 2026-12-30T02:06:00Z
+    source: terraform
+    kind: infra
+    action: apply
+    actor: "gitlab-ci, pipeline 9113"
+    target: {"aws_account": "111122223333", "region": "eu-west-1", "resource_type": "aws_s3_bucket_lifecycle_configuration", "name": "reports"}
+    service: reports
+    summary: "Apply: 1 to add, 0 to change, 0 to destroy"
+    revisions: ["gitlab-pipeline:gitlab.example.com/9113"]
+  - id: reports-bucket-lifecycle
+    occurred_at: 2026-12-30T02:07:00Z
+    received_at: 2026-12-30T02:11:00Z
+    source: cloudtrail
+    kind: infra
+    action: PutBucketLifecycle
+    actor: "arn:aws:sts::111122223333:assumed-role/terraform-ci/pipeline-9113"
+    target: {"aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::S3::Bucket", "name": "reports", "arn": "arn:aws:s3:::reports"}
+    service: reports
+    summary: "PutBucketLifecycle on the reports bucket"
+    revisions: ["gitlab-pipeline:gitlab.example.com/9113"]
+  - id: web-hpa
+    occurred_at: 2026-12-30T02:09:00Z
+    source: kubernetes
+    kind: scale
+    actor: "system:serviceaccount:kube-system:horizontal-pod-autoscaler"
+    target: {"cluster": "prod-eu-1", "namespace": "shop", "resource_type": "HorizontalPodAutoscaler", "name": "web"}
+    service: web
+    summary: "HPA web: replicas 3 → 5"
+  - id: revoke-orders-db-sg
+    occurred_at: 2026-12-30T02:11:00Z
+    received_at: 2026-12-30T02:17:00Z
+    source: cloudtrail
+    kind: network
+    action: RevokeSecurityGroupIngress
+    actor: "arn:aws:sts::111122223333:assumed-role/platform-admin/console"
+    target: {"aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::EC2::SecurityGroup", "name": "orders-db-sg", "arn": "arn:aws:ec2:eu-west-1:111122223333:security-group/sg-0a1b2c3d4e5f60718"}
+    service: orders-db
+    summary: "RevokeSecurityGroupIngress on orders-db-sg, tcp 5432 from cluster-nodes"
+  - id: search-config
+    occurred_at: 2026-12-30T02:12:00Z
+    source: kubernetes
+    kind: config
+    actor: "dev@example.com"
+    target: {"cluster": "prod-eu-1", "namespace": "shop", "resource_type": "ConfigMap", "name": "search-config"}
+    service: search
+    summary: "ConfigMap search-config: cache_ttl 60s → 120s"
+  - id: authorize-orders-db-sg
+    occurred_at: 2026-12-30T02:24:00Z
+    received_at: 2026-12-30T02:27:00Z
+    source: cloudtrail
+    kind: network
+    action: AuthorizeSecurityGroupIngress
+    actor: "arn:aws:sts::111122223333:assumed-role/platform-admin/console"
+    target: {"aws_account": "111122223333", "region": "eu-west-1", "resource_type": "AWS::EC2::SecurityGroup", "name": "orders-db-sg", "arn": "arn:aws:ec2:eu-west-1:111122223333:security-group/sg-0a1b2c3d4e5f60718"}
+    service: orders-db
+    summary: "AuthorizeSecurityGroupIngress on orders-db-sg, tcp 5432 from cluster-nodes"

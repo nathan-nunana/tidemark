@@ -27,6 +27,10 @@ helm-check:
     helm lint deploy/helm/tidemark --set ingestToken.existingSecret=x
     helm lint deploy/helm/tidemark-agent --set cluster=c,serverUrl=http://x,ingestToken.existingSecret=x,hmacKey.existingSecret=x
 
+# Rank the past incidents in crates/tidemark-server/ranking-cases and show the scores
+ranking-cases:
+    cargo test -p tidemark-server ranking::cases -- --nocapture
+
 # Build the web UI, then a release server binary with the UI embedded
 build:
     cd web && pnpm install --frozen-lockfile && pnpm build

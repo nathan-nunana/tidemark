@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- A ranking test suite: past incidents as case files in `crates/tidemark-server/ranking-cases/`, ranked on every change, with the v0.2 gate's score in CI's job summary. `just ranking-cases` shows the scores. See `docs/ranking-cases.md`.
 - Ranking: `GET /v1/alerts/{id}/causes` scores the change sets before an alert by the design doc's rules and returns the top 10 with each rule's points and reason. While an alert fires, the Replay screen shows its top 3 causes beside the map. `--ranking-file` and `ranking` in the server's chart set the weights, windows and automation actors; see `deploy/ranking.example.yaml`.
 - The services file maps workloads and AWS resources without a label or tag onto services with `resources`.
 - `GET /v1/alerts` gives each alert's `id`. The demo stores its alert, so it can be ranked.
