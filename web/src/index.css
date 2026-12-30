@@ -70,3 +70,8 @@ body {
   font-size: var(--text-body);
   -webkit-font-smoothing: antialiased;
 }
+
+/* A time an agent was offline, on the Replay changes row. */
+.gap-hatch {
+  background-image: repeating-linear-gradient(135deg, var(--color-edge) 0 2px, transparent 2px 7px);
+}
