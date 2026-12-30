@@ -15,7 +15,10 @@ use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
 use time::OffsetDateTime;
 use ulid::Ulid;
 
-use crate::teams::{Grants, Scope};
+use crate::{
+    retention::Cutoffs,
+    teams::{Grants, Scope},
+};
 
 const MAX_SUMMARY_BYTES: usize = 4096;
 const MAX_REVISIONS: usize = 8;
@@ -64,6 +67,24 @@ pub struct ChangeQuery {
 pub struct IngestOutcome {
     pub accepted: usize,
     pub duplicates: usize,
+}
+
+/// The newest change Tidemark heard of from one source, cluster and account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceActivity {
+    pub source: Source,
+    pub cluster: Option<String>,
+    pub aws_account: Option<String>,
+    pub last_event: OffsetDateTime,
+}
+
+/// A cluster's agent, as of its last heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    pub cluster: String,
+    pub last_seen: OffsetDateTime,
+    /// Its audit log readers, or `None` when it didn't say.
+    pub audit: Option<Vec<String>>,
 }
 
 /// A sign-in that is waiting for the identity provider's answer.
@@ -251,29 +272,49 @@ impl Store {
             .transpose()
     }
 
-    /// Deletes changes that happened before `cutoff`, and returns how many.
-    /// Gaps that ended before it, and agents last seen before it, go too.
-    pub async fn delete_older_than(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
-        let cutoff = unix_millis(cutoff);
+    /// Deletes changes that happened before their source's cutoff, and
+    /// returns how many. Gaps and agents follow the Kubernetes cutoff, and the
+    /// read audit log the default one.
+    pub async fn delete_older_than(&self, cutoffs: &Cutoffs) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query("DELETE FROM change_events WHERE occurred_at < ?")
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?;
+        let mut deleted = 0;
+        for (source, cutoff) in &cutoffs.by_source {
+            deleted +=
+                sqlx::query("DELETE FROM change_events WHERE source = ? AND occurred_at < ?")
+                    .bind(wire_name(source))
+                    .bind(unix_millis(*cutoff))
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+        }
+        let mut rest =
+            QueryBuilder::<Sqlite>::new("DELETE FROM change_events WHERE occurred_at < ");
+        rest.push_bind(unix_millis(cutoffs.default));
+        if !cutoffs.by_source.is_empty() {
+            rest.push(" AND source NOT IN (");
+            let mut list = rest.separated(", ");
+            for (source, _) in &cutoffs.by_source {
+                list.push_bind(wire_name(source));
+            }
+            rest.push(")");
+        }
+        deleted += rest.build().execute(&mut *tx).await?.rows_affected();
+
         sqlx::query("DELETE FROM read_audit WHERE at < ?")
-            .bind(cutoff)
+            .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
             .await?;
+        let kubernetes = unix_millis(cutoffs.of(Source::Kubernetes));
         sqlx::query("DELETE FROM gaps WHERE ended_at < ?")
-            .bind(cutoff)
+            .bind(kubernetes)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM agents WHERE last_seen < ?")
-            .bind(cutoff)
+            .bind(kubernetes)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(result.rows_affected())
+        Ok(deleted)
     }
 
     /// Names who made changes that were stored as `unknown`. An actor only
@@ -340,6 +381,51 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
+    }
+
+    /// When Tidemark last heard of a change, per source, cluster and AWS
+    /// account, counting only changes inside `scope`.
+    pub async fn source_activity(&self, scope: &Scope) -> anyhow::Result<Vec<SourceActivity>> {
+        let mut sql = QueryBuilder::<Sqlite>::new(
+            "SELECT source, cluster, aws_account, MAX(observed_at) FROM change_events",
+        );
+        if let Scope::Limited(grants) = scope {
+            sql.push(" WHERE ");
+            push_grants(&mut sql, grants);
+        }
+        sql.push(" GROUP BY source, cluster, aws_account");
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> =
+            sql.build_query_as().fetch_all(&self.pool).await?;
+        rows.into_iter()
+            .map(|(source, cluster, aws_account, last)| {
+                Ok(SourceActivity {
+                    source: from_wire_name(source)?,
+                    cluster,
+                    aws_account,
+                    last_event: from_unix_millis(last)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every agent that has sent a heartbeat, with what it last said.
+    pub async fn agents(&self) -> anyhow::Result<Vec<Agent>> {
+        let rows: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as("SELECT cluster, last_seen, audit FROM agents ORDER BY cluster")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(cluster, last_seen, audit)| {
+                Ok(Agent {
+                    cluster,
+                    last_seen: from_unix_millis(last_seen)?,
+                    audit: audit
+                        .map(|audit| serde_json::from_str(&audit))
+                        .transpose()
+                        .context("stored audit readers are not JSON")?,
+                })
+            })
+            .collect()
     }
 
     /// Remembers a sign-in until the identity provider sends the user back.
@@ -515,9 +601,11 @@ impl Store {
     /// Records a heartbeat from the agent for `cluster` and returns the one
     /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
     /// the time between them as a gap.
+    /// `audit` names the agent's audit log readers; `None` when it didn't say.
     pub async fn heartbeat(
         &self,
         cluster: &str,
+        audit: Option<&[&str]>,
         now: OffsetDateTime,
     ) -> anyhow::Result<Option<OffsetDateTime>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -528,11 +616,13 @@ impl Store {
                 .await?;
         let previous = previous.map(from_unix_millis).transpose()?;
         sqlx::query(
-            "INSERT INTO agents (cluster, last_seen) VALUES (?, ?) \
-             ON CONFLICT (cluster) DO UPDATE SET last_seen = excluded.last_seen",
+            "INSERT INTO agents (cluster, last_seen, audit) VALUES (?, ?, ?) \
+             ON CONFLICT (cluster) DO UPDATE \
+             SET last_seen = excluded.last_seen, audit = excluded.audit",
         )
         .bind(cluster)
         .bind(unix_millis(now))
+        .bind(audit.map(serde_json::to_string).transpose()?)
         .execute(&mut *tx)
         .await?;
         if let Some(previous) = previous.filter(|p| now - *p > GAP_AFTER) {
@@ -1398,7 +1488,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let deleted = store
-            .delete_older_than(datetime!(2026-12-30 02:00:00 UTC))
+            .delete_older_than(&everything_before(datetime!(2026-12-30 02:00:00 UTC)))
             .await
             .unwrap();
 
@@ -1413,24 +1503,70 @@ pub(crate) mod tests {
         assert_eq!(refs, ["new"]);
     }
 
+    fn everything_before(cutoff: OffsetDateTime) -> Cutoffs {
+        Cutoffs {
+            default: cutoff,
+            by_source: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_source_keeps_changes_for_its_own_retention() {
+        let store = memory_store().await;
+        store
+            .ingest(
+                vec![
+                    at(incoming(Source::Kubernetes, "k8s-1h", None), 1, 0),
+                    at(incoming(Source::Kubernetes, "k8s-3h", None), 3, 0),
+                    at(incoming(Source::Cloudtrail, "aws-1h", None), 1, 0),
+                    at(incoming(Source::Gitlab, "gitlab-1h", None), 1, 0),
+                    at(incoming(Source::Gitlab, "gitlab-0h", None), 0, 30),
+                ],
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        // Kubernetes keeps from 02:00, CloudTrail from 00:00, the rest from 00:45.
+        let cutoffs = Cutoffs {
+            default: datetime!(2026-12-30 00:45 UTC),
+            by_source: vec![
+                (Source::Kubernetes, datetime!(2026-12-30 02:00 UTC)),
+                (Source::Cloudtrail, datetime!(2026-12-30 00:00 UTC)),
+            ],
+        };
+        let deleted = store.delete_older_than(&cutoffs).await.unwrap();
+
+        assert_eq!(deleted, 2);
+        let mut refs: Vec<_> = store
+            .changes(&window(), &Scope::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.raw_ref)
+            .collect();
+        refs.sort();
+        assert_eq!(refs, ["aws-1h", "gitlab-1h", "k8s-3h"]);
+    }
+
     #[tokio::test]
     async fn retention_deletes_old_gaps_and_agents() {
         let store = memory_store().await;
         store
-            .heartbeat("old", datetime!(2026-12-30 00:00 UTC))
+            .heartbeat("old", None, datetime!(2026-12-30 00:00 UTC))
             .await
             .unwrap();
         store
-            .heartbeat("old", datetime!(2026-12-30 01:00 UTC))
+            .heartbeat("old", None, datetime!(2026-12-30 01:00 UTC))
             .await
             .unwrap();
         store
-            .heartbeat("new", datetime!(2026-12-30 03:00 UTC))
+            .heartbeat("new", None, datetime!(2026-12-30 03:00 UTC))
             .await
             .unwrap();
 
         store
-            .delete_older_than(datetime!(2026-12-30 02:00 UTC))
+            .delete_older_than(&everything_before(datetime!(2026-12-30 02:00 UTC)))
             .await
             .unwrap();
 
@@ -1612,7 +1748,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn first_heartbeat_has_no_previous() {
         let store = memory_store().await;
-        assert_eq!(store.heartbeat("prod", NOW).await.unwrap(), None);
+        assert_eq!(store.heartbeat("prod", None, NOW).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1620,9 +1756,12 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let first = datetime!(2026-12-30 02:00 UTC);
         let late = datetime!(2026-12-30 02:09 UTC);
-        store.heartbeat("prod", first).await.unwrap();
+        store.heartbeat("prod", None, first).await.unwrap();
 
-        assert_eq!(store.heartbeat("prod", late).await.unwrap(), Some(first));
+        assert_eq!(
+            store.heartbeat("prod", None, late).await.unwrap(),
+            Some(first)
+        );
 
         let gaps = store.gaps(first, late, late).await.unwrap();
         assert_eq!(
@@ -1640,8 +1779,8 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let first = datetime!(2026-12-30 02:00 UTC);
         let next = datetime!(2026-12-30 02:00:30 UTC);
-        store.heartbeat("prod", first).await.unwrap();
-        store.heartbeat("prod", next).await.unwrap();
+        store.heartbeat("prod", None, first).await.unwrap();
+        store.heartbeat("prod", None, next).await.unwrap();
 
         assert_eq!(store.gaps(first, next, next).await.unwrap(), []);
     }
@@ -1651,9 +1790,9 @@ pub(crate) mod tests {
         let store = memory_store().await;
         let last = datetime!(2026-12-30 02:00 UTC);
         let now = datetime!(2026-12-30 02:05 UTC);
-        store.heartbeat("prod", last).await.unwrap();
+        store.heartbeat("prod", None, last).await.unwrap();
         store
-            .heartbeat("staging", datetime!(2026-12-30 02:04:30 UTC))
+            .heartbeat("staging", None, datetime!(2026-12-30 02:04:30 UTC))
             .await
             .unwrap();
 

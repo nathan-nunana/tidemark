@@ -70,6 +70,48 @@ describe('App', () => {
     expect(screen.queryByRole('button', { name: 'Sign out' })).not.toBeInTheDocument();
   });
 
+  it('lists sources with whether they name who, and offline agents in words', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url === '/v1/sources'
+            ? Response.json({
+                sources: [
+                  {
+                    source: 'kubernetes',
+                    name: 'staging',
+                    names_who: false,
+                    how: 'No audit log reader, so actors are unknown',
+                    last_event: null,
+                    last_heard: '2026-12-29T10:00:00Z',
+                    offline: true,
+                    retention_days: 30,
+                  },
+                  {
+                    source: 'gitlab',
+                    names_who: true,
+                    how: 'The GitLab user in each webhook',
+                    last_event: '2026-12-29T09:00:00Z',
+                    offline: false,
+                    retention_days: 1,
+                  },
+                ],
+              })
+            : Response.json({ status: 'ok', version: '0.0.0' }),
+        ),
+      ),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    expect(await screen.findByText('Kubernetes staging')).toBeInTheDocument();
+    expect(screen.getByText(/^Agent offline since/)).toBeInTheDocument();
+    expect(screen.getByText('No audit log reader, so actors are unknown')).toBeInTheDocument();
+    expect(screen.getByText('None yet')).toBeInTheDocument();
+    expect(screen.getByText('30 days')).toBeInTheDocument();
+    expect(screen.getByText('1 day')).toBeInTheDocument();
+  });
+
   it('labels demo data as sample data', async () => {
     stubFetch(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
     render(<App />);

@@ -4,7 +4,7 @@ use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
-use crate::{api, auth, demo::Replay, store::Store, ui};
+use crate::{api, auth, demo::Replay, retention::Retention, store::Store, ui};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -18,6 +18,10 @@ pub struct AppState {
     pub demo: Option<Arc<Replay>>,
     /// Sign-in. Without it, reads are served to loopback only.
     pub oidc: Option<Arc<auth::Oidc>>,
+    /// How long changes from each source are kept.
+    pub retention: Arc<Retention>,
+    /// Whether the CloudTrail queue reader or backfill runs.
+    pub cloudtrail: bool,
 }
 
 impl AppState {
@@ -32,6 +36,8 @@ impl AppState {
             gitlab_secret: None,
             demo: None,
             oidc: None,
+            retention: Arc::new(Retention::new(90, &[]).expect("no overrides to clash")),
+            cloudtrail: false,
         }
     }
 }

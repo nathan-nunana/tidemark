@@ -1,0 +1,373 @@
+//! `GET /v1/sources`: each cluster, AWS account and GitLab, with whether
+//! its changes name who made them, when Tidemark last heard of one, and how
+//! long they are kept.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::{Extension, Json, Router, extract::State, middleware, routing::get};
+use serde::Serialize;
+use tidemark_core::Source;
+use time::OffsetDateTime;
+
+use super::ApiError;
+use crate::{
+    app::AppState,
+    auth::{self, Reader},
+    store::{Agent, GAP_AFTER, SourceActivity},
+};
+
+pub fn routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route("/v1/sources", get(list))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_reader,
+        ))
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct SourceRow {
+    source: Source,
+    /// The cluster or AWS account. `None` for GitLab, and for CloudTrail
+    /// before its first event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Whether changes name who made them; `None` when the agent didn't say.
+    names_who: Option<bool>,
+    /// Where the actor comes from, or why there is none, in words.
+    how: &'static str,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_event: Option<OffsetDateTime>,
+    /// A Kubernetes agent's last heartbeat.
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_heard: Option<OffsetDateTime>,
+    /// True when a Kubernetes agent has missed its heartbeats. A cluster
+    /// with no agent on record isn't offline: nothing is known about it.
+    offline: bool,
+    retention_days: u16,
+}
+
+#[derive(Debug, Serialize)]
+struct SourceList {
+    sources: Vec<SourceRow>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+) -> Result<Json<SourceList>, ApiError> {
+    let scope = reader.scope();
+    let activity = state.store.source_activity(scope).await?;
+    let agents: Vec<Agent> = state
+        .store
+        .agents()
+        .await?
+        .into_iter()
+        .filter(|agent| scope.sees_cluster(&agent.cluster))
+        .collect();
+    let configured = Configured {
+        cloudtrail: state.cloudtrail && scope.may_see(Source::Cloudtrail),
+        gitlab: state.gitlab_secret.is_some() && scope.may_see(Source::Gitlab),
+    };
+    let mut sources = rows(&activity, &agents, configured, OffsetDateTime::now_utc());
+    for row in &mut sources {
+        row.retention_days = state.retention.days(row.source);
+    }
+    Ok(Json(SourceList { sources }))
+}
+
+/// Sources that are set up, so they get a row before their first event.
+#[derive(Debug, Clone, Copy, Default)]
+struct Configured {
+    cloudtrail: bool,
+    gitlab: bool,
+}
+
+fn rows(
+    activity: &[SourceActivity],
+    agents: &[Agent],
+    configured: Configured,
+    now: OffsetDateTime,
+) -> Vec<SourceRow> {
+    let newest = |keep: &dyn Fn(&SourceActivity) -> bool| {
+        activity
+            .iter()
+            .filter(|a| keep(a))
+            .map(|a| a.last_event)
+            .max()
+    };
+    let mut rows = Vec::new();
+
+    let clusters: BTreeSet<&str> = agents
+        .iter()
+        .map(|agent| agent.cluster.as_str())
+        .chain(
+            activity
+                .iter()
+                .filter(|a| a.source == Source::Kubernetes)
+                .filter_map(|a| a.cluster.as_deref()),
+        )
+        .collect();
+    for cluster in clusters {
+        let agent = agents.iter().find(|agent| agent.cluster == cluster);
+        let (names_who, how) = match agent.and_then(|agent| agent.audit.as_deref()) {
+            None => (None, "The agent hasn't said whether it reads the audit log"),
+            Some([]) => (Some(false), "No audit log reader, so actors are unknown"),
+            Some(readers) if readers.iter().any(|r| r == "cloudwatch") => {
+                (Some(true), "Audit log from CloudWatch Logs")
+            }
+            Some(_) => (Some(true), "Audit log webhook"),
+        };
+        rows.push(SourceRow {
+            source: Source::Kubernetes,
+            name: Some(cluster.to_owned()),
+            names_who,
+            how,
+            last_event: newest(&|a| {
+                a.source == Source::Kubernetes && a.cluster.as_deref() == Some(cluster)
+            }),
+            last_heard: agent.map(|agent| agent.last_seen),
+            offline: agent.is_some_and(|agent| now - agent.last_seen > GAP_AFTER),
+            retention_days: 0,
+        });
+    }
+
+    let accounts: BTreeMap<&str, OffsetDateTime> = activity
+        .iter()
+        .filter(|a| a.source == Source::Cloudtrail)
+        .filter_map(|a| Some((a.aws_account.as_deref()?, a.last_event)))
+        .fold(BTreeMap::new(), |mut accounts, (account, at)| {
+            let newest = accounts.entry(account).or_insert(at);
+            *newest = (*newest).max(at);
+            accounts
+        });
+    let cloudtrail = |name: Option<&str>, last_event| SourceRow {
+        source: Source::Cloudtrail,
+        name: name.map(str::to_owned),
+        names_who: Some(true),
+        how: "The caller's ARN from CloudTrail",
+        last_event,
+        last_heard: None,
+        offline: false,
+        retention_days: 0,
+    };
+    if accounts.is_empty() && configured.cloudtrail {
+        rows.push(cloudtrail(None, None));
+    }
+    for (account, last_event) in accounts {
+        rows.push(cloudtrail(Some(account), Some(last_event)));
+    }
+
+    let gitlab_last = newest(&|a| a.source == Source::Gitlab);
+    if gitlab_last.is_some() || configured.gitlab {
+        rows.push(SourceRow {
+            source: Source::Gitlab,
+            name: None,
+            names_who: Some(true),
+            how: "The GitLab user in each webhook",
+            last_event: gitlab_last,
+            last_heard: None,
+            offline: false,
+            retention_days: 0,
+        });
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    const NOW: OffsetDateTime = datetime!(2026-12-30 12:00 UTC);
+
+    fn seen(
+        source: Source,
+        cluster: Option<&str>,
+        account: Option<&str>,
+        at: OffsetDateTime,
+    ) -> SourceActivity {
+        SourceActivity {
+            source,
+            cluster: cluster.map(Into::into),
+            aws_account: account.map(Into::into),
+            last_event: at,
+        }
+    }
+
+    fn agent(cluster: &str, last_seen: OffsetDateTime, audit: Option<&[&str]>) -> Agent {
+        Agent {
+            cluster: cluster.into(),
+            last_seen,
+            audit: audit.map(|readers| readers.iter().map(|&r| r.to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn clusters_say_whether_they_name_who_and_when_their_agent_went_quiet() {
+        let activity = [
+            seen(
+                Source::Kubernetes,
+                Some("prod"),
+                None,
+                datetime!(2026-12-30 11:58 UTC),
+            ),
+            seen(
+                Source::Kubernetes,
+                Some("prod"),
+                None,
+                datetime!(2026-12-30 11:00 UTC),
+            ),
+            seen(
+                Source::Kubernetes,
+                Some("legacy"),
+                None,
+                datetime!(2026-12-01 00:00 UTC),
+            ),
+        ];
+        let agents = [
+            agent(
+                "prod",
+                datetime!(2026-12-30 11:59:40 UTC),
+                Some(&["cloudwatch"]),
+            ),
+            agent("staging", datetime!(2026-12-30 11:00 UTC), Some(&[])),
+            agent("dev", datetime!(2026-12-30 11:59 UTC), None),
+        ];
+        let listed = rows(&activity, &agents, Configured::default(), NOW);
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_deref().unwrap(),
+                    r.names_who,
+                    r.offline,
+                    r.last_event,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("dev", None, false, None),
+                ("legacy", None, false, Some(datetime!(2026-12-01 00:00 UTC))),
+                (
+                    "prod",
+                    Some(true),
+                    false,
+                    Some(datetime!(2026-12-30 11:58 UTC))
+                ),
+                ("staging", Some(false), true, None),
+            ]
+        );
+        assert_eq!(listed[2].how, "Audit log from CloudWatch Logs");
+        assert_eq!(listed[3].how, "No audit log reader, so actors are unknown");
+    }
+
+    #[test]
+    fn accounts_and_gitlab_get_rows_from_events_or_setup() {
+        let activity = [
+            seen(
+                Source::Cloudtrail,
+                None,
+                Some("111122223333"),
+                datetime!(2026-12-30 10:00 UTC),
+            ),
+            seen(
+                Source::Cloudtrail,
+                None,
+                Some("111122223333"),
+                datetime!(2026-12-30 11:00 UTC),
+            ),
+            seen(
+                Source::Cloudtrail,
+                None,
+                Some("444455556666"),
+                datetime!(2026-12-29 10:00 UTC),
+            ),
+        ];
+        let listed = rows(&activity, &[], Configured::default(), NOW);
+        let names: Vec<_> = listed
+            .iter()
+            .map(|r| (r.name.as_deref(), r.last_event))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (Some("111122223333"), Some(datetime!(2026-12-30 11:00 UTC))),
+                (Some("444455556666"), Some(datetime!(2026-12-29 10:00 UTC))),
+            ]
+        );
+
+        let set_up = Configured {
+            cloudtrail: true,
+            gitlab: true,
+        };
+        let listed = rows(&[], &[], set_up, NOW);
+        let empty: Vec<_> = listed
+            .iter()
+            .map(|r| (r.source, r.name.as_deref(), r.last_event))
+            .collect();
+        assert_eq!(
+            empty,
+            [
+                (Source::Cloudtrail, None, None),
+                (Source::Gitlab, None, None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeats_say_who_is_named_and_rows_follow_the_readers_teams() {
+        use std::sync::Arc;
+
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode, header},
+        };
+        use serde_json::json;
+
+        use crate::{
+            api::testing::send,
+            auth::tests::{offline, session_cookie},
+            store::tests::memory_store,
+            teams::Teams,
+        };
+
+        let mut state = AppState::new(memory_store().await, Some("dev".into()));
+        let teams: Teams = serde_norway::from_str(
+            "teams:\n  - {name: payments, groups: [payments-eng], clusters: {prod: [payments]}}\n",
+        )
+        .unwrap();
+        state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
+        for (cluster, audit) in [("prod", json!(["webhook"])), ("staging", json!([]))] {
+            let beat = Request::post("/v1/heartbeat")
+                .header(header::AUTHORIZATION, "Bearer dev")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"cluster": cluster, "audit": audit}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(send(state.clone(), beat).await.0, StatusCode::OK);
+        }
+
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let request = Request::get("/v1/sources")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send(state, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sources = body["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1, "staging is outside the team: {body}");
+        assert_eq!(sources[0]["name"], "prod");
+        assert_eq!(sources[0]["names_who"], true);
+        assert_eq!(sources[0]["how"], "Audit log webhook");
+        assert_eq!(sources[0]["offline"], false);
+        assert_eq!(sources[0]["retention_days"], 90);
+    }
+}

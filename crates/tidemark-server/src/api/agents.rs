@@ -43,6 +43,25 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 #[serde(deny_unknown_fields)]
 struct Heartbeat {
     cluster: String,
+    /// The agent's audit log readers. Agents before this field send none.
+    #[serde(default)]
+    audit: Option<Vec<AuditReader>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuditReader {
+    Cloudwatch,
+    Webhook,
+}
+
+impl AuditReader {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Cloudwatch => "cloudwatch",
+            Self::Webhook => "webhook",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -57,7 +76,7 @@ async fn heartbeat(
     State(state): State<AppState>,
     body: Result<Json<Heartbeat>, JsonRejection>,
 ) -> Result<Json<HeartbeatReply>, ApiError> {
-    let Json(Heartbeat { cluster }) =
+    let Json(Heartbeat { cluster, audit }) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     if cluster.trim().is_empty() || cluster.len() > MAX_CLUSTER_BYTES {
         return Err(ApiError::bad_request(format!(
@@ -66,7 +85,18 @@ async fn heartbeat(
     }
     let previous = state
         .store
-        .heartbeat(&cluster, OffsetDateTime::now_utc())
+        .heartbeat(
+            &cluster,
+            audit
+                .map(|readers| {
+                    readers
+                        .into_iter()
+                        .map(AuditReader::wire_name)
+                        .collect::<Vec<_>>()
+                })
+                .as_deref(),
+            OffsetDateTime::now_utc(),
+        )
         .await?;
     Ok(Json(HeartbeatReply { previous }))
 }
@@ -145,8 +175,8 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let from = now - Duration::minutes(30);
         let to = now - Duration::minutes(1);
-        store.heartbeat("prod", from).await.unwrap();
-        store.heartbeat("prod", to).await.unwrap();
+        store.heartbeat("prod", None, from).await.unwrap();
+        store.heartbeat("prod", None, to).await.unwrap();
         let state = AppState::new(store, None);
 
         let request = Request::get("/v1/gaps?since=1h")

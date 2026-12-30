@@ -6,11 +6,12 @@ mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
 mod gitlab;
+mod retention;
 mod store;
 mod teams;
 mod ui;
 
-use std::{fmt, future::IntoFuture, net::SocketAddr};
+use std::{fmt, future::IntoFuture, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
@@ -92,6 +93,11 @@ struct Args {
     )]
     retention_days: u16,
 
+    /// Days to keep changes from particular sources, overriding
+    /// --retention-days for them, such as kubernetes=30,cloudtrail=180.
+    #[arg(long, env = "TIDEMARK_SOURCE_RETENTION", value_delimiter = ',')]
+    source_retention: Vec<retention::SourceDays>,
+
     /// OIDC issuer URL. With the other --oidc flags, --public-url and
     /// --teams-file, reads need a sign-in and --listen may be any address.
     #[arg(
@@ -160,6 +166,7 @@ impl fmt::Debug for Args {
             )
             .field("cloudtrail_backfill_days", &self.cloudtrail_backfill_days)
             .field("retention_days", &self.retention_days)
+            .field("source_retention", &self.source_retention)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_client_id", &self.oidc_client_id)
             .field(
@@ -209,6 +216,10 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
+    state.retention = Arc::new(retention::Retention::new(
+        args.retention_days,
+        &args.source_retention,
+    )?);
     if let Some(settings) = oidc {
         let oidc = auth::Oidc::discover(settings).await?;
         state.oidc = Some(std::sync::Arc::new(oidc));
@@ -244,12 +255,9 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
 
-    spawn_cloudtrail(&args, &store, &state.redactor);
+    state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 
-    tokio::spawn(expire_old_changes(
-        store.clone(),
-        time::Duration::days(args.retention_days.into()),
-    ));
+    tokio::spawn(expire_old_changes(store.clone(), state.retention.clone()));
 
     let reads = axum::serve(listener, app::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
@@ -266,12 +274,13 @@ async fn main() -> anyhow::Result<()> {
     .context("server stopped unexpectedly")
 }
 
-/// Starts the CloudTrail queue reader and backfill, when they are set up.
+/// Starts the CloudTrail queue reader and backfill, when they are set up,
+/// and says whether either is.
 fn spawn_cloudtrail(
     args: &Args,
     store: &store::Store,
-    redactor: &std::sync::Arc<tidemark_core::Redactor>,
-) {
+    redactor: &Arc<tidemark_core::Redactor>,
+) -> bool {
     if let Some(queue_url) = args.cloudtrail_queue_url.clone() {
         tokio::spawn(cloudtrail_source::poll(
             queue_url,
@@ -286,7 +295,8 @@ fn spawn_cloudtrail(
         .map(|region| region.trim().to_owned())
         .filter(|region| !region.is_empty())
         .collect();
-    if !backfill_regions.is_empty() {
+    let backfill = !backfill_regions.is_empty();
+    if backfill {
         tokio::spawn(cloudtrail_backfill::run(
             backfill_regions,
             args.cloudtrail_backfill_days,
@@ -294,6 +304,7 @@ fn spawn_cloudtrail(
             redactor.clone(),
         ));
     }
+    args.cloudtrail_queue_url.is_some() || backfill
 }
 
 /// Without sign-in anyone who can reach the server reads every change, so it
@@ -338,12 +349,12 @@ fn oidc_settings(args: &Args, issuer: &str) -> anyhow::Result<auth::OidcSettings
 
 /// Deletes changes past retention at startup and then every hour, and
 /// actors held for a day without their change.
-async fn expire_old_changes(store: store::Store, retention: time::Duration) {
+async fn expire_old_changes(store: store::Store, retention: Arc<retention::Retention>) {
     let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
     loop {
         every_hour.tick().await;
-        let cutoff = time::OffsetDateTime::now_utc() - retention;
-        match store.delete_older_than(cutoff).await {
+        let cutoffs = retention.cutoffs(time::OffsetDateTime::now_utc());
+        match store.delete_older_than(&cutoffs).await {
             Ok(0) => {}
             Ok(deleted) => tracing::info!(deleted, "expired old changes"),
             Err(err) => tracing::error!(error = format!("{err:#}"), "could not expire old changes"),
@@ -418,6 +429,17 @@ mod tests {
         assert_eq!(args.cloudtrail_backfill_days, 90);
         assert!(Args::try_parse_from(["tidemark", "--cloudtrail-backfill-days", "91"]).is_err());
         assert!(Args::try_parse_from(["tidemark", "--cloudtrail-backfill-days", "0"]).is_err());
+    }
+
+    #[test]
+    fn source_retention_overrides_parse() {
+        let args = Args::parse_from(["tidemark", "--source-retention", "kubernetes=30,gitlab=7"]);
+        let retention =
+            super::retention::Retention::new(args.retention_days, &args.source_retention).unwrap();
+        assert_eq!(retention.days(tidemark_core::Source::Kubernetes), 30);
+        assert_eq!(retention.days(tidemark_core::Source::Gitlab), 7);
+        assert_eq!(retention.days(tidemark_core::Source::Cloudtrail), 90);
+        assert!(Args::try_parse_from(["tidemark", "--source-retention", "kubernetes"]).is_err());
     }
 
     #[test]
