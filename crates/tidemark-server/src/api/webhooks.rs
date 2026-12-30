@@ -1,4 +1,4 @@
-//! `POST /v1/webhooks/gitlab`: GitLab's webhooks, on the webhook-only listener.
+//! `POST /v1/webhooks/gitlab`: GitLab's webhooks, on the intake listener.
 
 use axum::{
     Json, Router,
@@ -96,7 +96,7 @@ mod tests {
 
     use crate::{
         api::testing::send,
-        app::{AppState, webhook_router},
+        app::{AppState, intake_router},
         gitlab::tests::{SHA, merge_hook, pipeline_hook},
         store::tests::{incoming, memory_store, stored_by_ref},
     };
@@ -118,10 +118,7 @@ mod tests {
 
     async fn deliver(state: &AppState, request: Request<Body>) -> (StatusCode, Value) {
         use tower::ServiceExt;
-        let response = webhook_router(state.clone())
-            .oneshot(request)
-            .await
-            .unwrap();
+        let response = intake_router(state.clone()).oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -175,13 +172,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webhook_listener_serves_nothing_else() {
+    async fn intake_listener_serves_nothing_that_reads() {
         let state = state().await;
-        for path in ["/v1/changes", "/healthz", "/"] {
+        for path in ["/v1/changes", "/v1/gaps", "/v1/sources", "/v1/audit", "/"] {
             let request = Request::get(path).body(Body::empty()).unwrap();
             let (status, _) = deliver(&state, request).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn intake_listener_takes_agent_changes_and_heartbeats() {
+        let mut state = state().await;
+        state.ingest_token = Some("dev".into());
+        let post = |path: &str, body: Value| {
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer dev")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let change = serde_json::to_value(incoming(Source::Kubernetes, "k8s:1", None)).unwrap();
+        let (status, body) = deliver(&state, post("/v1/events", json!([change]))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let (status, body) =
+            deliver(&state, post("/v1/heartbeat", json!({"cluster": "prod"}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn intake_listener_answers_health_checks() {
+        let request = Request::get("/healthz").body(Body::empty()).unwrap();
+        let (status, body) = deliver(&state().await, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
     }
 
     #[tokio::test]

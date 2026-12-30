@@ -22,6 +22,7 @@ use crate::app::AppState;
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
+        .merge(agents::heartbeat_routes(state))
         .merge(agents::routes(state))
         .merge(changes::routes(state))
         .merge(audit::routes(state))
@@ -29,10 +30,13 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(demo::routes())
 }
 
-/// The only routes the webhook listener serves. It may listen beyond
-/// loopback, so nothing here reads stored changes.
-pub fn webhook_routes(state: &AppState) -> Router<AppState> {
-    webhooks::routes(state)
+/// The only routes the intake listener serves: what agents and GitLab send.
+/// It may listen beyond loopback, so nothing here reads stored changes.
+pub fn intake_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .merge(ingest::routes(state))
+        .merge(agents::heartbeat_routes(state))
+        .merge(webhooks::routes(state))
 }
 
 #[derive(Debug)]

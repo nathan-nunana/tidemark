@@ -39,14 +39,11 @@ struct Args {
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
 
-    /// Address for GitLab webhooks. Only POST /v1/webhooks/gitlab is served
-    /// there, so unlike --listen it may be reachable from other machines.
-    #[arg(
-        long,
-        env = "TIDEMARK_WEBHOOK_LISTEN",
-        requires = "gitlab_webhook_secret"
-    )]
-    webhook_listen: Option<SocketAddr>,
+    /// Address for what agents and GitLab send: POST /v1/events,
+    /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab. Nothing there reads
+    /// changes, so unlike --listen it may be reachable from other machines.
+    #[arg(long, env = "TIDEMARK_INTAKE_LISTEN")]
+    intake_listen: Option<SocketAddr>,
 
     /// Secret token GitLab sends with each webhook, as set in the webhook's
     /// settings.
@@ -54,7 +51,7 @@ struct Args {
         long,
         env = "TIDEMARK_GITLAB_WEBHOOK_SECRET",
         hide_env_values = true,
-        requires = "webhook_listen"
+        requires = "intake_listen"
     )]
     gitlab_webhook_secret: Option<String>,
 
@@ -154,7 +151,7 @@ impl fmt::Debug for Args {
             .field("listen", &self.listen)
             .field("database_url", &self.database_url)
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
-            .field("webhook_listen", &self.webhook_listen)
+            .field("intake_listen", &self.intake_listen)
             .field(
                 "gitlab_webhook_secret",
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
@@ -224,22 +221,23 @@ async fn main() -> anyhow::Result<()> {
         let oidc = auth::Oidc::discover(settings).await?;
         state.oidc = Some(std::sync::Arc::new(oidc));
     }
-    let webhook_listener = match args.webhook_listen {
+    if let Some(secret) = args.gitlab_webhook_secret.take() {
+        // A blank secret would let a blank X-Gitlab-Token header through.
+        anyhow::ensure!(
+            !secret.trim().is_empty(),
+            "--gitlab-webhook-secret must not be blank"
+        );
+        state.gitlab_secret = Some(secret.into());
+    }
+    let intake_listener = match args.intake_listen {
         Some(addr) => {
-            // A blank secret would let a blank X-Gitlab-Token header through.
-            let secret = args
-                .gitlab_webhook_secret
-                .take()
-                .filter(|secret| !secret.trim().is_empty())
-                .context("--gitlab-webhook-secret must not be blank")?;
-            state.gitlab_secret = Some(secret.into());
             let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| {
                 format!(
-                    "could not listen for webhooks on {addr}; set --webhook-listen or \
-                     TIDEMARK_WEBHOOK_LISTEN to a free address"
+                    "could not listen for intake on {addr}; set --intake-listen or \
+                     TIDEMARK_INTAKE_LISTEN to a free address"
                 )
             })?;
-            tracing::info!(addr = %addr, "listening for GitLab webhooks");
+            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), "listening for agents and webhooks");
             Some(listener)
         }
         None => None,
@@ -262,13 +260,13 @@ async fn main() -> anyhow::Result<()> {
     let reads = axum::serve(listener, app::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .into_future();
-    match webhook_listener {
+    match intake_listener {
         None => reads.await,
         Some(listener) => {
-            let webhooks = axum::serve(listener, app::webhook_router(state))
+            let intake = axum::serve(listener, app::intake_router(state))
                 .with_graceful_shutdown(shutdown_signal())
                 .into_future();
-            tokio::try_join!(reads, webhooks).map(|_| ())
+            tokio::try_join!(reads, intake).map(|_| ())
         }
     }
     .context("server stopped unexpectedly")
@@ -405,12 +403,12 @@ mod tests {
     }
 
     #[test]
-    fn webhook_listener_needs_its_secret_and_hides_it() {
-        assert!(Args::try_parse_from(["tidemark", "--webhook-listen", "0.0.0.0:7801"]).is_err());
+    fn gitlab_secret_needs_the_intake_listener_and_is_hidden() {
+        assert!(Args::try_parse_from(["tidemark", "--intake-listen", "0.0.0.0:7801"]).is_ok());
         assert!(Args::try_parse_from(["tidemark", "--gitlab-webhook-secret", "s3"]).is_err());
         let args = Args::parse_from([
             "tidemark",
-            "--webhook-listen",
+            "--intake-listen",
             "0.0.0.0:7801",
             "--gitlab-webhook-secret",
             "s3cret-value",

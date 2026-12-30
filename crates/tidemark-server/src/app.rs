@@ -58,10 +58,13 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The webhook listener's router: GitLab's webhook route and nothing else.
-pub fn webhook_router(state: AppState) -> Router {
+/// The intake listener's router: agent ingest, GitLab webhooks and the
+/// health check, and nothing that reads changes.
+pub fn intake_router(state: AppState) -> Router {
     Router::new()
-        .merge(api::webhook_routes(&state))
+        // For probes: the main listener may only be reachable on loopback.
+        .route("/healthz", get(healthz))
+        .merge(api::intake_routes(&state))
         .with_state(state)
 }
 
