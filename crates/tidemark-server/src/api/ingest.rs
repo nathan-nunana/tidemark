@@ -1,4 +1,5 @@
 //! `POST /v1/events`: agents and webhook bridges push batches of changes.
+//! `POST /v1/actors`: agents name who made changes they sent earlier.
 
 use axum::{
     Json, Router,
@@ -9,29 +10,28 @@ use axum::{
     routing::post,
 };
 use subtle::ConstantTimeEq;
-use tidemark_core::IncomingChange;
+use tidemark_core::{IncomingChange, Source};
 use time::OffsetDateTime;
 
 use super::ApiError;
 use crate::{
     app::AppState,
-    store::{IngestError, IngestOutcome},
+    store::{AttributeOutcome, Attribution, IngestError, IngestOutcome},
 };
 
 const MAX_BATCH: usize = 1000;
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 
 pub fn routes(state: &AppState) -> Router<AppState> {
-    Router::new().route(
-        "/v1/events",
-        post(ingest)
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            // Outermost, so the token is checked before anything reads the body.
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                require_ingest_token,
-            )),
-    )
+    Router::new()
+        .route("/v1/events", post(ingest))
+        .route("/v1/actors", post(actors))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Outermost, so the token is checked before anything reads the body.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_ingest_token,
+        ))
 }
 
 pub(super) async fn require_ingest_token(
@@ -68,6 +68,39 @@ async fn ingest(
         Err(IngestError::Invalid(message)) => Err(ApiError::bad_request(message)),
         Err(IngestError::Database(err)) => Err(anyhow::Error::from(err).into()),
     }
+}
+
+/// Actors come only from Kubernetes audit logs for now; other sources name
+/// their actor when they send the change.
+async fn actors(
+    State(state): State<AppState>,
+    body: Result<Json<Vec<Attribution>>, JsonRejection>,
+) -> Result<(StatusCode, Json<AttributeOutcome>), ApiError> {
+    let Json(attributions) =
+        body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
+    if attributions.is_empty() || attributions.len() > MAX_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "a batch holds 1 to {MAX_BATCH} actors, got {}",
+            attributions.len()
+        )));
+    }
+    for (index, attribution) in attributions.iter().enumerate() {
+        let position = index + 1;
+        if attribution.raw_ref.trim().is_empty() || attribution.actor.trim().is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "actor {position}: raw_ref and actor must not be blank"
+            )));
+        }
+        state
+            .redactor
+            .check_identity("raw_ref", &attribution.raw_ref)
+            .map_err(|err| ApiError::bad_request(format!("actor {position}: {err}")))?;
+    }
+    let outcome = state
+        .store
+        .attribute(&Source::Kubernetes, attributions, OffsetDateTime::now_utc())
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(outcome)))
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -196,6 +229,48 @@ mod tests {
         assert_eq!(
             body["error"],
             "change 1: raw_ref looks like it contains a credential; send a reference without it"
+        );
+    }
+
+    fn post_actors(body: &Value, token: Option<&str>) -> Request<Body> {
+        let mut request =
+            Request::post("/v1/actors").header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn actors_endpoint_requires_token() {
+        let state = state(Some("dev")).await;
+        send(state.clone(), post(&batch(1), Some("dev"))).await;
+        let body = json!([{"raw_ref": "k8s:0", "actor": "kubernetes-admin"}]);
+
+        let (status, _) = send(state.clone(), post_actors(&body, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(stored_by_ref(&state.store, "k8s:0").await.actor, "unknown");
+
+        let (status, reply) = send(state.clone(), post_actors(&body, Some("dev"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            reply,
+            json!({"attributed": 1, "pending": 0, "unchanged": 0})
+        );
+        assert_eq!(
+            stored_by_ref(&state.store, "k8s:0").await.actor,
+            "kubernetes-admin"
+        );
+    }
+
+    #[tokio::test]
+    async fn actors_endpoint_rejects_blank_fields() {
+        let body = json!([{"raw_ref": "k8s:0", "actor": " "}]);
+        let (status, reply) = send(state(Some("dev")).await, post_actors(&body, Some("dev"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            reply["error"],
+            "actor 1: raw_ref and actor must not be blank"
         );
     }
 
