@@ -202,6 +202,19 @@ impl Scope {
         cluster_ok || account_ok || gitlab_ok
     }
 
+    /// Whether the scope can cover anything from a source at all.
+    pub fn may_see(&self, source: Source) -> bool {
+        match self {
+            Self::All => true,
+            Self::Limited(grants) => match source {
+                Source::Kubernetes => !grants.clusters.is_empty(),
+                Source::Cloudtrail => !grants.aws_accounts.is_empty(),
+                Source::Gitlab => !grants.gitlab.is_empty(),
+                _ => false,
+            },
+        }
+    }
+
     /// Whether the scope names a cluster, so its agent's gaps may be shown.
     pub fn sees_cluster(&self, cluster: &str) -> bool {
         match self {

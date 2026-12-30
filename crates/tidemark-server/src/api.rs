@@ -5,6 +5,7 @@ mod audit;
 mod changes;
 mod demo;
 mod ingest;
+mod sources;
 mod webhooks;
 
 use axum::{
@@ -24,6 +25,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(agents::routes(state))
         .merge(changes::routes(state))
         .merge(audit::routes(state))
+        .merge(sources::routes(state))
         .merge(demo::routes())
 }
 
