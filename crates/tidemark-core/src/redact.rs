@@ -56,10 +56,12 @@ impl Redactor {
             // A setting such as DB_PASSWORD=..., "api_key": "..." or ?token=...
             // in a URL. No leading \b, because in DB_PASSWORD the underscore is
             // a word character. Quoted values are masked whole, honouring
-            // escaped quotes and running to the end if the quote never closes.
+            // escaped quotes (an escape may be a newline, hence the s flag), a
+            // trailing backslash, and running to the end if the quote never
+            // closes.
             // Unquoted values run to whitespace or `&`: masking too much is the
             // safe direction.
-            r#"(?i)((?:{SENSITIVE_WORDS})[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s&]+)"#
+            r#"(?is)((?:{SENSITIVE_WORDS})[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\\)?|'(?:\\.|[^'\\])*(?:'|\\)?|[^\s&]+)"#
         );
         let rules = [
             (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b".to_owned(), REDACTED),
@@ -247,6 +249,9 @@ mod tests {
             (r#"password="unterminated value"#, "password=[redacted]"),
             ("token=abc,def;ghi} more", "token=[redacted] more"),
             ("CREDENTIALS=abc", "CREDENTIALS=[redacted]"),
+            ("token=\"ab\\\ncd\" next", "token=[redacted] next"),
+            ("secret='ab\\\ncd' next", "secret=[redacted] next"),
+            ("password=\"trailing\\", "password=[redacted]"),
             ("private_key: abc", "private_key: [redacted]"),
             ("privatekey=abc", "privatekey=[redacted]"),
         ];
