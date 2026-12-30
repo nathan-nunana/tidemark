@@ -24,12 +24,21 @@ impl std::fmt::Debug for Api {
 impl Api {
     pub fn new(base: &str, token: Option<String>) -> anyhow::Result<Self> {
         let base = base.trim().trim_end_matches('/').to_owned();
-        anyhow::ensure!(
-            base.starts_with("https://") || base.starts_with("http://"),
-            "the server URL must start with https:// or http://"
-        );
+        let url = reqwest::Url::parse(&base)
+            .map_err(|err| anyhow::anyhow!("the server URL {base} is not a URL: {err}"))?;
+        match url.scheme() {
+            "https" => {}
+            // The token would cross the network in the clear.
+            "http" => anyhow::ensure!(
+                loopback(&url),
+                "the server URL must use https://, unless the server is on this machine"
+            ),
+            _ => anyhow::bail!("the server URL must start with https://"),
+        }
+        // A redirect could send the token somewhere else, or over plain HTTP.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { http, base, token })
     }
@@ -61,6 +70,41 @@ impl Api {
         } else {
             let error = body["error"].as_str().unwrap_or("no reason given");
             Err(format!("Tidemark answered {status}: {error}"))
+        }
+    }
+}
+
+fn loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Api;
+
+    #[test]
+    fn plain_http_is_for_this_machine_only() {
+        for ok in [
+            "https://tidemark.example.com/",
+            "http://localhost:7800",
+            "http://127.0.0.1:7800",
+            "http://[::1]:7800",
+        ] {
+            assert!(Api::new(ok, Some("t".into())).is_ok(), "{ok}");
+        }
+        for refused in [
+            "http://tidemark.example.com",
+            "http://10.0.0.5:7800",
+            "http://localhost.example.com",
+            "ftp://tidemark.example.com",
+            "tidemark.example.com",
+        ] {
+            assert!(Api::new(refused, Some("t".into())).is_err(), "{refused}");
         }
     }
 }
