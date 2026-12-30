@@ -29,3 +29,5 @@ All notable changes to this project are documented here. The format follows [Kee
 - GitLab webhooks for merges, finished pipelines and finished deployments at `POST /v1/webhooks/gitlab`, on a webhook-only listener (`--webhook-listen`, `--gitlab-webhook-secret`).
 - The agent links a rollout to its commit through a `tidemark.dev/revision` annotation or an image tag that is a full commit SHA.
 - The `Collector` trait, implemented by the Kubernetes and GitLab collectors.
+- CloudTrail write calls read from an SQS queue (`--cloudtrail-queue-url`), each with a kind from its service and the caller's ARN as actor.
+- Terraform module for the CloudTrail queue, its EventBridge rule and forwarding from other regions.

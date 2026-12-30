@@ -303,6 +303,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-sqs"
+version = "1.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f6536a571706c7d35fcbd0cc1b3374c26a78f62ea42fbab4b91021f9ec6999"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sso"
 version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3289,6 +3312,8 @@ name = "tidemark-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "aws-config",
+ "aws-sdk-sqs",
  "axum",
  "clap",
  "futures-util",

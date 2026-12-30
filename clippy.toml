@@ -1,2 +1,2 @@
 # Product names that clippy would otherwise want in backticks.
-doc-valid-idents = ["CloudWatch", ".."]
+doc-valid-idents = ["CloudTrail", "CloudWatch", "EventBridge", ".."]

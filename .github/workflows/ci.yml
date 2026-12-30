@@ -40,6 +40,17 @@ jobs:
           install_only: true
       - run: scripts/kind-test.sh
 
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive deploy/terraform
+      - run: terraform init -backend=false -input=false
+        working-directory: deploy/terraform/cloudtrail/example
+      - run: terraform validate
+        working-directory: deploy/terraform/cloudtrail/example
+
   web:
     runs-on: ubuntu-latest
     defaults:

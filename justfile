@@ -3,7 +3,7 @@ default:
     @just --list
 
 # Run every check CI runs
-check: rust-check web-check
+check: rust-check web-check terraform-check
 
 rust-check:
     cargo fmt --all --check
@@ -18,6 +18,10 @@ web-check:
     cd web && pnpm typecheck
     cd web && pnpm test
     cd web && pnpm build
+
+terraform-check:
+    terraform fmt -check -recursive deploy/terraform
+    cd deploy/terraform/cloudtrail/example && terraform init -backend=false -input=false > /dev/null && terraform validate
 
 # Build the web UI, then a release server binary with the UI embedded
 build:

@@ -1,5 +1,7 @@
 mod api;
 mod app;
+mod cloudtrail;
+mod cloudtrail_source;
 mod demo;
 mod gitlab;
 mod store;
@@ -52,6 +54,12 @@ struct Args {
     )]
     gitlab_webhook_secret: Option<String>,
 
+    /// SQS queue that EventBridge sends CloudTrail write calls to, as the
+    /// Terraform module in deploy/terraform/cloudtrail sets up. Credentials
+    /// come from the default AWS chain and need only receive and delete.
+    #[arg(long, env = "TIDEMARK_CLOUDTRAIL_QUEUE_URL", conflicts_with = "demo")]
+    cloudtrail_queue_url: Option<String>,
+
     /// Days to keep changes, counted from when each change happened.
     #[arg(
         long,
@@ -79,6 +87,7 @@ impl fmt::Debug for Args {
                 "gitlab_webhook_secret",
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
             )
+            .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field("retention_days", &self.retention_days)
             .field("demo", &self.demo)
             .finish()
@@ -144,6 +153,14 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), demo = args.demo, "listening");
+
+    if let Some(queue_url) = args.cloudtrail_queue_url {
+        tokio::spawn(cloudtrail_source::poll(
+            queue_url,
+            store.clone(),
+            state.redactor.clone(),
+        ));
+    }
 
     tokio::spawn(expire_old_changes(
         store.clone(),

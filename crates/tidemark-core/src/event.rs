@@ -31,6 +31,20 @@ pub enum Kind {
     Infra,
 }
 
+impl Kind {
+    /// The rule-set risk of a change of this kind, shared by every source.
+    #[must_use]
+    pub fn risk(self) -> Risk {
+        Risk(match self {
+            Kind::Scale => 10,
+            Kind::Deploy => 40,
+            Kind::Config | Kind::Infra => 50,
+            Kind::Network => 60,
+            Kind::Iam | Kind::Secret => 80,
+        })
+    }
+}
+
 /// How risky a kind of change is, from 0 to 100, as set by rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]

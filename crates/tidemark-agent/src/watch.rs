@@ -23,7 +23,7 @@ use kube::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tidemark_core::{Collector, IncomingChange, Kind, Redactor, Risk, Source, Target};
+use tidemark_core::{Collector, IncomingChange, Redactor, Source, Target};
 use time::OffsetDateTime;
 
 use crate::{
@@ -237,7 +237,7 @@ impl<K: Watched> Tracker<K> {
             service: object.labels().get(SERVICE_LABEL).cloned(),
             summary: format!("{resource_type} {qualified}: {what}"),
             diff: diff.map(Value::Array),
-            risk: risk(kind),
+            risk: kind.risk(),
             links: Vec::new(),
             raw_ref: raw_ref(
                 &self.cluster,
@@ -335,18 +335,6 @@ fn to_offset(t: &Time) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(t.0.as_second()).ok()
 }
 
-/// How risky a kind of change is, by rule.
-pub fn risk(kind: Kind) -> Risk {
-    let value = match kind {
-        Kind::Scale => 10,
-        Kind::Deploy => 40,
-        Kind::Config | Kind::Infra => 50,
-        Kind::Network => 60,
-        Kind::Iam | Kind::Secret => 80,
-    };
-    Risk::try_from(value).expect("risk rules stay within 0 to 100")
-}
-
 /// Watches every object of one type and queues its changes until the
 /// process stops. The watcher relists after errors with its own backoff.
 pub async fn run<K: Watched>(
@@ -391,6 +379,7 @@ mod tests {
         configmap::tests::{configmap, hasher},
         object::tests::deployment,
     };
+    use tidemark_core::Kind;
 
     const NOW: OffsetDateTime = datetime!(2026-12-30 02:00 UTC);
 

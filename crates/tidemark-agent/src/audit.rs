@@ -17,7 +17,7 @@ use reqwest::Url;
 
 use crate::{
     push::Buffer,
-    watch::{key_safe, raw_ref, risk, sha256_hex},
+    watch::{key_safe, raw_ref, sha256_hex},
 };
 
 #[derive(Debug, Deserialize)]
@@ -341,7 +341,7 @@ fn secret_change(
         service: None,
         summary: format!("{subject}: {what}"),
         diff: None,
-        risk: risk(Kind::Secret),
+        risk: Kind::Secret.risk(),
         links: Vec::new(),
         raw_ref: format!(
             "k8s:{cluster}/Secret/{}/audit/{event_key}",
