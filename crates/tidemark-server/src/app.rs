@@ -17,6 +17,8 @@ pub struct AppState {
     pub alert_token: Option<Arc<str>>,
     /// Secret GitLab sends in `X-Gitlab-Token`. GitLab webhooks are off without one.
     pub gitlab_secret: Option<Arc<str>>,
+    /// Secret PagerDuty signs its webhooks with. They are off without one.
+    pub pagerduty_secret: Option<Arc<str>>,
     /// The built-in demo incident's replay, when the server runs `--demo`.
     pub demo: Option<Arc<Replay>>,
     /// Sign-in. Without it, reads are served to loopback only.
@@ -40,6 +42,7 @@ impl AppState {
                 .map(Into::into),
             alert_token: None,
             gitlab_secret: None,
+            pagerduty_secret: None,
             demo: None,
             oidc: None,
             retention: Arc::new(Retention::new(90, &[]).expect("no overrides to clash")),

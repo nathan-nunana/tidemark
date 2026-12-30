@@ -30,8 +30,8 @@ use crate::{
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ALERTS: usize = 1000;
-const MAX_NAME_BYTES: usize = 253;
-const MAX_SUMMARY_CHARS: usize = 1024;
+pub(super) const MAX_NAME_BYTES: usize = 253;
+pub(super) const MAX_SUMMARY_CHARS: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
 /// Labels that can name the service an alert is about, in order.
 const SERVICE_LABELS: [&str; 3] = ["service", "app_kubernetes_io_name", "app"];
@@ -172,14 +172,7 @@ fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, St
         .filter(|text| !text.trim().is_empty())
         .map_or_else(
             || name.clone(),
-            |text| {
-                state
-                    .redactor
-                    .redact_str(text.trim())
-                    .chars()
-                    .take(MAX_SUMMARY_CHARS)
-                    .collect()
-            },
+            |text| masked_text(state, text, MAX_SUMMARY_CHARS),
         );
     let service = SERVICE_LABELS
         .iter()
@@ -188,14 +181,7 @@ fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, St
         .transpose()?;
     // A start dated ahead counts from now, so retention still reaches it.
     let started_at = incoming.starts_at.min(OffsetDateTime::now_utc());
-    let url = incoming
-        .generator_url
-        // The page links to it, so only web addresses are kept.
-        .filter(|url| {
-            url.len() <= MAX_URL_BYTES
-                && (url.starts_with("https://") || url.starts_with("http://"))
-        })
-        .map(|url| state.redactor.redact_str(&url).into_owned());
+    let url = web_address(state, incoming.generator_url);
     Ok(Alert {
         source: source.to_owned(),
         fingerprint: incoming.fingerprint,
@@ -213,6 +199,25 @@ fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, St
             .map(|ended| ended.max(started_at)),
         started_at,
     })
+}
+
+/// Free text with credentials masked, trimmed and cut to `max` characters.
+pub(super) fn masked_text(state: &AppState, text: &str, max: usize) -> String {
+    state
+        .redactor
+        .redact_str(text.trim())
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// A link back to the alerting tool. The page links to it, so only web
+/// addresses are kept.
+pub(super) fn web_address(state: &AppState, url: Option<String>) -> Option<String> {
+    url.filter(|url| {
+        url.len() <= MAX_URL_BYTES && (url.starts_with("https://") || url.starts_with("http://"))
+    })
+    .map(|url| state.redactor.redact_str(&url).into_owned())
 }
 
 #[derive(Debug, Deserialize)]

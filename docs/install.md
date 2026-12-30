@@ -255,6 +255,16 @@ receivers:
 
 In Grafana, add a **Webhook** contact point with that URL, method POST, and the token under **Authorization header credentials**, with scheme `Bearer`.
 
+For PagerDuty, add a **Generic Webhook (v3)** under **Integrations → Generic Webhooks**, with the URL `https://intake.tidemark.example.com/v1/alerts/pagerduty`, the scope you want, and the events **incident.triggered**, **incident.resolved** and **incident.reopened**. Copy the signing secret PagerDuty shows once, and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-pagerduty --from-literal=webhook-secret='<signing secret>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set pagerduty.existingSecret=tidemark-pagerduty
+```
+
+PagerDuty incidents carry no cluster or namespace, so only users who see everything see them until ranking maps services to teams. Name PagerDuty services as the map does to have their alerts land on the right node.
+
 Tidemark reads the labels `cluster`, `namespace`, `service` (or `app_kubernetes_io_name`, or `app`), `aws_account` and `severity`. Add `cluster` with Prometheus's `external_labels`, because an alert without it is shown only to users who see everything. Check it: fire a test alert, and it shows on the Replay slider at its start time.
 
 ## Another cluster

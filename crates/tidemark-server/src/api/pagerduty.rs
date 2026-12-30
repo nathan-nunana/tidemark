@@ -1,0 +1,371 @@
+//! `POST /v1/alerts/pagerduty`: PagerDuty's V3 webhooks, on the intake
+//! listener.
+//!
+//! PagerDuty signs each body with the subscription's secret. An incident
+//! that triggers, resolves or reopens becomes an alert; every other event is
+//! accepted and ignored, because PagerDuty turns a subscription off after
+//! three refused deliveries in a row.
+
+use std::fmt::Write as _;
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
+
+use super::{
+    ApiError,
+    alerts::{MAX_NAME_BYTES, MAX_SUMMARY_CHARS, masked_text, web_address},
+};
+use crate::{app::AppState, store::Alert};
+
+const SIGNATURE_HEADER: &str = "x-pagerduty-signature";
+/// PagerDuty never sends more.
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_ID_BYTES: usize = 64;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/alerts/pagerduty", post(receive))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+#[derive(Debug, Deserialize)]
+struct Webhook {
+    event: Event,
+}
+
+#[derive(Debug, Deserialize)]
+struct Event {
+    #[serde(rename = "event_type")]
+    kind: String,
+    #[serde(with = "time::serde::rfc3339")]
+    occurred_at: OffsetDateTime,
+    data: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct Incident {
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    reopened_at: Option<OffsetDateTime>,
+    html_url: Option<String>,
+    urgency: Option<String>,
+    service: Option<ServiceRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceRef {
+    summary: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Recorded {
+    stored: u64,
+}
+
+async fn receive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Recorded>), ApiError> {
+    let Some(secret) = &state.pagerduty_secret else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PagerDuty webhooks are off; start the server with --pagerduty-webhook-secret",
+        ));
+    };
+    let signatures = headers
+        .get(SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !signed(secret.as_bytes(), &body, signatures) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong X-PagerDuty-Signature",
+        ));
+    }
+    let Webhook { event } = serde_json::from_slice(&body)
+        .map_err(|err| ApiError::bad_request(format!("not a PagerDuty webhook: {err}")))?;
+    let Some(alert) = alert(&state, event)? else {
+        return Ok((StatusCode::ACCEPTED, Json(Recorded { stored: 0 })));
+    };
+    let stored = state.store.record_alerts(&[alert]).await?;
+    Ok((StatusCode::ACCEPTED, Json(Recorded { stored })))
+}
+
+/// Whether one of the `v1=<hex>` signatures, comma-separated while a secret
+/// rotates, is the body's HMAC-SHA256 under the secret.
+fn signed(secret: &[u8], body: &[u8], signatures: &str) -> bool {
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(body);
+    let expected = hex(&mac.finalize().into_bytes());
+    signatures
+        .split(',')
+        .filter_map(|signature| signature.trim().strip_prefix("v1="))
+        .any(|hex| {
+            bool::from(
+                hex.to_ascii_lowercase()
+                    .as_bytes()
+                    .ct_eq(expected.as_bytes()),
+            )
+        })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The alert an incident event makes, if it makes one. A reopened incident
+/// starts a new alert, which a later resolve ends.
+fn alert(state: &AppState, event: Event) -> Result<Option<Alert>, ApiError> {
+    let resolved = match event.kind.as_str() {
+        "incident.triggered" | "incident.reopened" => false,
+        "incident.resolved" => true,
+        _ => return Ok(None),
+    };
+    let incident: Incident = serde_json::from_value(event.data)
+        .map_err(|err| ApiError::bad_request(format!("not an incident: {err}")))?;
+    if incident.id.is_empty() || incident.id.len() > MAX_ID_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "an incident id must be 1 to {MAX_ID_BYTES} bytes"
+        )));
+    }
+    // A name PagerDuty gives that is blank or too long is left out.
+    let name_of = |value: Option<String>| {
+        value
+            .filter(|value| !value.trim().is_empty() && value.len() <= MAX_NAME_BYTES)
+            .map(|value| state.redactor.redact_identifier(&value).into_owned())
+    };
+    let opened = if event.kind == "incident.reopened" {
+        incident.reopened_at.unwrap_or(event.occurred_at)
+    } else {
+        incident.reopened_at.unwrap_or(incident.created_at)
+    };
+    let started_at = opened.min(OffsetDateTime::now_utc());
+    let title = if incident.title.trim().is_empty() {
+        "Unnamed incident"
+    } else {
+        &incident.title
+    };
+    Ok(Some(Alert {
+        source: "pagerduty".to_owned(),
+        fingerprint: incident.id,
+        name: masked_text(state, title, MAX_NAME_BYTES),
+        summary: masked_text(state, title, MAX_SUMMARY_CHARS),
+        severity: name_of(incident.urgency),
+        service: name_of(incident.service.and_then(|service| service.summary)),
+        // PagerDuty names no cluster, namespace or account.
+        cluster: None,
+        namespace: None,
+        aws_account: None,
+        url: web_address(state, incident.html_url),
+        ended_at: resolved.then(|| event.occurred_at.max(started_at)),
+        started_at,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{api::testing::send_intake as send, store::tests::memory_store};
+
+    const SECRET: &str = "pd-secret";
+
+    async fn state() -> AppState {
+        let mut state = AppState::new(memory_store().await, Some("dev".into()));
+        state.pagerduty_secret = Some(SECRET.into());
+        state
+    }
+
+    fn sign(secret: &str, body: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        format!("v1={}", hex(&mac.finalize().into_bytes()))
+    }
+
+    fn event(kind: &str, at: &str, reopened_at: Option<&str>) -> Value {
+        json!({"event": {
+            "id": "01ABC",
+            "event_type": kind,
+            "resource_type": "incident",
+            "occurred_at": at,
+            "agent": null,
+            "client": null,
+            "data": {
+                "id": "PGR0VU2",
+                "type": "incident",
+                "html_url": "https://acme.pagerduty.com/incidents/PGR0VU2",
+                "number": 2,
+                "status": "triggered",
+                "created_at": "2026-12-30T10:00:00Z",
+                "reopened_at": reopened_at,
+                "title": "Orders is down",
+                "service": {"id": "PF9KMXH", "summary": "orders", "type": "service_reference"},
+                "urgency": "high",
+            },
+        }})
+    }
+
+    fn post(signature: Option<String>, body: &Value) -> Request<Body> {
+        let mut request = Request::post("/v1/alerts/pagerduty");
+        if let Some(signature) = signature {
+            request = request.header(SIGNATURE_HEADER, signature);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn signed_post(body: &Value) -> Request<Body> {
+        post(Some(sign(SECRET, &body.to_string())), body)
+    }
+
+    async fn stored(state: &AppState) -> Vec<Alert> {
+        let day = |hour| {
+            OffsetDateTime::parse(
+                &format!("2026-12-30T{hour}:00:00Z"),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+        };
+        state
+            .store
+            .alerts_between(day("00"), day("23"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_incident_triggers_resolves_and_reopens() {
+        let state = state().await;
+        let triggered = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        let (status, body) = send(state.clone(), signed_post(&triggered)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["stored"], 1);
+        let resolved = event("incident.resolved", "2026-12-30T10:30:00Z", None);
+        send(state.clone(), signed_post(&resolved)).await;
+
+        let alerts = stored(&state).await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].source, "pagerduty");
+        assert_eq!(alerts[0].name, "Orders is down");
+        assert_eq!(alerts[0].service.as_deref(), Some("orders"));
+        assert_eq!(alerts[0].severity.as_deref(), Some("high"));
+        assert_eq!(alerts[0].cluster, None);
+        assert_eq!(alerts[0].ended_at.unwrap().hour(), 10);
+
+        let reopened = event(
+            "incident.reopened",
+            "2026-12-30T11:00:00Z",
+            Some("2026-12-30T11:00:00Z"),
+        );
+        send(state.clone(), signed_post(&reopened)).await;
+        let again = event(
+            "incident.resolved",
+            "2026-12-30T11:15:00Z",
+            Some("2026-12-30T11:00:00Z"),
+        );
+        send(state.clone(), signed_post(&again)).await;
+        let ends: Vec<_> = stored(&state)
+            .await
+            .iter()
+            .map(|alert| {
+                (
+                    alert.started_at.hour(),
+                    alert.ended_at.map(|t| (t.hour(), t.minute())),
+                )
+            })
+            .collect();
+        assert_eq!(ends, [(10, Some((10, 30))), (11, Some((11, 15)))]);
+    }
+
+    #[tokio::test]
+    async fn other_events_are_accepted_and_ignored() {
+        let state = state().await;
+        let acknowledged = event("incident.acknowledged", "2026-12-30T10:05:00Z", None);
+        let (status, body) = send(state.clone(), signed_post(&acknowledged)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["stored"], 0);
+        let service = json!({"event": {"event_type": "service.updated",
+            "occurred_at": "2026-12-30T10:05:00Z", "data": {"id": "PF9KMXH"}}});
+        let (status, _) = send(state.clone(), signed_post(&service)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(stored(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_signature_is_checked() {
+        let body = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        let off = AppState::new(memory_store().await, Some("dev".into()));
+        assert_eq!(
+            send(off, signed_post(&body)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let state = state().await;
+        assert_eq!(
+            send(state.clone(), post(None, &body)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let forged = sign("other-secret", &body.to_string());
+        assert_eq!(
+            send(state.clone(), post(Some(forged.clone()), &body))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut tampered = body.clone();
+        tampered["event"]["data"]["title"] = json!("Something else");
+        let signature = sign(SECRET, &body.to_string());
+        assert_eq!(
+            send(state.clone(), post(Some(signature.clone()), &tampered))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // While a secret rotates, PagerDuty sends one signature per secret.
+        let rotating = format!("{forged},{signature}");
+        assert_eq!(
+            send(state.clone(), post(Some(rotating), &body)).await.0,
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn titles_and_links_are_masked() {
+        let state = state().await;
+        let mut body = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        body["event"]["data"]["title"] = json!("Leak of glpat-abcdefghijklmnopqrst");
+        body["event"]["data"]["html_url"] = json!("javascript:alert(1)");
+        let (status, _) = send(state.clone(), signed_post(&body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let alert = &stored(&state).await[0];
+        assert!(
+            !alert.summary.contains("glpat-abcdefghij"),
+            "{}",
+            alert.summary
+        );
+        assert!(!alert.name.contains("glpat-abcdefghij"), "{}", alert.name);
+        assert_eq!(alert.url, None);
+    }
+}

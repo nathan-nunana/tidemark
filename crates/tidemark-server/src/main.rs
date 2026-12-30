@@ -56,6 +56,16 @@ struct Args {
     )]
     gitlab_webhook_secret: Option<String>,
 
+    /// Secret of the PagerDuty webhook subscription, which PagerDuty signs
+    /// each delivery with. PagerDuty webhooks are off without it.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_WEBHOOK_SECRET",
+        hide_env_values = true,
+        requires = "intake_listen"
+    )]
+    pagerduty_webhook_secret: Option<String>,
+
     /// Bearer token Alertmanager and Grafana send with alerts to /v1/alerts.
     /// Alerts are off without it.
     #[arg(long, env = "TIDEMARK_ALERT_TOKEN", hide_env_values = true)]
@@ -167,6 +177,10 @@ impl fmt::Debug for Args {
                 "gitlab_webhook_secret",
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
             )
+            .field(
+                "pagerduty_webhook_secret",
+                &self.pagerduty_webhook_secret.as_ref().map(|_| "***"),
+            )
             .field("alert_token", &self.alert_token.as_ref().map(|_| "***"))
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field(
@@ -249,6 +263,13 @@ async fn main() -> anyhow::Result<()> {
             "--gitlab-webhook-secret must not be blank"
         );
         state.gitlab_secret = Some(secret.into());
+    }
+    if let Some(secret) = args.pagerduty_webhook_secret.take() {
+        anyhow::ensure!(
+            !secret.trim().is_empty(),
+            "--pagerduty-webhook-secret must not be blank"
+        );
+        state.pagerduty_secret = Some(secret.into());
     }
     let intake_listener = match args.intake_listen {
         Some(addr) => {
@@ -435,6 +456,19 @@ mod tests {
             "s3cret-value",
         ]);
         assert!(!format!("{args:?}").contains("s3cret-value"), "{args:?}");
+    }
+
+    #[test]
+    fn pagerduty_secret_needs_the_intake_listener_and_is_hidden() {
+        assert!(Args::try_parse_from(["tidemark", "--pagerduty-webhook-secret", "s3"]).is_err());
+        let args = Args::parse_from([
+            "tidemark",
+            "--intake-listen",
+            "0.0.0.0:7801",
+            "--pagerduty-webhook-secret",
+            "pd-s3cret-value",
+        ]);
+        assert!(!format!("{args:?}").contains("pd-s3cret-value"), "{args:?}");
     }
 
     #[test]

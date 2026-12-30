@@ -84,6 +84,13 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.alerts.key | default "token" }}
             {{- end }}
+            {{- with (.Values.pagerduty).existingSecret }}
+            - name: TIDEMARK_PAGERDUTY_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.pagerduty).key | default "webhook-secret" }}
+            {{- end }}
           ports:
             - name: intake
               containerPort: {{ .Values.service.intakePort }}
