@@ -1,0 +1,12 @@
+[book]
+title = "Tidemark"
+description = "Install and use Tidemark, which shows what changed outside your Kubernetes cluster and what it broke inside."
+language = "en"
+src = "guide"
+
+[build]
+build-dir = "../target/book"
+
+[output.html]
+git-repository-url = "https://github.com/nathan-nunana/tidemark"
+no-section-label = true

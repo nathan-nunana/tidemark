@@ -419,5 +419,5 @@ Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_l
 - The code at the `v0.3.0` tag, and this file.
 - `just check` runs every test and lint. `tidemark --demo` starts a server on loopback with a sample incident and no setup.
 - `scripts/kind-test.sh` and `scripts/helm-test.sh` install both charts in kind and check what each component may do.
-- The install guide, [install.md](install.md), describes the deployment we expect: both listeners behind an Ingress with TLS, OIDC sign-in, the agent chart per cluster.
+- The install guide, [Install on EKS](guide/install/eks.md), describes the deployment we expect: both listeners behind an Ingress with TLS, OIDC sign-in, the agent chart per cluster.
 - Areas we would most like a second look at: the redactor and every path into storage, team scope on each read route, the OIDC flow, the Helm Secret reader, and `tm mcp`.

@@ -193,6 +193,7 @@ impl Watched for Deployment {
                 .as_ref()
                 .and_then(|s| s.updated_replicas)
                 .unwrap_or(0),
+            pods: self.status.as_ref().and_then(|s| s.replicas).unwrap_or(0),
         })
     }
 }
@@ -223,6 +224,7 @@ impl Watched for StatefulSet {
                 .as_ref()
                 .and_then(|s| s.updated_replicas)
                 .unwrap_or(0),
+            pods: self.status.as_ref().map_or(0, |s| s.replicas),
         })
     }
 }
@@ -247,6 +249,7 @@ impl Watched for DaemonSet {
             ready: status.map_or(0, |s| s.number_ready),
             desired: status.map_or(0, |s| s.desired_number_scheduled),
             updated: status.and_then(|s| s.updated_number_scheduled).unwrap_or(0),
+            pods: status.map_or(0, |s| s.current_number_scheduled),
         })
     }
 }

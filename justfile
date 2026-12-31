@@ -3,7 +3,7 @@ default:
     @just --list
 
 # Run every check CI runs
-check: rust-check web-check terraform-check helm-check
+check: rust-check web-check terraform-check helm-check docs
 
 rust-check:
     cargo fmt --all --check
@@ -26,6 +26,11 @@ terraform-check:
 helm-check:
     helm lint deploy/helm/tidemark --set ingestToken.existingSecret=x
     helm lint deploy/helm/tidemark-agent --set cluster=c,serverUrl=http://x,ingestToken.existingSecret=x,hmacKey.existingSecret=x
+
+# Build the user docs into target/book and check their links
+docs:
+    mdbook build docs
+    scripts/docs-links.py target/book
 
 # Rank the past incidents in crates/tidemark-server/ranking-cases and show the scores
 ranking-cases:
