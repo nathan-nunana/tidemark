@@ -9,4 +9,5 @@ build-dir = "../target/book"
 
 [output.html]
 git-repository-url = "https://github.com/nathan-nunana/tidemark"
+site-url = "/tidemark/"
 no-section-label = true

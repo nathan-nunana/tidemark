@@ -4,7 +4,7 @@
 
 Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD, Flux and Helm changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
 
-Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and the docs in [`docs/guide`](docs/guide/introduction.md) cover trying it, installing it and connecting each source. Start with the [Quickstart](docs/guide/quickstart.md).
+Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and the docs, published at https://nathan-nunana.github.io/tidemark/ from [`docs/guide`](docs/guide/introduction.md), cover trying it, installing it and connecting each source. Start with the [Quickstart](docs/guide/quickstart.md).
 
 "Tidemark" is a working name.
 
@@ -19,7 +19,7 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
 | `scripts` | The kind integration test and the Helm install test |
-| `docs/guide` | The user docs, built with mdBook by `just docs` |
+| `docs/guide` | The user docs, built with mdBook by `just docs` and published to GitHub Pages from `main` |
 | `docs` | Design doc, roadmap, security review and logo |
 
 The other collectors will get their own crates when work on them starts.
