@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `tm changes` lists changes in a window with the API's filters, and `tm causes` prints an alert's likely causes with each rule's points and reason, or lists the last day's alerts. Both print text in UTC, or the API's JSON with `--json`. `--server-url` now defaults to `http://127.0.0.1:7800`.
 - The Ask an agent screen shows admins each question an agent asked through `tm mcp`, the reads it made and what each one answered. The audit log keeps agents' answers up to 128 KiB, and `GET /v1/agent-calls` lists them. `tm` tags its reads with the tool call they serve.
 - `tm mcp`: an MCP server over stdio with read-only tools for AI agents. `list_changes`, `get_change`, `changes_before_alert` and `who_changed` read the REST API with an agent token. The teams file's `agents` names each agent by its token's SHA-256 and the teams it reads as. Agents are never admins, and each call is in the read audit log as `agent:<name>`.
 - Notifications: `--slack-webhook-url` posts each firing alert's top 3 causes to Slack, and `--pagerduty-api-token` adds them as a note on PagerDuty incidents. Both are checked again 5 and 15 minutes after the alert started and post when late events change the top 3. `slack.existingSecret` and `pagerduty.notes` in the server's chart.

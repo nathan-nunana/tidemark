@@ -15,7 +15,7 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
 | `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
 | `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
-| `crates/tidemark-cli` | The `tm` binary. `tm mcp` is an MCP server that lets AI agents read changes and ranked causes |
+| `crates/tidemark-cli` | The `tm` binary: `tm changes` and `tm causes` from a terminal, and `tm mcp`, an MCP server that lets AI agents read changes and ranked causes |
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
 | `scripts` | The kind integration test and the Helm install test |
@@ -43,6 +43,15 @@ cargo run -p tidemark-server -- --demo
 ```
 
 Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it never touches `tidemark.db`. Debug builds serve the UI from `web/dist`, so run `pnpm build` in `web` first.
+
+## The tm CLI
+
+`tm` reads a running server. It reaches `http://127.0.0.1:7800` unless `TIDEMARK_URL` says otherwise, and sends `TIDEMARK_TOKEN`, an agent token from the teams file, when sign-in is on.
+
+```bash
+cargo run -p tidemark-cli -- changes --ns payments --since 2h
+cargo run -p tidemark-cli -- causes CheckoutErrors
+```
 
 ## Server settings
 

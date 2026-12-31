@@ -16,7 +16,7 @@ use crate::api::Api;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
 /// How far back to look for alerts by name, and for who changed something.
-const DAY: &str = "24h";
+pub(crate) const DAY: &str = "24h";
 
 const INSTRUCTIONS: &str = "Tidemark records what changed in Kubernetes, AWS, GitLab, Terraform \
 and Argo CD, groups related changes into change sets, and ranks the change sets that may have \
@@ -209,7 +209,7 @@ impl Tools {
 }
 
 /// The id of the latest alert with this name in the last 24 hours.
-async fn latest_alert(api: &Api, name: &str) -> Result<String, String> {
+pub(crate) async fn latest_alert(api: &Api, name: &str) -> Result<String, String> {
     let body = api.get("/v1/alerts", &[("since", DAY.into())]).await?;
     list(&body, "alerts")
         .iter()
@@ -231,7 +231,7 @@ impl ServerHandler for Tools {
     }
 }
 
-fn present<const N: usize>(
+pub(crate) fn present<const N: usize>(
     query: [(&'static str, Option<String>); N],
 ) -> Vec<(&'static str, String)> {
     query
@@ -240,7 +240,7 @@ fn present<const N: usize>(
         .collect()
 }
 
-fn list<'a>(body: &'a Value, key: &str) -> &'a [Value] {
+pub(crate) fn list<'a>(body: &'a Value, key: &str) -> &'a [Value] {
     body[key].as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -289,7 +289,7 @@ fn alert_brief(alert: &Value) -> Value {
     out
 }
 
-fn newest_first(mut changes: Vec<Value>) -> Vec<Value> {
+pub(crate) fn newest_first(mut changes: Vec<Value>) -> Vec<Value> {
     changes.sort_by(|a, b| {
         b["occurred_at"]
             .as_str()
