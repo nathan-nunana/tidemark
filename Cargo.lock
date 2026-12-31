@@ -4245,6 +4245,7 @@ dependencies = [
  "aws-sdk-cloudtrail",
  "aws-sdk-sqs",
  "axum",
+ "axum-server",
  "clap",
  "futures-util",
  "hmac",

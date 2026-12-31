@@ -123,15 +123,37 @@ async fn record(
         return Ok((StatusCode::ACCEPTED, Json(IngestOutcome::default())));
     }
     for change in &mut changes {
+        // The diff is Tidemark's own: each resource's address, and its action
+        // as one of four words. The general rules would take an address such
+        // as aws_secretsmanager_secret.db for the name of a secret and mask
+        // its action, so only the address goes through the free-text rules.
+        let diff = change.diff.take();
         state
             .redactor
             .redact(change)
             .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        change.diff = diff.map(|mut diff| {
+            mask_addresses(&state.redactor, &mut diff);
+            diff
+        });
     }
     match state.store.ingest(changes, now).await {
         Ok(outcome) => Ok((StatusCode::ACCEPTED, Json(outcome))),
         Err(IngestError::Invalid(message)) => Err(ApiError::bad_request(message)),
         Err(IngestError::Database(err)) => Err(anyhow::Error::from(err).into()),
+    }
+}
+
+/// Masks credentials in each operation's path: an address can carry a
+/// `for_each` key, which can be anything.
+fn mask_addresses(redactor: &tidemark_core::Redactor, diff: &mut serde_json::Value) {
+    let operations = diff.as_array_mut().into_iter().flatten();
+    for path in operations.filter_map(|op| op.get_mut("path")) {
+        if let Some(text) = path.as_str()
+            && let std::borrow::Cow::Owned(masked) = redactor.redact_str(text)
+        {
+            *path = serde_json::Value::String(masked);
+        }
     }
 }
 
@@ -166,6 +188,36 @@ mod tests {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn secret_named_resources_keep_their_action_and_tokens_in_addresses_are_masked() {
+        let state = state().await;
+        let plan = json!({"resource_changes": [
+            {"address": "aws_secretsmanager_secret.db", "change": {"actions": ["create"]}},
+            {"address": "random_password.db", "change": {"actions": ["update"]}},
+            {
+                "address": "aws_ssm_parameter.p[\"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"]",
+                "change": {"actions": ["delete", "create"]}
+            }
+        ]});
+        let query = "?workspace=prod&user=ama";
+        let (status, body) =
+            send_intake(state.clone(), apply(query, &plan, Some("tf-token"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let request = Request::get("/v1/changes?since=1h&source=terraform")
+            .body(Body::empty())
+            .unwrap();
+        let (_, body) = send(state, request).await;
+        assert_eq!(
+            body["changes"][0]["diff"],
+            json!([
+                {"op": "add", "path": "/aws_secretsmanager_secret.db", "value": "created"},
+                {"op": "replace", "path": "/random_password.db", "value": "updated"},
+                {"op": "replace", "path": "/aws_ssm_parameter.p[\"[redacted]\"]", "value": "replaced"}
+            ]),
+            "{body}"
+        );
     }
 
     #[tokio::test]

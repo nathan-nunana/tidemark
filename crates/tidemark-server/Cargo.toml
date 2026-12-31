@@ -19,6 +19,7 @@ aws-config.workspace = true
 aws-sdk-cloudtrail.workspace = true
 aws-sdk-sqs.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 clap.workspace = true
 hmac.workspace = true
 openidconnect.workspace = true

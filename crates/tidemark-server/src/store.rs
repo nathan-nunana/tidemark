@@ -13,7 +13,7 @@ use sqlx::{
     any::{AnyArguments, AnyPoolOptions, AnyRow},
 };
 use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
 use crate::{
@@ -26,6 +26,28 @@ const MAX_REVISIONS: usize = 8;
 /// Longest `raw_ref`, service or revision. They're indexed, and Postgres
 /// refuses an index entry over about 2.7 KB.
 const MAX_KEY_BYTES: usize = 1024;
+/// Longest action, actor or target field; longer ones are cut.
+const MAX_NAME_BYTES: usize = 1024;
+/// Most clusters heartbeats may create. The shared `--ingest-token` can name
+/// any cluster, so without a limit one taken token could fill the Sources
+/// list and the gap checks with made-up clusters.
+pub const MAX_CLUSTERS: i64 = 1000;
+
+/// A heartbeat named a new cluster when there were already [`MAX_CLUSTERS`].
+#[derive(Debug, thiserror::Error)]
+#[error("Tidemark already has {MAX_CLUSTERS} clusters, so a heartbeat can't add another")]
+pub struct TooManyClusters;
+
+/// How stale a session's stored last use may get before a read updates it,
+/// so a busy user's reads don't each write.
+const LAST_USED_STEP: Duration = Duration::minutes(1);
+/// Most links a change keeps, and the longest one. Longer links are
+/// dropped, since a cut URL leads somewhere else.
+const MAX_LINKS: usize = 16;
+const MAX_LINK_BYTES: usize = 2048;
+/// Largest diff kept, as JSON. A larger one says only that it was too large,
+/// as the agent does for Helm values.
+const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 /// An agent that hasn't sent a heartbeat for this long counts as offline, so
 /// changes in that time may be missing. Agents send one every 30 seconds.
@@ -266,6 +288,11 @@ pub struct Read {
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
     pub reader: String,
+    /// The person's OIDC subject, which their provider assigns and they
+    /// can't change. `reader` is a name they may be able to choose. Agents
+    /// have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub path: String,
     pub status: u16,
 }
@@ -903,8 +930,13 @@ impl Store {
             replicas,
         } in attributions
         {
+            // Ingest refuses a longer raw_ref, so no change could match it.
+            if raw_ref.len() > MAX_KEY_BYTES {
+                continue;
+            }
             without_nul(&mut raw_ref);
             without_nul(&mut actor);
+            cut(&mut actor, MAX_NAME_BYTES);
             let stored: Option<(String, String, Option<String>)> = sqlx::query_as(
                 "SELECT actor, kind, diff FROM change_events WHERE source = $1 AND raw_ref = $2",
             )
@@ -1005,47 +1037,62 @@ impl Store {
             .collect()
     }
 
+    /// Stores a session begun at `now`, which counts as its first use.
     pub async fn create_session(
         &self,
         token_hash: &str,
         session: &Session,
+        now: OffsetDateTime,
         expires_at: OffsetDateTime,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO sessions (token_hash, subject, name, groups, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO sessions (token_hash, subject, name, groups, expires_at, last_used) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(token_hash)
         .bind(&session.subject)
         .bind(&session.name)
         .bind(serde_json::to_string(&session.groups)?)
         .bind(unix_millis(expires_at))
+        .bind(unix_millis(now))
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The session `token_hash` names, unless it has expired.
+    /// The session `token_hash` names, unless it has expired or was last
+    /// used before `idle_since`. Using it moves its last use to `now`,
+    /// written at most once every [`LAST_USED_STEP`] so reads stay reads.
     pub async fn session(
         &self,
         token_hash: &str,
         now: OffsetDateTime,
+        idle_since: OffsetDateTime,
     ) -> anyhow::Result<Option<Session>> {
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT subject, name, groups FROM sessions WHERE token_hash = $1 AND expires_at > $2",
+        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT subject, name, groups, last_used FROM sessions \
+             WHERE token_hash = $1 AND expires_at > $2 AND last_used > $3",
         )
         .bind(token_hash)
         .bind(unix_millis(now))
+        .bind(unix_millis(idle_since))
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|(subject, name, groups)| {
-            Ok(Session {
-                subject,
-                name,
-                groups: serde_json::from_str(&groups).context("stored groups are not JSON")?,
-            })
-        })
-        .transpose()
+        let Some((subject, name, groups, last_used)) = row else {
+            return Ok(None);
+        };
+        if last_used <= unix_millis(now - LAST_USED_STEP) {
+            sqlx::query("UPDATE sessions SET last_used = $2 WHERE token_hash = $1")
+                .bind(token_hash)
+                .bind(unix_millis(now))
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(Some(Session {
+            subject,
+            name,
+            groups: serde_json::from_str(&groups).context("stored groups are not JSON")?,
+        }))
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
@@ -1056,9 +1103,16 @@ impl Store {
         Ok(())
     }
 
-    pub async fn expire_sessions(&self, now: OffsetDateTime) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+    /// Deletes sessions that have expired or were last used before
+    /// `idle_since`.
+    pub async fn expire_sessions(
+        &self,
+        now: OffsetDateTime,
+        idle_since: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1 OR last_used <= $2")
             .bind(unix_millis(now))
+            .bind(unix_millis(idle_since))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1066,8 +1120,9 @@ impl Store {
 
     pub async fn record_read(&self, read: &Read, agent: Option<&AgentRead>) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO read_audit (at, reader, path, status, agent, tool, call, answer, answer_bytes) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO read_audit \
+             (at, reader, path, status, agent, tool, call, answer, answer_bytes, subject) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(unix_millis(read.at))
         .bind(&read.reader)
@@ -1078,6 +1133,7 @@ impl Store {
         .bind(agent.and_then(|a| a.call.as_deref()))
         .bind(agent.and_then(|a| a.answer.as_deref()))
         .bind(agent.map(|a| i64::try_from(a.answer_bytes).unwrap_or(i64::MAX)))
+        .bind(read.subject.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1114,6 +1170,7 @@ impl Store {
                 let read = Read {
                     at: from_unix_millis(at)?,
                     reader,
+                    subject: None,
                     path,
                     status: u16::try_from(status).context("stored status is out of range")?,
                 };
@@ -1136,8 +1193,8 @@ impl Store {
         until: OffsetDateTime,
         limit: u32,
     ) -> anyhow::Result<Vec<Read>> {
-        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-            "SELECT at, reader, path, status FROM read_audit \
+        let rows: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
+            "SELECT at, reader, subject, path, status FROM read_audit \
              WHERE at >= $1 AND at <= $2 ORDER BY at DESC LIMIT $3",
         )
         .bind(unix_millis(since))
@@ -1146,10 +1203,11 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(at, reader, path, status)| {
+            .map(|(at, reader, subject, path, status)| {
                 Ok(Read {
                     at: from_unix_millis(at)?,
                     reader,
+                    subject,
                     path,
                     status: u16::try_from(status).context("stored status is out of range")?,
                 })
@@ -1187,6 +1245,9 @@ impl Store {
     /// Records a heartbeat from the agent for `cluster` and returns the one
     /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
     /// the time between them as a gap.
+    /// Stores a heartbeat and returns the one before, refusing with
+    /// [`TooManyClusters`] a new cluster once there are [`MAX_CLUSTERS`].
+    /// Counted inside the write lock, so heartbeats at once can't pass it.
     pub async fn heartbeat(
         &self,
         cluster: &str,
@@ -1200,6 +1261,14 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
         let previous = previous.map(from_unix_millis).transpose()?;
+        if previous.is_none() {
+            let clusters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+                .fetch_one(&mut *tx)
+                .await?;
+            if clusters >= MAX_CLUSTERS {
+                return Err(TooManyClusters.into());
+            }
+        }
         sqlx::query(
             "INSERT INTO agents (cluster, last_seen, audit, extra_permissions) \
              VALUES ($1, $2, $3, $4) \
@@ -1353,7 +1422,9 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
 /// Makes a change storable in both databases without dropping it, so a
 /// value someone chose can't keep their change out of the record: NUL
 /// characters, which Postgres can't store, become U+FFFD, a revision too
-/// long to index is dropped, and a service name too long to index is cut.
+/// long to index is dropped, a service, action, actor or target field too
+/// long is cut, links past the limits are dropped, and a diff too large is
+/// replaced by one saying so.
 fn normalise(change: &mut IncomingChange) {
     let target = &mut change.target;
     let text = [
@@ -1371,16 +1442,46 @@ fn normalise(change: &mut IncomingChange) {
     .chain(&mut target.resource_type)
     .chain(&mut target.name)
     .chain(&mut target.aws_account)
-    .chain(&mut target.region);
+    .chain(&mut target.region)
+    .chain(&mut target.arn);
     text.for_each(without_nul);
     change.revisions.retain(|r| r.len() <= MAX_KEY_BYTES);
     if let Some(service) = &mut change.service {
-        let mut end = service.len().min(MAX_KEY_BYTES);
-        while !service.is_char_boundary(end) {
-            end -= 1;
-        }
-        service.truncate(end);
+        cut(service, MAX_KEY_BYTES);
     }
+    let target = &mut change.target;
+    [&mut change.action, &mut change.actor]
+        .into_iter()
+        .chain(&mut target.cluster)
+        .chain(&mut target.namespace)
+        .chain(&mut target.resource_type)
+        .chain(&mut target.name)
+        .chain(&mut target.aws_account)
+        .chain(&mut target.region)
+        .chain(&mut target.arn)
+        .for_each(|text| cut(text, MAX_NAME_BYTES));
+    change.links.retain(|link| link.len() <= MAX_LINK_BYTES);
+    change.links.truncate(MAX_LINKS);
+    if change
+        .diff
+        .as_ref()
+        .is_some_and(|diff| diff.to_string().len() > MAX_DIFF_BYTES)
+    {
+        change.diff = Some(serde_json::json!([{
+            "op": "replace",
+            "path": "/diff",
+            "value": format!("over {} KiB, not kept", MAX_DIFF_BYTES / 1024),
+        }]));
+    }
+}
+
+/// Cuts `text` to at most `max` bytes, at a character boundary.
+fn cut(text: &mut String, max: usize) {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
 /// Replaces NUL characters, which Postgres can't store in text, with U+FFFD.
@@ -1692,11 +1793,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_fields_are_cut_or_dropped_never_the_change() {
+        let store = memory_store().await;
+        let mut change = incoming(Source::Kubernetes, "k8s:big", None);
+        change.actor = "é".repeat(MAX_NAME_BYTES);
+        change.target.name = Some("n".repeat(MAX_NAME_BYTES + 1));
+        change.links = (0..20).map(|i| format!("https://ci.test/{i}")).collect();
+        change
+            .links
+            .insert(0, format!("https://ci.test/{}", "x".repeat(MAX_LINK_BYTES)));
+        change.diff = Some(serde_json::json!([{
+            "op": "replace", "path": "/data/blob", "value": "v".repeat(MAX_DIFF_BYTES),
+        }]));
+        store
+            .ingest(vec![change], datetime!(2026-12-30 02:15 UTC))
+            .await
+            .unwrap();
+        let stored = stored_by_ref(&store, "k8s:big").await;
+        // Cut at a character boundary, so never past the limit.
+        assert_eq!(stored.actor.len(), MAX_NAME_BYTES);
+        assert_eq!(stored.target.name.map(|n| n.len()), Some(MAX_NAME_BYTES));
+        assert_eq!(stored.links.len(), MAX_LINKS);
+        assert_eq!(stored.links[0], "https://ci.test/0");
+        assert_eq!(
+            stored.diff,
+            Some(serde_json::json!([
+                {"op": "replace", "path": "/diff", "value": "over 256 KiB, not kept"}
+            ]))
+        );
+    }
+
+    #[tokio::test]
     async fn values_postgres_cant_store_never_drop_a_change() {
         let store = memory_store().await;
         let mut change = incoming(Source::Kubernetes, "k8s:nul", Some("rev-1"));
         change.summary = "data.a: x\0y".into();
         change.target.name = Some("web\0".into());
+        change.target.arn = Some("arn:aws:s3:::web\0".into());
         change.revisions.push("r".repeat(MAX_KEY_BYTES + 1));
         change.service = Some("é".repeat(MAX_KEY_BYTES));
         store
@@ -1706,6 +1839,10 @@ pub(crate) mod tests {
         let stored = stored_by_ref(&store, "k8s:nul").await;
         assert_eq!(stored.summary, "data.a: x\u{fffd}y");
         assert_eq!(stored.target.name.as_deref(), Some("web\u{fffd}"));
+        assert_eq!(
+            stored.target.arn.as_deref(),
+            Some("arn:aws:s3:::web\u{fffd}")
+        );
         assert_eq!(stored.revisions, ["rev-1"]);
         assert_eq!(
             stored.service.as_ref().map(String::len),
@@ -2640,6 +2777,7 @@ pub(crate) mod tests {
     async fn agents_answers_go_with_the_shortest_kept_source() {
         let store = memory_store().await;
         let read = |hour: u8| Read {
+            subject: None,
             at: datetime!(2026-12-30 00:00 UTC) + time::Duration::hours(hour.into()),
             reader: "agent:holmes".into(),
             path: "/v1/changes".into(),
@@ -3058,5 +3196,49 @@ pub(crate) mod tests {
         let ids = change_set_ids(&store).await;
         assert_ne!(ids[0].1, ids[1].1);
         assert!(stored_by_ref(&store, "a").await.revisions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_unused_for_an_hour_ends() {
+        let store = memory_store().await;
+        let idle = Duration::hours(1);
+        let begun = datetime!(2026-12-31 09:00 UTC);
+        let session = Session {
+            subject: "ana-sub".into(),
+            name: "ana@example.com".into(),
+            groups: vec!["shop".into()],
+        };
+        for hash in ["used", "idle", "glanced"] {
+            store
+                .create_session(hash, &session, begun, begun + Duration::hours(12))
+                .await
+                .unwrap();
+        }
+        let read = |hash: &'static str, at: OffsetDateTime| {
+            let store = store.clone();
+            async move { store.session(hash, at, at - idle).await.unwrap().is_some() }
+        };
+        let minutes = |m: i64| begun + Duration::minutes(m);
+
+        // Each use moves the hour along.
+        assert!(read("used", minutes(59)).await);
+        assert!(read("used", minutes(118)).await);
+        assert!(!read("used", minutes(179)).await, "idle for 61 minutes");
+        // Unused since sign-in.
+        assert!(!read("idle", minutes(61)).await);
+        // A use within a minute of the last isn't written, so it doesn't
+        // move the hour.
+        assert!(read("glanced", minutes(0) + Duration::seconds(30)).await);
+        assert!(!read("glanced", minutes(61)).await);
+
+        store
+            .expire_sessions(minutes(60), minutes(0))
+            .await
+            .unwrap();
+        let left: Vec<(String,)> = sqlx::query_as("SELECT token_hash FROM sessions")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [("used".to_owned(),)], "the idle ones are deleted");
     }
 }

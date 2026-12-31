@@ -7,6 +7,7 @@ mod cloudtrail_source;
 mod demo;
 mod github;
 mod gitlab;
+mod limits;
 mod notify;
 mod ranking;
 mod retention;
@@ -17,10 +18,10 @@ mod teams;
 mod terraform;
 mod ui;
 
-use std::{fmt, future::IntoFuture, net::SocketAddr, sync::Arc};
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use tracing_subscriber::EnvFilter;
 
 /// Tidemark server: receives change events from agents and webhooks and
@@ -286,6 +287,72 @@ fn verifies_tls(url: &str) -> bool {
             ))
 }
 
+/// Fewest bytes a token or secret someone chooses may have, as
+/// `openssl rand -hex 32` gives twice over. Senders and agents send them in
+/// full, and the senders and teams files hold their unsalted SHA-256, so a
+/// short one could be guessed from the hash.
+const MIN_SECRET_BYTES: usize = 32;
+
+/// Refuses a token or secret shorter than [`MIN_SECRET_BYTES`], naming the
+/// flag but not the value. PagerDuty and the OIDC provider make their own
+/// secrets, so theirs aren't checked.
+fn check_secret_lengths(args: &Args) -> anyhow::Result<()> {
+    let chosen = [
+        ("--ingest-token", &args.ingest_token),
+        ("--alert-token", &args.alert_token),
+        ("--terraform-token", &args.terraform_token),
+        ("--gitlab-webhook-secret", &args.gitlab_webhook_secret),
+        ("--github-webhook-secret", &args.github_webhook_secret),
+    ];
+    for (flag, value) in chosen {
+        if value.as_ref().is_some_and(|v| v.len() < MIN_SECRET_BYTES) {
+            anyhow::bail!(
+                "{flag} must be at least {MIN_SECRET_BYTES} bytes; generate one with \
+                 `openssl rand -hex 32`"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parses the command line, warning about each secret given on it.
+fn parse_args() -> Args {
+    let command = Args::command();
+    let matches = command.clone().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    for (flag, env) in secrets_on_command_line(&command, &matches)
+        .into_iter()
+        // A SQLite path or a URL without a password is no secret.
+        .filter(|(flag, _)| {
+            flag != "database-url" || without_password(&args.database_url) != args.database_url
+        })
+    {
+        tracing::warn!(
+            "--{flag} was given on the command line, where ps shows it to everyone on this \
+             machine; set {env} instead"
+        );
+    }
+    args
+}
+
+/// The secret flags given on the command line, where `ps` shows them to
+/// everyone on the machine, each with the variable to set instead. A secret
+/// flag is one whose variable's value `--help` hides.
+fn secrets_on_command_line(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Vec<(String, String)> {
+    command
+        .get_arguments()
+        .filter(|arg| arg.is_hide_env_values_set())
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| {
+            let env = arg.get_env()?.to_string_lossy().into_owned();
+            Some((arg.get_long()?.to_owned(), env))
+        })
+        .collect()
+}
+
 // Written by hand so the ingest token never reaches a log line.
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -426,7 +493,8 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let mut args = Args::parse();
+    let mut args = parse_args();
+    check_secret_lengths(&args)?;
     let oidc = args
         .oidc_issuer
         .as_deref()
@@ -508,15 +576,36 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(notify::run(state.clone()));
     }
 
-    let reads = axum::serve(listener, app::router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .into_future();
+    serve(listener, intake_listener, state).await
+}
+
+/// Serves the read listener, and the intake listener when there is one,
+/// until the server is told to stop.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    intake_listener: Option<tokio::net::TcpListener>,
+    state: app::AppState,
+) -> anyhow::Result<()> {
+    let (reads_handle, intake_handle) = (axum_server::Handle::new(), axum_server::Handle::new());
+    tokio::spawn(limits::stop_on_signal(
+        vec![reads_handle.clone(), intake_handle.clone()],
+        shutdown_signal(),
+    ));
+    let reads = limits::serve(
+        listener,
+        app::router(state.clone()),
+        limits::HEADER_TIMEOUT,
+        reads_handle,
+    );
     match intake_listener {
         None => reads.await,
         Some(listener) => {
-            let intake = axum::serve(listener, app::intake_router(state))
-                .with_graceful_shutdown(shutdown_signal())
-                .into_future();
+            let intake = limits::serve(
+                listener,
+                app::intake_router(state),
+                limits::HEADER_TIMEOUT,
+                intake_handle,
+            );
             tokio::try_join!(reads, intake).map(|_| ())
         }
     }
@@ -629,7 +718,8 @@ async fn expire_old_changes(store: store::Store, retention: Arc<retention::Reten
         if let Err(err) = store.expire_pending_actors(day_ago).await {
             tracing::error!(error = format!("{err:#}"), "could not expire held actors");
         }
-        if let Err(err) = store.expire_sessions(time::OffsetDateTime::now_utc()).await {
+        let now = time::OffsetDateTime::now_utc();
+        if let Err(err) = store.expire_sessions(now, now - auth::SESSION_IDLE).await {
             tracing::error!(error = format!("{err:#}"), "could not expire sessions");
         }
     }
@@ -696,6 +786,55 @@ mod tests {
         ] {
             assert_eq!(without_password(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn short_chosen_secrets_are_refused_without_showing_them() {
+        let long = "x".repeat(super::MIN_SECRET_BYTES);
+        let check = |argv: &[&str]| {
+            let args = <Args as clap::Parser>::try_parse_from(argv).unwrap();
+            super::check_secret_lengths(&args).map_err(|err| err.to_string())
+        };
+        let err = check(&["tidemark", "--alert-token", "short-alert"]).unwrap_err();
+        assert!(
+            err.starts_with("--alert-token must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("short-alert"), "{err}");
+        let intake = ["tidemark", "--intake-listen", "0.0.0.0:7801"];
+        let err = check(&[&intake[..], &["--github-webhook-secret", "s3"]].concat()).unwrap_err();
+        assert!(err.starts_with("--github-webhook-secret"), "{err}");
+        assert!(
+            check(&[
+                "tidemark",
+                "--ingest-token",
+                &long,
+                "--terraform-token",
+                &long
+            ])
+            .is_ok()
+        );
+        // PagerDuty makes its own signing secret.
+        assert!(check(&[&intake[..], &["--pagerduty-webhook-secret", "s3"]].concat()).is_ok());
+    }
+
+    #[test]
+    fn secrets_given_as_flags_are_named_with_their_variable() {
+        let command = <Args as clap::CommandFactory>::command();
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "tidemark",
+                "--intake-listen",
+                "0.0.0.0:7801",
+                "--alert-token",
+                "a",
+            ])
+            .unwrap();
+        assert_eq!(
+            super::secrets_on_command_line(&command, &matches),
+            [("alert-token".to_owned(), "TIDEMARK_ALERT_TOKEN".to_owned())]
+        );
     }
 
     #[test]

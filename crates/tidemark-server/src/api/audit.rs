@@ -408,6 +408,30 @@ agents:
     }
 
     #[tokio::test]
+    async fn a_person_named_like_an_agent_is_recorded_with_their_subject() {
+        let state = signed_in_state().await;
+        let cookie = session_cookie(&state, "agent:holmes", &["payments-eng"]).await;
+        let (status, _) = send(state.clone(), get(ALL, Some(&cookie))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let admin = session_cookie(&state, "root@example.com", &["platform"]).await;
+        let (_, body) = send(state.clone(), get("/v1/audit", Some(&admin))).await;
+        let read = body["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|read| read["path"] == ALL)
+            .unwrap();
+        assert_eq!(read["subject"], "sub-agent:holmes");
+        let (_, calls) = send(state, get("/v1/agent-calls", Some(&admin))).await;
+        assert_eq!(
+            calls["calls"],
+            json!([]),
+            "a person's reads are not an agent's"
+        );
+    }
+
+    #[tokio::test]
     async fn an_agent_token_reads_its_teams_scope_and_is_audited() {
         let state = signed_in_state().await;
         let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
@@ -452,6 +476,7 @@ agents:
         let read = |seconds: i64, call: &str| {
             (
                 Read {
+                    subject: None,
                     at: datetime!(2026-12-30 12:00 UTC) - time::Duration::seconds(seconds),
                     reader: "agent:holmes".into(),
                     path: format!("/v1/changes?n={seconds}"),

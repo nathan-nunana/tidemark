@@ -46,6 +46,8 @@ Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` 
 
 Each cluster's agent proves who it is to the server with its own ingest token, and hashes ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values. The server keeps only each token's SHA-256 hash, listed with the cluster it writes for, so a token taken from one cluster can't write changes for another:
 
+Make every token and secret you choose random, as `openssl rand -hex 32` does below. The hashes in the senders and teams files are unsalted and sit in a ConfigMap, so anyone who can read it could guess a short or memorable token from its hash. The server, the agent and `tm` refuse tokens and secrets you choose that are shorter than 32 bytes; PagerDuty's signing secret and the OIDC client secret come from those services and aren't checked.
+
 ```bash
 kubectl create namespace tidemark
 token=$(openssl rand -hex 32)
@@ -90,6 +92,8 @@ helm install tidemark deploy/helm/tidemark -n tidemark --wait \
   --set postgres.existingSecret=tidemark-postgres
 ```
 
+Both charts install a NetworkPolicy, which takes effect where your network plugin enforces them (Calico, Cilium, and the VPC CNI with network policy turned on). The server takes connections only on its intake port, and the UI's with sign-in, and connects out only to DNS and TCP ports 443 and 5432. If your database listens on another port, add it: `--set 'networkPolicy.egressPorts={443,6432}'`. The agent takes none, and connects out only to DNS, the Kubernetes API on 443 or 6443, and the port in `serverUrl`. Set `networkPolicy.enabled=false` to leave them out, for example when traffic goes through a proxy.
+
 ## 3. The agent and the audit log
 
 The agent reads the audit log from CloudWatch Logs to name who made each change. EKS writes its audit log nowhere else. Turn it on, which costs CloudWatch ingestion and storage for the log:
@@ -129,7 +133,7 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
 ```
 
-The chart gives the agent get, list and watch on the seven types it watches, on Argo CD's Applications for syncs, and on Events, which explain why a workload is unhealthy, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster; a Role that grants more in one namespace isn't caught.
+The chart gives the agent get, list and watch on the seven types it watches, on Argo CD's Applications for syncs, and on Events, which explain why a workload is unhealthy, plus list on namespaces, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster and each namespace, so a Role shows up too, such as `write deployments in ledger` or `read secrets in ledger`. Secret reads in the namespaces in `helm.namespaces` are left out, since those Secrets are read on purpose. If the agent can't check every namespace, the row says so and its log says why. A namespace outside a reader's teams isn't named to them.
 
 Check it: on the Sources screen, `Kubernetes prod-eu-1` says **Yes** under "Names who", with "Audit log from CloudWatch Logs", and no warning. Then make a change and find it on the Changes screen with your IAM identity as the actor, usually within a minute:
 
@@ -269,6 +273,8 @@ Check it: GitHub's ping on saving the hook shows a green tick under **Recent Del
 
 The agent watches Argo CD's Applications on its own when the cluster serves them, and logs `Argo CD's Applications aren't served here` when it doesn't. A finished sync shows as a change in the namespace the app deploys to. Argo CD's tracking label or annotation on each resource it manages, which it adds by default, names the app, so a rollout that Argo CD wrote while a sync ran joins that sync. An agent started before Argo CD was installed finds it at its next restart.
 
+The sync's actor is the user Argo CD names in the Application. Argo CD writes it when someone syncs through its UI, CLI or API, but anyone who can patch Applications can write any name there. For the name to mean anything, let only Argo CD's own service accounts patch Applications, and likewise keep `create` on Events to the cluster's controllers, since a Warning Event can mark a rolling-out workload affected.
+
 Check it: sync an app, and the Changes screen shows `Synced <app> to <commit>` with the rollout it caused in the same change.
 
 Flux works the same way: the agent watches Kustomizations when the cluster serves them, and logs `Flux's Kustomizations aren't served here` when it doesn't. A Kustomization that applies a new revision shows as `Applied <name> at <revision>` in its target namespace, with the rollouts it wrote and the GitHub or GitLab push of that commit in the same change. Flux labels what it applies, so nothing needs setting up.
@@ -280,7 +286,7 @@ helm upgrade tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait --reus
   --set 'helm.namespaces={payments,search}'
 ```
 
-This grants the agent get, list and watch on Secrets in those namespaces only. Kubernetes can't narrow that to Helm's Secrets, so the agent could read any Secret there; it lists only Secrets of type `helm.sh/release.v1` and decodes nothing else. Pick namespaces where that is acceptable. A finished install, upgrade or rollback shows as `Upgraded <release> to revision <n> (<chart>)` in its namespace, and its diff shows the chart version and each values path that was added, removed or changed, never a value. Rollouts Helm wrote during it join it through Helm's annotations. Helm doesn't record who ran it, so the actor is `unknown`.
+This grants the agent get, list and watch on Secrets in those namespaces only. Kubernetes can't narrow that to Helm's Secrets, so the agent could read any Secret there; it lists only Secrets of type `helm.sh/release.v1` and decodes nothing else. The chart refuses `kube-system` and the agent's own namespace, whose Secrets hold controller and service account tokens. Pick namespaces where that is acceptable. A finished install, upgrade or rollback shows as `Upgraded <release> to revision <n> (<chart>)` in its namespace, and its diff shows the chart version and each values path that was added, removed or changed, never a value. Rollouts Helm wrote during it join it through Helm's annotations. Helm doesn't record who ran it, so the actor is `unknown`.
 
 Check it: `helm upgrade` a release in one of those namespaces with `--set` on any value, and the Changes screen shows the upgrade with that path marked changed.
 
@@ -462,9 +468,10 @@ Check it: the Sources screen lists `Kubernetes prod-us-1` and doesn't call its a
 
 | What you see | What to look at |
 | --- | --- |
-| A cluster's row says "Agent offline since …" | The agent's log: `kubectl -n tidemark logs deployment/tidemark-agent`. It retries until the server answers, and says why each try failed |
+| A cluster's row says "Agent offline since …" | The agent's log: `kubectl -n tidemark logs deployment/tidemark-agent`. It retries until the server answers, and says why each try failed . A connection that times out can be the chart's NetworkPolicy: check `serverUrl`'s port, and that your API server listens on 443 or 6443 |
 | A cluster says **No** under "Names who" | `auditLogGroup` is unset. With it set and actors still `unknown`, look for "could not read audit events" in the agent's log, which gives AWS's reason, and check the cluster's audit log type is on |
 | A cluster's row lists permissions the agent can also use | A ClusterRoleBinding gives its service account more than the chart does. `kubectl auth can-i --list --as=system:serviceaccount:tidemark:tidemark-agent` shows what it has |
+| The server can't reach its database or provider | The server's NetworkPolicy allows out only DNS and the ports in `networkPolicy.egressPorts`, 443 and 5432 by default |
 | No CloudTrail changes | The server's log, for queue errors. Messages that fail 5 times land in the dead-letter queue, whose URL the Terraform module outputs |
 | An agent's calls answer that Tidemark refused the token | The token's SHA-256 isn't under `agents` in the server's teams file, or the server hasn't been upgraded with that file. Hash the token with no trailing newline |
 | A signed-in user sees nothing | They are in no team. Check the groups your provider sends against the teams file. Admins can read who asked for what at `GET /v1/audit` |

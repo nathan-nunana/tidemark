@@ -15,7 +15,7 @@ use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum_server::tls_rustls::RustlsConfig;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, StatefulSet},
     autoscaling::v2::HorizontalPodAutoscaler,
@@ -121,6 +121,62 @@ impl fmt::Debug for Args {
     }
 }
 
+/// The secret flags given on the command line, where `ps` shows them to
+/// everyone on the machine, each with the variable to set instead. A secret
+/// flag is one whose variable's value `--help` hides.
+fn secrets_on_command_line(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Vec<(String, String)> {
+    command
+        .get_arguments()
+        .filter(|arg| arg.is_hide_env_values_set())
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| {
+            let env = arg.get_env()?.to_string_lossy().into_owned();
+            Some((arg.get_long()?.to_owned(), env))
+        })
+        .collect()
+}
+
+/// Parses the command line, warning about each secret given on it, and
+/// checks what it can before connecting to anything.
+fn parse_args() -> anyhow::Result<Args> {
+    let command = Args::command();
+    let matches = command.clone().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    for (flag, env) in secrets_on_command_line(&command, &matches) {
+        tracing::warn!(
+            "--{flag} was given on the command line, where ps shows it to everyone on this \
+             machine; set {env} instead"
+        );
+    }
+    anyhow::ensure!(
+        !args.cluster.trim().is_empty(),
+        "--cluster must not be blank"
+    );
+    check_token_lengths(&args)?;
+    Ok(args)
+}
+
+/// Refuses an ingest or audit token shorter than the HMAC key's minimum,
+/// naming the flag but not the value. The server's senders file holds the
+/// ingest token's unsalted SHA-256, so a short one could be guessed from it.
+fn check_token_lengths(args: &Args) -> anyhow::Result<()> {
+    let tokens = [
+        ("--ingest-token", Some(&args.ingest_token)),
+        ("--audit-token", args.audit_token.as_ref()),
+    ];
+    for (flag, token) in tokens {
+        anyhow::ensure!(
+            token.is_none_or(|t| t.len() >= configmap::MIN_KEY_BYTES),
+            "{flag} must be at least {} bytes; generate one with `openssl rand -hex 32`",
+            configmap::MIN_KEY_BYTES
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -128,11 +184,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let args = Args::parse();
-    anyhow::ensure!(
-        !args.cluster.trim().is_empty(),
-        "--cluster must not be blank"
-    );
+    let args = parse_args()?;
     let hasher = Hasher::new(args.hmac_key.as_bytes())?;
     let audit_token: Option<Arc<str>> = args.audit_token.as_deref().map(Into::into);
     anyhow::ensure!(
@@ -155,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
     let beat = Beat {
         cluster: args.cluster.clone(),
         audit: audit_readers(&args, intake.is_some()),
-        extra_permissions: permissions::check(&client).await,
+        extra_permissions: permissions::check(&client, &args.helm_namespaces).await,
     };
     // Wait for the server before watching: its answer says which changes
     // this agent may have missed.
@@ -402,6 +454,73 @@ fn watch_type<K: Watched>(w: Watch) -> std::pin::Pin<Box<dyn Future<Output = ()>
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn short_tokens_are_refused_without_showing_them() {
+        let long = "x".repeat(crate::configmap::MIN_KEY_BYTES);
+        let check = |extra: &[&str]| {
+            let base = [
+                "tidemark-agent",
+                "--server-url",
+                "https://tm.test",
+                "--cluster",
+                "prod",
+                "--hmac-key",
+                &long,
+            ];
+            let args = <Args as clap::Parser>::try_parse_from([&base[..], extra].concat()).unwrap();
+            super::check_token_lengths(&args).map_err(|err| err.to_string())
+        };
+        let err = check(&["--ingest-token", "short-ingest"]).unwrap_err();
+        assert!(
+            err.starts_with("--ingest-token must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("short-ingest"), "{err}");
+        let audit = [
+            "--ingest-token",
+            &long,
+            "--audit-listen",
+            "0.0.0.0:7900",
+            "--audit-tls-cert",
+            "cert.pem",
+            "--audit-tls-key",
+            "key.pem",
+        ];
+        let err = check(&[&audit[..], &["--audit-token", "a"]].concat()).unwrap_err();
+        assert!(err.starts_with("--audit-token"), "{err}");
+        assert!(check(&[&audit[..], &["--audit-token", &long]].concat()).is_ok());
+    }
+
+    #[test]
+    fn secrets_given_as_flags_are_named_with_their_variable() {
+        let command = <Args as clap::CommandFactory>::command();
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "tidemark-agent",
+                "--server-url",
+                "https://tm.test",
+                "--cluster",
+                "prod",
+                "--ingest-token",
+                "t",
+                "--hmac-key",
+                "k",
+            ])
+            .unwrap();
+        let named: Vec<_> = super::secrets_on_command_line(&command, &matches)
+            .into_iter()
+            .map(|(flag, env)| format!("--{flag} {env}"))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "--ingest-token TIDEMARK_INGEST_TOKEN",
+                "--hmac-key TIDEMARK_HMAC_KEY"
+            ]
+        );
+    }
 
     use super::Args;
 

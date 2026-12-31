@@ -80,12 +80,24 @@ const readVerbs = ['get', 'list', 'watch'];
  * Resources it can fully write or read are named once, so a wide role
  * doesn't list every verb.
  */
+/** What the agent reports when some namespace couldn't be checked. */
+const unchecked = 'could not check every namespace';
+
 export function describeExtraPermissions(row: SourceRow): string | null {
   const extra = row.extra_permissions ?? [];
   if (extra.length === 0) return null;
   const verbs = new Map<string, string[]>();
+  // Entries such as `read secrets in ledger` or `and 3 more` are already
+  // words, so they are shown as sent.
+  const whole: string[] = [];
   for (const permission of extra) {
-    const [verb = '', resource = ''] = permission.split(' ');
+    if (permission === unchecked) continue;
+    const words = permission.split(' ');
+    if (words.length !== 2) {
+      whole.push(permission);
+      continue;
+    }
+    const [verb = '', resource = ''] = words;
     verbs.set(resource, [...(verbs.get(resource) ?? []), verb]);
   }
   const writes: string[] = [];
@@ -101,6 +113,17 @@ export function describeExtraPermissions(row: SourceRow): string | null {
     writes.length > 0 ? `write ${writes.join(', ')}` : '',
     reads.length > 0 ? `read ${reads.join(', ')}` : '',
     others.join(', '),
+    whole.join(', '),
   ].filter((group) => group !== '');
-  return `Agent can also ${groups.join('; ')}. It only needs to read; remove these from its service account.`;
+  const sentences =
+    groups.length > 0
+      ? [
+          `Agent can also ${groups.join('; ')}.`,
+          'It only needs to read; remove these from its service account.',
+        ]
+      : [];
+  if (extra.includes(unchecked)) {
+    sentences.push("Agent couldn't check its access in every namespace; see its log.");
+  }
+  return sentences.join(' ');
 }

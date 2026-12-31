@@ -31,6 +31,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The agent chart let `helm.namespaces` include `kube-system` or the agent's own namespace, whose Secrets would make a taken agent close to cluster admin, and set no memory limit. It now refuses both namespaces and requests 10m CPU and 32 MiB, with a 256 MiB memory limit. Override `resources` if your cluster needs more.
+- The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`, plus HSTS when the public URL is HTTPS.
+- A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
+- A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
+- Slack showed a URL in a commit message or alert as a link, with a preview. Posts now turn previews off and put text from alerts and changes in code spans.
+- On Postgres, a change whose AWS ARN held a NUL character got its whole batch refused. The NUL is now replaced, as in every other field.
+- One crafted Helm release Secret could take the agent past its 256 MiB memory limit and keep it restarting: 32 MiB of small values took 560 MiB as a tree. Values are now counted while reading, before a tree is built, and the same release peaks at 50 MiB. The first list of release Secrets fetches 16 a page instead of 500.
+- A captured PagerDuty webhook could be sent again at any time. Events that occurred more than 49 hours ago, past PagerDuty's retries, are now accepted and ignored.
+- The read audit log named people by any email their provider sent, verified or not, and a person could appear as `agent:<name>`. People are now named by a verified email, else their username, a name starting with `agent:` is recorded as `user:agent:…`, and each read keeps the person's OIDC subject. `GET /v1/audit` returns it as `subject`.
 - `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
 - A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
 - Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
@@ -42,6 +51,19 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- A Terraform apply's diff keeps the action of a resource whose address contains a word such as "secret", "password" or "token", which used to show as `[redacted]`.
+- The agent reports what a Role grants it in one namespace, as `write deployments in <namespace>` or `read secrets in <namespace>`, leaving out Secret reads in the namespaces in `helm.namespaces`, and says when it couldn't check every namespace. The Sources screen names a namespace only to readers whose teams cover it. The agent's ClusterRole gains list on namespaces for this.
+- The CloudTrail module's queue and dead-letter queue refuse requests made without TLS, and each forward role can be taken only by its own rule in its own account. Run `terraform apply` to update them.
+- Both charts install a NetworkPolicy: the server takes connections only on its own ports and connects out only to DNS and ports 443 and 5432 (`networkPolicy.egressPorts`), and the agent takes none and connects out only to DNS, the Kubernetes API and the server. Set `networkPolicy.enabled=false` to leave it out. Base images are pinned by digest, and yanked crates fail `cargo deny`.
+- A health report dated in the future is stored at the time it arrived, and heartbeats create at most 1,000 clusters.
+- `/healthz` on the intake listener answers only `{"status": "ok"}`, without the version.
+- The server logs every 401 and 403 as a warning, with the listener, method and path, and a bearer token only as the start of its SHA-256, so wrong tokens and failed sign-ins can be alerted on.
+- A session unused for an hour ends, so leaving a group takes effect soon after someone stops using Tidemark. Sessions still last at most 12 hours.
+- The server refuses an OIDC issuer, or a token endpoint, authorization endpoint, key set or userinfo endpoint its discovery names, that uses plain HTTP off loopback.
+- The server's listeners and the agent's audit webhook close a connection whose headers take over 10 seconds, answer 408 after 60 seconds for a whole request, and answer 503 past 256 requests at once (16 on the audit webhook). They speak HTTP/1.1 only. PagerDuty and GitHub webhooks have 32 slots of their own on the intake, so slow bodies whose signatures haven't been checked yet can't keep agents out.
+- A change's action, actor and target fields are cut to 1 KiB, links over 2 KiB are dropped and at most 16 kept, and a diff over 256 KiB is stored as one line saying so. A token in the actor is masked.
+- The server, the agent and `tm` refuse a token or webhook secret you choose that is shorter than 32 bytes, naming the flag. Generate them with `openssl rand -hex 32`, as the install guide does. PagerDuty's signing secret and the OIDC client secret aren't checked.
+- The server, the agent and `tm` warn when a token, secret or database password is given as a flag, where `ps` shows it, and name the environment variable to set instead.
 - The agent refuses an `http://` server URL unless it is its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and no longer follows redirects, so its token can't cross the network in the clear or be sent to another host. An agent set to `http://tidemark.tidemark:7801` must change to `http://tidemark.tidemark.svc:7801` before upgrading.
 - GitLab changes are keyed by project path instead of project ID, and pipeline links read `gitlab-pipeline:<host>/<project path>/<id>` on both GitLab and Terraform changes, so a hook or CI job can't borrow another project's keys or pipelines. A GitLab change keeps a link only when it points to one of its project's own pages. A redelivered hook from before the upgrade is stored once more, and changes stored before it don't join pipelines that arrive after it.
 - The server's chart takes `senders` or `ingestToken.existingSecret`, and needs one of them; the install guide now gives each cluster its own token.

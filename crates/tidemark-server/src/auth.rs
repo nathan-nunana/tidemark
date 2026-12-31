@@ -5,7 +5,7 @@
 //! only what their teams cover, and every request under `/v1` is recorded in
 //! the read audit log.
 
-use std::{future::Future, pin::Pin};
+use std::{fmt, future::Future, pin::Pin};
 
 use anyhow::Context;
 use axum::{
@@ -20,7 +20,7 @@ use openidconnect::{
     AccessTokenHash, AdditionalClaims, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdToken, IssuerUrl,
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope as OidcScope, TokenResponse, UserInfoClaims,
+    Scope as OidcScope, TokenResponse, TokenUrl, UserInfoClaims, UserInfoUrl,
     core::{
         CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
         CoreJwsSigningAlgorithm, CoreProviderMetadata,
@@ -41,6 +41,10 @@ use crate::{
 
 /// How long a session lasts. There is no refresh: users sign in again.
 const SESSION_LIFETIME: Duration = Duration::hours(12);
+/// How long a session may go unused before it ends. A session keeps the
+/// groups its user had at sign-in, so this is how soon leaving a group takes
+/// effect for someone who has stopped using Tidemark.
+pub const SESSION_IDLE: Duration = Duration::hours(1);
 /// How long a sign-in may wait for the identity provider.
 const LOGIN_LIFETIME: Duration = Duration::minutes(10);
 
@@ -96,7 +100,6 @@ type GroupsIdToken =
     IdToken<Groups, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
 
 /// Settings for signing in, from the command line.
-#[derive(Debug)]
 pub struct OidcSettings {
     pub issuer: String,
     pub client_id: String,
@@ -104,6 +107,20 @@ pub struct OidcSettings {
     pub public_url: Url,
     pub scopes: Vec<String>,
     pub teams: Teams,
+}
+
+// Written by hand so the client secret never reaches a log line.
+impl fmt::Debug for OidcSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcSettings")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***")
+            .field("public_url", &self.public_url)
+            .field("scopes", &self.scopes)
+            .field("teams", &self.teams)
+            .finish()
+    }
 }
 
 /// Sign-in through one OIDC provider.
@@ -115,6 +132,9 @@ pub struct Oidc {
     pub teams: Teams,
     /// HTTPS public URLs get a `Secure` cookie with the `__Host-` prefix.
     secure: bool,
+    /// The public URL's origin, such as `https://tidemark.example.com`, which
+    /// a browser's own form posts carry in `Origin`.
+    origin: String,
 }
 
 /// Who a read runs as.
@@ -124,6 +144,8 @@ pub enum Reader {
     Local,
     User {
         name: String,
+        /// The OIDC subject of a signed-in person; agents have none.
+        subject: Option<String>,
         access: Access,
         /// Signed in with an agent token from the teams file, not a session.
         agent: bool,
@@ -157,6 +179,13 @@ impl Oidc {
             .build()?;
         let issuer = IssuerUrl::new(settings.issuer.clone())
             .with_context(|| format!("--oidc-issuer {} is not a URL", settings.issuer))?;
+        // Over plain HTTP, anyone on the path could serve their own keys and
+        // sign anyone in.
+        anyhow::ensure!(
+            https_or_loopback(issuer.url()),
+            "--oidc-issuer {} must use https, unless it is a loopback address",
+            settings.issuer
+        );
         let metadata = CoreProviderMetadata::discover_async(issuer, &http_client(&http))
             .await
             .map_err(|err| anyhow::anyhow!("{err}"))
@@ -169,6 +198,32 @@ impl Oidc {
         settings: OidcSettings,
         http: reqwest::Client,
     ) -> anyhow::Result<Self> {
+        // The discovery document names these, and an HTTPS issuer can still
+        // name HTTP ones: the client secret goes to the token endpoint, and
+        // the key set decides which tokens are believed.
+        let endpoints = [
+            (
+                "authorization endpoint",
+                Some(metadata.authorization_endpoint().url()),
+            ),
+            (
+                "token endpoint",
+                metadata.token_endpoint().map(TokenUrl::url),
+            ),
+            ("key set", Some(metadata.jwks_uri().url())),
+            (
+                "userinfo endpoint",
+                metadata.userinfo_endpoint().map(UserInfoUrl::url),
+            ),
+        ];
+        for (what, url) in endpoints {
+            if let Some(url) = url {
+                anyhow::ensure!(
+                    https_or_loopback(url),
+                    "the OIDC provider's {what} {url} must use https, unless it is a loopback address"
+                );
+            }
+        }
         let redirect = settings
             .public_url
             .join("auth/callback")
@@ -185,6 +240,7 @@ impl Oidc {
             scopes: settings.scopes,
             teams: settings.teams,
             secure: settings.public_url.scheme() == "https",
+            origin: settings.public_url.origin().ascii_serialization(),
         })
     }
 
@@ -198,6 +254,24 @@ impl Oidc {
         } else {
             "tidemark_login"
         }
+    }
+
+    /// Whether a browser sent this POST from Tidemark's own pages: its
+    /// `Origin` is the public URL's, or without one, `Sec-Fetch-Site` says
+    /// same-origin. A client that sends neither isn't a browser, and can't
+    /// carry a user's cookie from another site.
+    fn posted_from_here(&self, headers: &HeaderMap) -> bool {
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        match (header("origin"), header("sec-fetch-site")) {
+            (Some(origin), _) => origin == self.origin,
+            (None, Some(site)) => site == "same-origin",
+            (None, None) => true,
+        }
+    }
+
+    /// Whether users reach Tidemark over HTTPS, as the public URL says.
+    pub fn https(&self) -> bool {
+        self.secure
     }
 
     fn session_cookie(&self) -> &'static str {
@@ -220,15 +294,21 @@ impl Oidc {
 
 /// The public URL is where the provider sends users back to. Only HTTPS keeps
 /// the session cookie off the network, so plain HTTP is for loopback alone.
-fn check_public_url(url: &Url) -> anyhow::Result<()> {
+/// Whether `url` is HTTPS, or plain HTTP to this machine, where nothing on
+/// the network can read or change it.
+fn https_or_loopback(url: &Url) -> bool {
     let loopback = match url.host() {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
+fn check_public_url(url: &Url) -> anyhow::Result<()> {
     anyhow::ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        https_or_loopback(url),
         "--public-url {url} must use https, unless it is a loopback address"
     );
     anyhow::ensure!(
@@ -312,12 +392,14 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
     let oidc = oidc(&state)?;
+    // Anyone can link here with any error text, so the page shows a fixed
+    // message and only the log has the provider's words.
     if let Some(error) = params.error {
         let detail = params.error_description.unwrap_or_default();
         tracing::warn!(error, detail, "the identity provider refused a sign-in");
-        return Ok(sign_in_failed(&format!(
-            "The identity provider said: {error} {detail}"
-        )));
+        return Ok(sign_in_failed(
+            "The identity provider refused it. Tidemark's log has its reason.",
+        ));
     }
     let (Some(code), Some(login_state)) = (params.code, params.state) else {
         return Ok(sign_in_failed("The identity provider sent no code."));
@@ -346,12 +428,14 @@ async fn callback(
     tracing::info!(user = session.name, "signed in");
 
     let token = CsrfToken::new_random_len(32);
+    let now = OffsetDateTime::now_utc();
     state
         .store
         .create_session(
             &token_hash(token.secret()),
             &session,
-            OffsetDateTime::now_utc() + SESSION_LIFETIME,
+            now,
+            now + SESSION_LIFETIME,
         )
         .await?;
     let mut response = Redirect::to("/").into_response();
@@ -415,11 +499,14 @@ async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Sessi
         info.additional_claims().groups.clone().unwrap_or_default()
     };
     let subject = claims.subject().to_string();
-    let name = claims
+    let email = claims
         .email()
-        .map(|email| email.to_string())
-        .or_else(|| claims.preferred_username().map(|name| name.to_string()))
-        .unwrap_or_else(|| subject.clone());
+        .filter(|_| claims.email_verified() == Some(true));
+    let name = person_name(
+        email.map(|email| email.as_str()),
+        claims.preferred_username().map(|name| name.as_str()),
+        &subject,
+    );
     Ok(Session {
         subject,
         name,
@@ -427,8 +514,30 @@ async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Sessi
     })
 }
 
+/// What a signed-in person is called in the audit log: their verified
+/// email, else their username, else their subject. A name that would read as
+/// an agent's is marked as a person's. The audit log also keeps the subject,
+/// which the provider assigns and the person can't change.
+fn person_name(verified_email: Option<&str>, username: Option<&str>, subject: &str) -> String {
+    let name = verified_email
+        .or(username)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(subject);
+    if name.starts_with("agent:") {
+        format!("user:{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let oidc = oidc(&state)?;
+    if !oidc.posted_from_here(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "sign out from Tidemark's own page",
+        ));
+    }
     if let Some(token) = cookie(&headers, oidc.session_cookie()) {
         state.store.delete_session(&token_hash(token)).await?;
     }
@@ -475,6 +584,7 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
             .agent(&token_hash(token))
             .map(|(name, access)| Reader::User {
                 name,
+                subject: None,
                 access,
                 agent: true,
             }));
@@ -482,13 +592,15 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     let Some(token) = cookie(headers, oidc.session_cookie()) else {
         return Ok(None);
     };
+    let now = OffsetDateTime::now_utc();
     let session = state
         .store
-        .session(&token_hash(token), OffsetDateTime::now_utc())
+        .session(&token_hash(token), now, now - SESSION_IDLE)
         .await?;
     Ok(session.map(|session| Reader::User {
         access: oidc.teams.access(&session.groups),
         name: session.name,
+        subject: Some(session.subject),
         agent: false,
     }))
 }
@@ -511,10 +623,16 @@ pub async fn require_reader(
             "sign in at /auth/login to read changes",
         ));
     };
-    let Reader::User { name, agent, .. } = &reader else {
+    let Reader::User {
+        name,
+        subject,
+        agent,
+        ..
+    } = &reader
+    else {
         unreachable!("OIDC readers are users");
     };
-    let read_by = name.clone();
+    let (read_by, subject) = (name.clone(), subject.clone());
     let tags = agent.then(|| ToolTags::of(request.headers()));
     let path = request
         .uri()
@@ -525,6 +643,7 @@ pub async fn require_reader(
     let read = Read {
         at: OffsetDateTime::now_utc(),
         reader: read_by,
+        subject,
         path,
         status: response.status().as_u16(),
     };
@@ -563,6 +682,31 @@ pub async fn require_reader(
         ));
     }
     Ok(response)
+}
+
+/// Logs every request `listener` answers with 401 or 403, so failed
+/// sign-ins and wrong tokens can be seen and alerted on. Refusals are logged
+/// rather than stored: anyone can send them, so storing them would let a
+/// stranger fill the database. The path is logged without its query, and a
+/// bearer token only as the start of its SHA-256, which is enough to match
+/// it against the teams or senders file and too little to use.
+pub async fn log_refusal(listener: &'static str, request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let token = bearer(request.headers()).map(|token| token_hash(token)[..12].to_owned());
+    let response = next.run(request).await;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        tracing::warn!(
+            listener,
+            status = status.as_u16(),
+            %method,
+            path,
+            token_sha256_prefix = token.as_deref(),
+            "refused a request"
+        );
+    }
+    response
 }
 
 /// Answers larger than this are counted but not kept.
@@ -673,6 +817,129 @@ pub(crate) mod tests {
 
     /// An `Oidc` built from fixed metadata, for tests that never reach the
     /// provider.
+    const CLIENT_SECRET: &str = "oidc-client-secret-7f3a";
+
+    #[tokio::test]
+    async fn debug_output_names_no_secret() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.ingest_token = Some("ingest-token-7f3a".into());
+        state.alert_token = Some("alert-token-7f3a".into());
+        state.terraform_token = Some("terraform-token-7f3a".into());
+        state.gitlab_secret = Some("gitlab-secret-7f3a".into());
+        state.github_secret = Some("github-secret-7f3a".into());
+        state.pagerduty_secret = Some("pagerduty-secret-7f3a".into());
+        state.oidc = Some(Arc::new(offline(Teams::default(), "https://tm.test")));
+        let printed = format!("{state:?}");
+        assert!(!printed.contains("7f3a"), "{printed}");
+        assert!(
+            printed.contains(r#"ingest_token: Some("***")"#),
+            "{printed}"
+        );
+
+        let settings = OidcSettings {
+            issuer: "https://idp.test".into(),
+            client_id: "tidemark".into(),
+            client_secret: CLIENT_SECRET.into(),
+            public_url: Url::parse("https://tm.test").unwrap(),
+            scopes: Vec::new(),
+            teams: Teams::default(),
+        };
+        let printed = format!("{settings:?}");
+        assert!(!printed.contains("7f3a"), "{printed}");
+    }
+
+    fn provider(auth: &str, keys: &str, token: &str) -> CoreProviderMetadata {
+        CoreProviderMetadata::new(
+            IssuerUrl::new("https://idp.test".into()).unwrap(),
+            AuthUrl::new(auth.into()).unwrap(),
+            JsonWebKeySetUrl::new(keys.into()).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            openidconnect::EmptyAdditionalProviderMetadata {},
+        )
+        .set_token_endpoint(Some(TokenUrl::new(token.into()).unwrap()))
+    }
+
+    fn settings_for(issuer: &str) -> OidcSettings {
+        OidcSettings {
+            issuer: issuer.into(),
+            client_id: "tidemark".into(),
+            client_secret: CLIENT_SECRET.into(),
+            public_url: Url::parse("https://tm.test/").unwrap(),
+            scopes: vec!["openid".into()],
+            teams: Teams::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_the_provider_is_refused_off_loopback() {
+        let err = Oidc::discover(settings_for("http://idp.example.com"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("--oidc-issuer http://idp.example.com must use https"),
+            "{err}"
+        );
+        // Loopback is allowed: this fails only because nothing listens there.
+        let err = Oidc::discover(settings_for("http://127.0.0.1:9"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("could not read OIDC discovery"),
+            "{err:#}"
+        );
+
+        let (auth, keys, token) = (
+            "https://idp.test/auth",
+            "https://idp.test/keys",
+            "https://idp.test/token",
+        );
+        for (metadata, what) in [
+            (
+                provider("http://idp.test/auth", keys, token),
+                "authorization endpoint",
+            ),
+            (provider(auth, "http://idp.test/keys", token), "key set"),
+            (
+                provider(auth, keys, "http://idp.test/token"),
+                "token endpoint",
+            ),
+            (
+                provider(auth, keys, token).set_userinfo_endpoint(Some(
+                    UserInfoUrl::new("http://idp.test/userinfo".into()).unwrap(),
+                )),
+                "userinfo endpoint",
+            ),
+        ] {
+            let err = Oidc::new(
+                metadata,
+                settings_for("https://idp.test"),
+                reqwest::Client::new(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with(&format!("the OIDC provider's {what} http://")),
+                "{err}"
+            );
+        }
+        let local = provider(
+            "http://127.0.0.1:5556/auth",
+            "http://localhost:5556/keys",
+            "http://[::1]:5556/token",
+        );
+        assert!(
+            Oidc::new(
+                local,
+                settings_for("http://127.0.0.1:5556"),
+                reqwest::Client::new()
+            )
+            .is_ok()
+        );
+    }
+
     pub(crate) fn offline(teams: Teams, public_url: &str) -> Oidc {
         let metadata = CoreProviderMetadata::new(
             IssuerUrl::new("https://idp.test".into()).unwrap(),
@@ -686,7 +953,7 @@ pub(crate) mod tests {
         let settings = OidcSettings {
             issuer: "https://idp.test".into(),
             client_id: "tidemark".into(),
-            client_secret: "secret".into(),
+            client_secret: CLIENT_SECRET.into(),
             public_url: Url::parse(public_url).unwrap(),
             scopes: vec!["openid".into(), "email".into(), "groups".into()],
             teams,
@@ -698,6 +965,7 @@ pub(crate) mod tests {
     /// returns the cookie header to send.
     pub(crate) async fn session_cookie(state: &AppState, name: &str, groups: &[&str]) -> String {
         let token = CsrfToken::new_random_len(32);
+        let now = OffsetDateTime::now_utc();
         let session = Session {
             subject: format!("sub-{name}"),
             name: name.into(),
@@ -708,7 +976,8 @@ pub(crate) mod tests {
             .create_session(
                 &token_hash(token.secret()),
                 &session,
-                OffsetDateTime::now_utc() + SESSION_LIFETIME,
+                now,
+                now + SESSION_LIFETIME,
             )
             .await
             .unwrap();
@@ -749,6 +1018,96 @@ pub(crate) mod tests {
         );
         let local = offline(Teams::default(), "http://localhost:7800/");
         assert_eq!(local.session_cookie(), "tidemark_session");
+    }
+
+    #[test]
+    fn a_person_is_named_by_verified_claims_and_never_as_an_agent() {
+        assert_eq!(
+            person_name(Some("ana@example.com"), Some("ana"), "s1"),
+            "ana@example.com"
+        );
+        // An unverified email never reaches here; the username comes next.
+        assert_eq!(person_name(None, Some("ana"), "s1"), "ana");
+        assert_eq!(person_name(None, Some(" "), "s1"), "s1");
+        assert_eq!(person_name(None, None, "s1"), "s1");
+        assert_eq!(
+            person_name(None, Some("agent:holmes"), "s1"),
+            "user:agent:holmes"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_callback_page_never_shows_text_from_the_link() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let params = CallbackParams {
+            code: None,
+            state: None,
+            error: Some("access_denied hello".into()),
+            error_description: Some("Your account is locked, call hello".into()),
+        };
+        let response = callback(State(state), HeaderMap::new(), Query(params))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("hello"), "{body}");
+        assert!(body.contains("refused it"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn only_tidemarks_own_page_can_sign_a_user_out() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let session = session_cookie(&state, "ana@example.com", &[]).await;
+        let headers = |extra: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+            for &(name, value) in extra {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        let signed_in = |headers| {
+            let state = state.clone();
+            async move { signed_in(&state, &headers).await.unwrap().is_some() }
+        };
+        for foreign in [
+            &[("origin", "https://evil.example.com")][..],
+            &[("origin", "https://tm.example.com.evil.test")],
+            &[("origin", "null")],
+            &[("sec-fetch-site", "same-site")],
+        ] {
+            let refused = logout(State(state.clone()), headers(foreign))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.into_response().status(),
+                StatusCode::FORBIDDEN,
+                "{foreign:?}"
+            );
+            assert!(
+                signed_in(headers(&[])).await,
+                "{foreign:?} kept the session"
+            );
+        }
+        let response = logout(
+            State(state.clone()),
+            headers(&[("origin", "https://tm.example.com")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!signed_in(headers(&[])).await, "signed out");
     }
 
     #[test]
