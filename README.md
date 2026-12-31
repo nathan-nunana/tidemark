@@ -4,7 +4,7 @@
 
 Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD, Flux and Helm changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
 
-Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and [docs/install.md](docs/install.md) installs it on EKS.
+Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and the docs in [`docs/guide`](docs/guide/introduction.md) cover trying it, installing it and connecting each source. Start with the [Quickstart](docs/guide/quickstart.md).
 
 "Tidemark" is a working name.
 
@@ -19,13 +19,14 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
 | `scripts` | The kind integration test and the Helm install test |
-| `docs` | Design doc and logo |
+| `docs/guide` | The user docs, built with mdBook by `just docs` |
+| `docs` | Design doc, roadmap, security review and logo |
 
 The other collectors will get their own crates when work on them starts.
 
 ## Development
 
-You need Rust 1.98 (`rust-toolchain.toml` installs it through rustup), Node 24, pnpm 10, [just](https://github.com/casey/just) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+You need Rust 1.98 (`rust-toolchain.toml` installs it through rustup), Node 24, pnpm 10, [just](https://github.com/casey/just), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), [mdBook](https://rust-lang.github.io/mdBook/) 0.5 (`cargo install mdbook --locked`) and Python 3.
 
 ```bash
 just server   # API and UI on 127.0.0.1:7800
@@ -35,6 +36,7 @@ just build    # release binary at target/release/tidemark, with the UI embedded
 just kind-test  # the agent against a throwaway kind cluster; needs kind and docker
 just test-postgres  # the server's tests against Postgres 17 in docker
 just ranking-cases  # rank the past incidents in the test suite; see docs/ranking-cases.md
+just docs     # build the user docs into target/book and check their links
 ```
 
 To see Tidemark with data before any source is connected, start it with the built-in demo incident, a 30-minute checkout outage that ends when the server starts:
@@ -58,7 +60,7 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
-| `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
+| `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up or `--demo` is on |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
 | `--senders-file` | `TIDEMARK_SENDERS_FILE` | None. The SHA-256 of each cluster's agent token, each CI job's Terraform token and each GitLab hook's secret, with the cluster, AWS accounts or GitLab paths each may write for. See [deploy/senders.example.yaml](deploy/senders.example.yaml) |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. One token that writes for any cluster and source; prefer `--senders-file`. Without either, `POST /v1/events` answers 503 |
@@ -76,7 +78,7 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
 | `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map and used by ranking, and the workloads and AWS resources without a label or tag that belong to each. See `deploy/services.example.yaml`. Read at startup |
 | `--ranking-file` | `TIDEMARK_RANKING_FILE` | None, which means the defaults in `deploy/ranking.example.yaml`: the ranking rules' weights, the window before an alert, and which actors are automation. Read at startup |
-| `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` |
+| `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` or `--intake-listen`, so nothing can write to it, and may listen on any address, as in a container |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
 
@@ -117,7 +119,7 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
 ```
 
-Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidemark port-forward statefulset/tidemark 7800` and open http://localhost:7800. Set `oidc.*` in the server chart to serve it to your team. [docs/install.md](docs/install.md) walks through a full EKS install with the audit log, CloudTrail, sign-in and GitLab. `just helm-test` installs both charts in a kind cluster with images built from this checkout.
+Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidemark port-forward statefulset/tidemark 7800` and open http://localhost:7800. Set `oidc.*` in the server chart to serve it to your team. [Install on EKS](docs/guide/install/eks.md) walks through a full install with the audit log and sign-in, and the pages beside it connect each source. `just helm-test` installs both charts in a kind cluster with images built from this checkout.
 
 ## Kubernetes agent
 
