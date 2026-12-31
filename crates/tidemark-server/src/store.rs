@@ -26,6 +26,15 @@ const MAX_REVISIONS: usize = 8;
 /// Longest `raw_ref`, service or revision. They're indexed, and Postgres
 /// refuses an index entry over about 2.7 KB.
 const MAX_KEY_BYTES: usize = 1024;
+/// Longest action, actor or target field; longer ones are cut.
+const MAX_NAME_BYTES: usize = 1024;
+/// Most links a change keeps, and the longest one. Longer links are
+/// dropped, since a cut URL leads somewhere else.
+const MAX_LINKS: usize = 16;
+const MAX_LINK_BYTES: usize = 2048;
+/// Largest diff kept, as JSON. A larger one says only that it was too large,
+/// as the agent does for Helm values.
+const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 /// An agent that hasn't sent a heartbeat for this long counts as offline, so
 /// changes in that time may be missing. Agents send one every 30 seconds.
@@ -1362,7 +1371,9 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
 /// Makes a change storable in both databases without dropping it, so a
 /// value someone chose can't keep their change out of the record: NUL
 /// characters, which Postgres can't store, become U+FFFD, a revision too
-/// long to index is dropped, and a service name too long to index is cut.
+/// long to index is dropped, a service, action, actor or target field too
+/// long is cut, links past the limits are dropped, and a diff too large is
+/// replaced by one saying so.
 fn normalise(change: &mut IncomingChange) {
     let target = &mut change.target;
     let text = [
@@ -1385,12 +1396,41 @@ fn normalise(change: &mut IncomingChange) {
     text.for_each(without_nul);
     change.revisions.retain(|r| r.len() <= MAX_KEY_BYTES);
     if let Some(service) = &mut change.service {
-        let mut end = service.len().min(MAX_KEY_BYTES);
-        while !service.is_char_boundary(end) {
-            end -= 1;
-        }
-        service.truncate(end);
+        cut(service, MAX_KEY_BYTES);
     }
+    let target = &mut change.target;
+    [&mut change.action, &mut change.actor]
+        .into_iter()
+        .chain(&mut target.cluster)
+        .chain(&mut target.namespace)
+        .chain(&mut target.resource_type)
+        .chain(&mut target.name)
+        .chain(&mut target.aws_account)
+        .chain(&mut target.region)
+        .chain(&mut target.arn)
+        .for_each(|text| cut(text, MAX_NAME_BYTES));
+    change.links.retain(|link| link.len() <= MAX_LINK_BYTES);
+    change.links.truncate(MAX_LINKS);
+    if change
+        .diff
+        .as_ref()
+        .is_some_and(|diff| diff.to_string().len() > MAX_DIFF_BYTES)
+    {
+        change.diff = Some(serde_json::json!([{
+            "op": "replace",
+            "path": "/diff",
+            "value": format!("over {} KiB, not kept", MAX_DIFF_BYTES / 1024),
+        }]));
+    }
+}
+
+/// Cuts `text` to at most `max` bytes, at a character boundary.
+fn cut(text: &mut String, max: usize) {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
 /// Replaces NUL characters, which Postgres can't store in text, with U+FFFD.
@@ -1699,6 +1739,37 @@ pub(crate) mod tests {
             "revisions": revision.into_iter().collect::<Vec<_>>(),
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_fields_are_cut_or_dropped_never_the_change() {
+        let store = memory_store().await;
+        let mut change = incoming(Source::Kubernetes, "k8s:big", None);
+        change.actor = "é".repeat(MAX_NAME_BYTES);
+        change.target.name = Some("n".repeat(MAX_NAME_BYTES + 1));
+        change.links = (0..20).map(|i| format!("https://ci.test/{i}")).collect();
+        change
+            .links
+            .insert(0, format!("https://ci.test/{}", "x".repeat(MAX_LINK_BYTES)));
+        change.diff = Some(serde_json::json!([{
+            "op": "replace", "path": "/data/blob", "value": "v".repeat(MAX_DIFF_BYTES),
+        }]));
+        store
+            .ingest(vec![change], datetime!(2026-12-30 02:15 UTC))
+            .await
+            .unwrap();
+        let stored = stored_by_ref(&store, "k8s:big").await;
+        // Cut at a character boundary, so never past the limit.
+        assert_eq!(stored.actor.len(), MAX_NAME_BYTES);
+        assert_eq!(stored.target.name.map(|n| n.len()), Some(MAX_NAME_BYTES));
+        assert_eq!(stored.links.len(), MAX_LINKS);
+        assert_eq!(stored.links[0], "https://ci.test/0");
+        assert_eq!(
+            stored.diff,
+            Some(serde_json::json!([
+                {"op": "replace", "path": "/diff", "value": "over 256 KiB, not kept"}
+            ]))
+        );
     }
 
     #[tokio::test]

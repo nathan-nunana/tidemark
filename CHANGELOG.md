@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- A change's action, actor and target fields are cut to 1 KiB, links over 2 KiB are dropped and at most 16 kept, and a diff over 256 KiB is stored as one line saying so. A token in the actor is masked.
 - The server, the agent and `tm` refuse a token or webhook secret you choose that is shorter than 32 bytes, naming the flag. Generate them with `openssl rand -hex 32`, as the install guide does. PagerDuty's signing secret and the OIDC client secret aren't checked.
 - The server, the agent and `tm` warn when a token, secret or database password is given as a flag, where `ps` shows it, and name the environment variable to set instead.
 - The agent refuses an `http://` server URL unless it is its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and no longer follows redirects, so its token can't cross the network in the clear or be sent to another host. An agent set to `http://tidemark.tidemark:7801` must change to `http://tidemark.tidemark.svc:7801` before upgrading.

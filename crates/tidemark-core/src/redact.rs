@@ -171,9 +171,9 @@ impl Redactor {
         }
     }
 
-    /// Masks credentials in a change's free-text fields and diff.
-    ///
-    /// `actor` is left alone: it names who made the change.
+    /// Masks credentials in a change's free-text fields and diff, and in its
+    /// names, the actor included, with the rules that leave ordinary names
+    /// alone.
     pub fn redact(&self, change: &mut IncomingChange) -> Result<(), CredentialInField> {
         self.check_identity("raw_ref", &change.raw_ref)?;
         for revision in &change.revisions {
@@ -182,6 +182,9 @@ impl Redactor {
         self.redact_in_place(&mut change.summary);
         self.redact_in_place(&mut change.action);
         let target = &mut change.target;
+        if let Cow::Owned(owned) = self.redact_identifier(&change.actor) {
+            change.actor = owned;
+        }
         for field in [
             &mut change.service,
             &mut target.cluster,
@@ -410,6 +413,26 @@ mod tests {
             change.links,
             ["https://ci.example.com/run?token=[redacted]&page=2"]
         );
+    }
+
+    #[test]
+    fn redacts_a_credential_in_the_actor_and_leaves_names_alone() {
+        let mut change = change_with(&Value::Null, &[]);
+        change.actor = "deploy glpat-abcdefghij0123456789".into();
+        Redactor::builtin().redact(&mut change).unwrap();
+        assert_eq!(change.actor, "deploy [redacted]");
+        for actor in [
+            "unknown",
+            "alice@example.com",
+            "system:serviceaccount:argocd:argocd-application-controller",
+            "arn:aws:iam::123456789012:user/alice",
+            "argocd",
+        ] {
+            let mut change = change_with(&Value::Null, &[]);
+            change.actor = actor.into();
+            Redactor::builtin().redact(&mut change).unwrap();
+            assert_eq!(change.actor, actor);
+        }
     }
 
     #[test]
