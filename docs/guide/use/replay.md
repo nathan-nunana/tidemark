@@ -1,6 +1,6 @@
 # Replay
 
-Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs 30 minutes of the incident in 30 seconds. With `--demo` it opens at the start of the sample incident; otherwise it opens at the present, so drag back to see what led up to it.
+Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs 30 minutes of the incident in 30 seconds. It opens where the latest alert fired, with the banner naming its most likely cause; with no alert it opens at the present, or at the start of the sample incident with `--demo`. **Play from start** replays from the beginning of the window.
 
 ## Colours
 

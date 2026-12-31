@@ -192,17 +192,35 @@ function Replayer({
 }) {
   const begin = ms(replay.start);
   const end = ms(replay.end);
+  const within = (at: number) => Math.min(end, Math.max(begin, at));
   const startNode = start?.change ? nodeFor(replay, start.change) : undefined;
-  // The demo starts before the incident; real changes start at the present.
-  const [t, setT] = useState(() =>
-    start ? Math.min(end, Math.max(begin, ms(start.at))) : health ? begin : end,
+  const latestAlert = replay.alerts
+    .filter((a) => ms(a.fired_at) <= end)
+    .reduce<Alert | undefined>(
+      (latest, a) => (latest && ms(latest.fired_at) > ms(a.fired_at) ? latest : a),
+      undefined,
+    );
+  // Someone opening Replay was most likely paged, so it opens where the
+  // latest alert fired, with its most likely cause. Without an alert, the
+  // demo starts before the incident and real changes at the present.
+  const [opening] = useState(() =>
+    start
+      ? within(ms(start.at))
+      : latestAlert
+        ? within(ms(latestAlert.fired_at))
+        : health
+          ? begin
+          : end,
   );
+  const [t, setT] = useState(opening);
   const [playing, setPlaying] = useState(false);
+  /** Still at the moment Replay opened on, so Play starts from the beginning. */
+  const [untouched, setUntouched] = useState(!start && opening !== begin);
   const [selected, setSelected] = useState(
     () =>
       startNode?.id ??
       replay.services.find((s) => s.id === start?.node)?.id ??
-      replay.alerts[0]?.service ??
+      latestAlert?.service ??
       replay.services[0]?.id ??
       '',
   );
@@ -225,9 +243,10 @@ function Replayer({
   const causes = useCauses(incident?.id);
   const ranked = causes.state === 'loaded' ? causes.causes.slice(0, 3) : [];
 
-  // When an alert starts firing, open its most likely cause, once.
+  // When an alert starts firing, open its most likely cause, once. That
+  // includes the alert Replay opens on, unless a link chose what to show.
   const firingKey = firing ? firing.fired_at + firing.service : undefined;
-  const [opened, setOpened] = useState(firingKey);
+  const [opened, setOpened] = useState(start ? firingKey : undefined);
   const top = ranked[0]?.changes.at(-1);
   const topNode = top ? nodeFor(replay, top) : undefined;
   if (firingKey !== undefined && firingKey !== opened && top && topNode) {
@@ -238,6 +257,7 @@ function Replayer({
 
   const jump = (at: number, node?: string, change?: string) => {
     setPlaying(false);
+    setUntouched(false);
     setT(at);
     if (node !== undefined) setSelected(node);
     setFocus(change);
@@ -245,6 +265,7 @@ function Replayer({
   const pick = (node: string, change?: string) => {
     // Picking by hand wins over opening the most likely cause.
     setOpened(firingKey);
+    setUntouched(false);
     setSelected(node);
     setFocus(change);
   };
@@ -258,13 +279,14 @@ function Replayer({
         t={t}
         health={health}
         changes={changes}
+        cause={firing ? ranked[0] : undefined}
         link={`?${new URLSearchParams({
           screen: 'replay',
           t: new Date(t).toISOString(),
           node: selected,
         }).toString()}`}
       />
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_360px] gap-2.5 max-md:flex-none max-md:grid-cols-1">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_360px] gap-2.5 max-md:flex-none max-md:grid-cols-1 xl:grid-cols-[minmax(0,1fr)_400px]">
         <ServiceMap
           replay={replay}
           changes={changes}
@@ -275,7 +297,13 @@ function Replayer({
             pick(id);
           }}
         />
-        <div className="flex min-h-0 min-w-0 flex-col gap-2.5">
+        <div
+          className={`flex min-h-0 min-w-0 flex-col gap-2.5 md:grid ${
+            incident
+              ? 'md:grid-rows-[auto_minmax(0,auto)_minmax(6rem,1fr)]'
+              : 'md:grid-rows-[minmax(0,1fr)]'
+          }`}
+        >
           {incident && (
             <LikelyCauses
               replay={replay}
@@ -304,14 +332,17 @@ function Replayer({
         gaps={gaps}
         t={t}
         ranked={ranked}
+        firing={firing !== undefined}
         focus={focus}
         running={running}
+        fromStart={untouched && !running}
         onPlay={() => {
           if (running) {
             setPlaying(false);
             return;
           }
-          if (t >= end) setT(begin);
+          if (t >= end || untouched) setT(begin);
+          setUntouched(false);
           setPlaying(true);
         }}
         onJump={jump}
@@ -328,12 +359,15 @@ function Banner({
   t,
   health,
   changes,
+  cause,
   link,
 }: {
   replay: Replay;
   t: number;
   health: boolean;
   changes: Change[];
+  /** The firing alert's most likely cause, once ranked. */
+  cause: Cause | undefined;
   /** The query string that opens this moment. */
   link: string;
 }) {
@@ -347,6 +381,16 @@ function Banner({
 
   let title: ReactNode;
   let detail: string;
+  let answer: ReactNode;
+  const likely = cause?.changes.at(-1);
+  if (alert && likely) {
+    const who = likely.actor === 'unknown' ? 'who is unknown' : `by ${shortActor(likely.actor)}`;
+    answer = (
+      <span title={likely.actor}>
+        Most likely: {likely.summary}, at {formatClock(likely.occurred_at)}, {who}
+      </span>
+    );
+  }
   if (alert) {
     title = <span className="text-failing">{alert.title}</span>;
     detail = `Alert fired at ${formatClock(alert.fired_at)}`;
@@ -388,6 +432,7 @@ function Banner({
         <h2 aria-live="polite" className="text-title m-0 leading-tight font-semibold">
           {title}
         </h2>
+        {answer && <p className="m-0 mt-0.5 leading-snug font-semibold">{answer}</p>}
         <div className="text-t2">{detail}</div>
       </div>
       <button
@@ -635,6 +680,7 @@ function LikelyCauses({
   onPick: (node: string, change: string) => void;
 }) {
   let body: ReactNode;
+  let why: ReactNode;
   if (incident.id === undefined) {
     body = <p className="text-t3 m-0">This alert wasn't stored, so its causes can't be ranked.</p>;
   } else if (causes.state === 'loading') {
@@ -644,54 +690,46 @@ function LikelyCauses({
   } else if (causes.causes.length === 0) {
     body = <p className="text-t3 m-0">No changes you can see came before the alert.</p>;
   } else {
+    const shown = causes.causes.slice(0, 3);
+    // Reasons show for the cause picked, or the first when none is.
+    const pickedIndex = shown.findIndex((c) => c.changes.at(-1)?.id === focus);
+    const openIndex = Math.max(0, pickedIndex);
+    const open = shown[openIndex];
     body = (
-      <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
-        {causes.causes.slice(0, 3).map((cause, index) => {
+      <ol className="m-0 flex list-none flex-col gap-1 p-0">
+        {shown.map((cause, index) => {
           const last = cause.changes.at(-1);
           const node = last ? nodeFor(replay, last) : undefined;
           const actor = last?.actor ?? 'unknown';
-          // Reasons show for the cause picked, or the first when none is.
-          const picked = causes.causes.some((c) => c.changes.some((e) => e.id === focus));
-          const open = picked ? last !== undefined && focus === last.id : index === 0;
           return (
             <li key={cause.change_set_id}>
               <button
                 type="button"
                 disabled={!node}
-                aria-pressed={last !== undefined && focus === last.id}
+                aria-pressed={index === openIndex}
                 onClick={() => {
                   if (node && last) onPick(node.id, last.id);
                 }}
-                className="bg-surface enabled:hover:bg-hover aria-pressed:ring-accent flex w-full gap-2.5 rounded-[11px] px-3 py-2 text-left aria-pressed:ring-2"
+                className="bg-surface enabled:hover:bg-hover aria-pressed:ring-accent flex w-full gap-2.5 rounded-[11px] px-3 py-1.5 text-left aria-pressed:ring-2"
               >
                 <span className="text-accent font-semibold tabular-nums">{index + 1}</span>
-                <span className="flex min-w-0 flex-col gap-1">
-                  <span className="leading-tight font-semibold break-words">{last?.summary}</span>
-                  {last && (
-                    <span className="text-secondary text-t2 tabular-nums" title={actor}>
-                      {sourceLabels[last.source]} · {formatClock(last.occurred_at)} ·{' '}
-                      {actor === 'unknown' ? 'who is unknown' : shortActor(actor)} · {cause.score}{' '}
-                      points
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span
+                    className={`${index === openIndex ? 'line-clamp-2' : 'truncate'} leading-tight font-semibold`}
+                    title={last?.summary}
+                  >
+                    {last?.summary}
+                  </span>
+                  {last && index === openIndex && (
+                    <span className="text-secondary text-t2 truncate tabular-nums" title={actor}>
+                      {formatClock(last.occurred_at)} ·{' '}
+                      {actor === 'unknown' ? 'who is unknown' : shortActor(actor)} ·{' '}
+                      {sourceLabels[last.source]}
                     </span>
                   )}
-                  {open && (
-                    <span className="text-secondary text-t2 flex flex-col leading-snug">
-                      {cause.reasons.map((reason) => (
-                        <span key={reason.rule}>
-                          <span className="text-t3 inline-block w-8 tabular-nums">
-                            {reason.points > 0 ? '+' : ''}
-                            {reason.points}
-                          </span>
-                          {reason.text}
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                  {open && cause.late && (
-                    <span className="text-secondary text-t3">
-                      Arrived after the alert fired, so a ranking at the time would have missed it
-                    </span>
-                  )}
+                </span>
+                <span className="text-secondary text-t2 shrink-0 tabular-nums">
+                  {cause.score} pts
                 </span>
               </button>
             </li>
@@ -699,22 +737,46 @@ function LikelyCauses({
         })}
       </ol>
     );
+    why = open && (
+      <div className="text-secondary text-t2 min-h-0 overflow-auto leading-snug">
+        <p className="text-t1 m-0 mb-1 font-semibold">
+          Why cause {openIndex + 1} scored {open.score} points
+        </p>
+        {open.reasons.map((reason) => (
+          <div key={reason.rule} className="flex gap-1">
+            <span className="text-t3 w-8 shrink-0 tabular-nums">
+              {reason.points > 0 ? '+' : ''}
+              {reason.points}
+            </span>
+            <span className="min-w-0 break-words">{reason.text}</span>
+          </div>
+        ))}
+        {open.late && (
+          <p className="text-t3 m-0 mt-1">
+            Arrived after the alert fired, so a ranking at the time would have missed it
+          </p>
+        )}
+      </div>
+    );
   }
   return (
     <section
       aria-label="Likely causes"
-      className="bg-panel flex min-h-0 shrink-0 md:max-h-[45%] flex-col gap-2 overflow-auto rounded-2xl px-4 py-3.5"
+      className="bg-panel flex min-h-0 flex-col gap-2 rounded-2xl px-4 py-3.5 md:row-span-2 md:grid md:grid-rows-subgrid"
     >
-      <div>
-        <h3 className="text-title m-0 leading-tight font-semibold">Likely causes</h3>
-        <div className="text-secondary text-t3">
-          Of “{incident.title}”, fired at {formatClock(incident.fired_at)}
-          {incident.resolved_at === undefined
-            ? ''
-            : `, resolved at ${formatClock(incident.resolved_at)}`}
+      <div className="flex min-w-0 flex-col gap-2">
+        <div>
+          <h3 className="text-title m-0 leading-tight font-semibold">Likely causes</h3>
+          <div className="text-secondary text-t3">
+            Of “{incident.title}”, fired at {formatClock(incident.fired_at)}
+            {incident.resolved_at === undefined
+              ? ''
+              : `, resolved at ${formatClock(incident.resolved_at)}`}
+          </div>
         </div>
+        {body}
       </div>
-      {body}
+      {why}
     </section>
   );
 }
@@ -877,8 +939,10 @@ function TimeSlider({
   gaps,
   t,
   ranked,
+  firing,
   focus,
   running,
+  fromStart,
   onPlay,
   onJump,
 }: {
@@ -888,8 +952,12 @@ function TimeSlider({
   t: number;
   /** The likely causes of the latest alert, best first. */
   ranked: Cause[];
+  /** Whether an alert is firing at `t`. */
+  firing: boolean;
   focus: string | undefined;
   running: boolean;
+  /** Play starts from the beginning rather than from `t`. */
+  fromStart: boolean;
   onPlay: () => void;
   onJump: (at: number, node?: string, change?: string) => void;
 }) {
@@ -900,6 +968,9 @@ function TimeSlider({
   const pct = (at: number) => `${String(share(at) * 100)}%`;
   const sets = groupChangeSets(changes);
   const latest = sets.find((s) => ms(s.startedAt) <= t);
+  // While an alert fires, the newest change is often not the cause, so the
+  // line by the clock names the most likely one instead.
+  const topCause = firing ? ranked[0]?.changes.at(-1) : undefined;
   const lanes = replay.services.filter((s) => replay.health.some((h) => h.service === s.id));
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
@@ -944,13 +1015,17 @@ function TimeSlider({
           >
             <path d={running ? 'M5 3h5v18H5zM14 3h5v18h-5z' : 'M6 3l15 9-15 9z'} />
           </svg>
-          {running ? 'Pause' : 'Play'}
+          {running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
         </button>
         <div className="text-heading min-w-12 leading-none font-semibold tabular-nums">
           {clock(t)}
         </div>
         <div className="text-t2 min-w-0 flex-[1_1_200px] truncate">
-          {latest ? `Latest change: ${latest.title}` : 'No changes yet.'}
+          {topCause
+            ? `Top cause: ${topCause.summary}, at ${formatClock(topCause.occurred_at)}`
+            : latest
+              ? `Latest change: ${latest.title}`
+              : 'No changes yet.'}
         </div>
         <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>

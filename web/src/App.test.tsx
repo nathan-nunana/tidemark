@@ -356,13 +356,24 @@ describe('Replay screen', () => {
     );
   }
 
-  it('draws the service map at the start of the incident', async () => {
+  it('opens where the latest alert fired', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);
     expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
+      'Port 5432 closed',
+    );
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
+  });
+
+  it('plays from the start of the incident when opened at the alert', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Play from start' }));
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
       'Port 5432 open',
     );
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('All services are healthy');
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
   });
 
   it('shows failing services and the alert when the slider moves into the outage', async () => {
@@ -379,7 +390,8 @@ describe('Replay screen', () => {
   it('jumps to a change from its marker and shows its diff', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);
-    fireEvent.click(await screen.findByRole('button', { name: /RevokeSecurityGroupIngress/ }));
+    const slider = await screen.findByRole('region', { name: 'Time slider' });
+    fireEvent.click(within(slider).getByRole('button', { name: /RevokeSecurityGroupIngress/ }));
     expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -460,8 +472,16 @@ describe('Replay screen', () => {
     expect(screen.getByRole('button', { name: /^orders/ })).toHaveTextContent('Named in an alert');
     const causes = screen.getByRole('region', { name: 'Likely causes' });
     const first = await within(causes).findByRole('button', { name: /orders-config/ });
-    expect(first).toHaveTextContent('+50Changed orders, the service that alerted');
-    expect(first).toHaveTextContent('Arrived after the alert fired');
+    expect(first).toHaveAttribute('aria-pressed', 'true');
+    expect(causes).toHaveTextContent('Why cause 1 scored 71 points');
+    expect(causes).toHaveTextContent('+50Changed orders, the service that alerted');
+    expect(causes).toHaveTextContent('Arrived after the alert fired');
+    expect(screen.getByRole('heading', { level: 2 }).nextSibling).toHaveTextContent(
+      'Most likely: ConfigMap orders-config: pool 20 → 2',
+    );
+    expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
+      'Top cause: ConfigMap orders-config: pool 20 → 2',
+    );
   });
 
   it('shows a failing workload from the health an agent reported', async () => {
