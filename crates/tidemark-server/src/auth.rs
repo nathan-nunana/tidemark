@@ -684,6 +684,31 @@ pub async fn require_reader(
     Ok(response)
 }
 
+/// Logs every request `listener` answers with 401 or 403, so failed
+/// sign-ins and wrong tokens can be seen and alerted on. Refusals are logged
+/// rather than stored: anyone can send them, so storing them would let a
+/// stranger fill the database. The path is logged without its query, and a
+/// bearer token only as the start of its SHA-256, which is enough to match
+/// it against the teams or senders file and too little to use.
+pub async fn log_refusal(listener: &'static str, request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let token = bearer(request.headers()).map(|token| token_hash(token)[..12].to_owned());
+    let response = next.run(request).await;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        tracing::warn!(
+            listener,
+            status = status.as_u16(),
+            %method,
+            path,
+            token_sha256_prefix = token.as_deref(),
+            "refused a request"
+        );
+    }
+    response
+}
+
 /// Answers larger than this are counted but not kept.
 pub const ANSWER_LIMIT: usize = 128 * 1024;
 

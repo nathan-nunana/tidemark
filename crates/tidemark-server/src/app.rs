@@ -114,6 +114,9 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::routes())
         .fallback(get(ui::serve));
     limits::bounded(routes, limits::MAX_IN_FLIGHT, limits::REQUEST_TIMEOUT)
+        .layer(middleware::from_fn(|request, next| {
+            auth::log_refusal("read", request, next)
+        }))
         .layer(middleware::map_response_with_state(
             state.clone(),
             security_headers,
@@ -172,6 +175,9 @@ pub fn intake_router(state: AppState) -> Router {
             limits::MAX_SIGNED_IN_FLIGHT,
             limits::REQUEST_TIMEOUT,
         ))
+        .layer(middleware::from_fn(|request, next| {
+            auth::log_refusal("intake", request, next)
+        }))
         .with_state(state)
 }
 
@@ -192,6 +198,79 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    /// Log lines written while `run` runs, as JSON.
+    async fn logged<F: Future<Output = ()>>(run: F) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run.await;
+        String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refusals_are_logged_without_the_token() {
+        let token = "intake-test-token-0123456789abcdef".to_string();
+        let mut state = AppState::new(crate::store::tests::memory_store().await, Some(token));
+        state.oidc = Some(Arc::new(crate::auth::tests::offline(
+            crate::teams::Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let wrong = "wrong-token-that-must-not-be-logged-0123";
+        let send = |router: Router, method: &str, path: &str| {
+            router.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {wrong}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let logs = logged(async {
+            let intake = intake_router(state.clone());
+            let refused = send(intake.clone(), "POST", "/v1/events").await.unwrap();
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+            let healthy = send(intake, "GET", "/healthz").await.unwrap();
+            assert_eq!(healthy.status(), StatusCode::OK);
+            let read = send(router(state), "GET", "/v1/changes?actor=ana")
+                .await
+                .unwrap();
+            assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+        })
+        .await;
+
+        let refusals: Vec<serde_json::Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["fields"]["message"] == "refused a request")
+            .map(|line| line["fields"].clone())
+            .collect();
+        let prefix = &crate::auth::token_hash(wrong)[..12];
+        assert_eq!(refusals.len(), 2, "{logs}");
+        assert_eq!(refusals[0]["listener"], "intake");
+        assert_eq!(refusals[0]["path"], "/v1/events");
+        assert_eq!(refusals[0]["status"], 401);
+        assert_eq!(refusals[0]["token_sha256_prefix"], prefix);
+        assert_eq!(refusals[1]["listener"], "read");
+        assert_eq!(refusals[1]["path"], "/v1/changes", "no query");
+        assert!(!logs.contains(wrong), "the token was logged");
+    }
 
     #[tokio::test]
     async fn slow_signed_webhooks_leave_the_agents_slots_free() {

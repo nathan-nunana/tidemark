@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The server logs every 401 and 403 as a warning, with the listener, method and path, and a bearer token only as the start of its SHA-256, so wrong tokens and failed sign-ins can be alerted on.
 - A session unused for an hour ends, so leaving a group takes effect soon after someone stops using Tidemark. Sessions still last at most 12 hours.
 - The server refuses an OIDC issuer, or a token endpoint, authorization endpoint, key set or userinfo endpoint its discovery names, that uses plain HTTP off loopback.
 - The server's listeners and the agent's audit webhook close a connection whose headers take over 10 seconds, answer 408 after 60 seconds for a whole request, and answer 503 past 256 requests at once (16 on the audit webhook). They speak HTTP/1.1 only. PagerDuty and GitHub webhooks have 32 slots of their own on the intake, so slow bodies whose signatures haven't been checked yet can't keep agents out.
