@@ -30,7 +30,8 @@ struct Args {
     #[arg(long, env = "TIDEMARK_LISTEN", default_value = "127.0.0.1:7800")]
     listen: SocketAddr,
 
-    /// Database to store changes in.
+    /// Database to store changes in: a sqlite: URL, or a postgres: URL such
+    /// as `postgres://tidemark:<password>@db.example.com/tidemark?sslmode=verify-full`.
     #[arg(
         long,
         conflicts_with = "demo",
@@ -209,12 +210,50 @@ struct Args {
     demo: bool,
 }
 
+/// A database URL with its password, if any, masked for logs and errors.
+fn without_password(url: &str) -> String {
+    if url.starts_with("sqlite:") {
+        return url.to_owned();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<database URL hidden>".to_owned();
+    };
+    // A password may hold `/`, `?` or `@` unencoded, and the query may hold
+    // `password=`, so keep only what follows the last `@` and drop the query.
+    let (credentials, host) = match rest.rsplit_once('@') {
+        Some((_, host)) => ("***@", host),
+        None => ("", rest),
+    };
+    let host = host.split_once('?').map_or(host, |(host, _)| host);
+    format!("{scheme}://{credentials}{host}")
+}
+
+/// Whether a Postgres URL checks the server's certificate. Without
+/// `sslmode=verify-full` or `verify-ca`, a database that isn't on loopback can
+/// be impersonated, or reached in plain text.
+fn verifies_tls(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return true;
+    };
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let host = address.rsplit_once('@').map_or(address, |(_, host)| host);
+    let loopback = host.starts_with("[::1]")
+        || matches!(
+            host.split(['/', ':']).next(),
+            Some("localhost" | "127.0.0.1")
+        );
+    loopback
+        || query
+            .split('&')
+            .any(|pair| pair == "sslmode=verify-full" || pair == "sslmode=verify-ca")
+}
+
 // Written by hand so the ingest token never reaches a log line.
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Args")
             .field("listen", &self.listen)
-            .field("database_url", &self.database_url)
+            .field("database_url", &without_password(&self.database_url))
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
             .field("intake_listen", &self.intake_listen)
             .field(
@@ -324,13 +363,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         &args.database_url
     };
-    let store = store::Store::connect(database_url)
-        .await
-        .with_context(|| {
-            format!(
-                "could not open the database at {database_url}; check --database-url or TIDEMARK_DATABASE_URL"
-            )
-        })?;
+    if database_url.starts_with("postgres") && !verifies_tls(database_url) {
+        tracing::warn!(
+            "the Postgres URL doesn't verify the server's certificate; add sslmode=verify-full"
+        );
+    }
+    let store = store::Store::connect(database_url).await.with_context(|| {
+        format!(
+            "could not open the database at {}; check --database-url or TIDEMARK_DATABASE_URL",
+            without_password(database_url)
+        )
+    })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
     state.retention = Arc::new(retention::Retention::new(
         args.retention_days,
@@ -531,6 +574,50 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn database_passwords_stay_out_of_logs() {
+        use super::without_password;
+        for (url, shown) in [
+            (
+                "postgres://tidemark:s3cr%40t@db.example.com:5432/tidemark?sslmode=require",
+                "postgres://***@db.example.com:5432/tidemark",
+            ),
+            (
+                "postgres://tidemark:pa/ss?w@rd@db/tidemark",
+                "postgres://***@db/tidemark",
+            ),
+            (
+                "postgres://db/tidemark?user=tidemark&password=s3cret",
+                "postgres://db/tidemark",
+            ),
+            ("postgres://db/tidemark", "postgres://db/tidemark"),
+            ("tidemark:s3cret", "<database URL hidden>"),
+            (
+                "sqlite://tidemark.db?mode=rwc",
+                "sqlite://tidemark.db?mode=rwc",
+            ),
+        ] {
+            assert_eq!(without_password(url), shown, "{url}");
+        }
+    }
+
+    #[test]
+    fn postgres_urls_off_loopback_must_verify_certificates() {
+        use super::verifies_tls;
+        assert!(verifies_tls(
+            "postgres://u:p@db.example.com/t?sslmode=verify-full"
+        ));
+        assert!(verifies_tls("postgres://u:p@db/t?a=b&sslmode=verify-ca"));
+        assert!(verifies_tls("postgres://u:p@127.0.0.1:5432/t"));
+        assert!(verifies_tls("postgres://u:p@localhost/t"));
+        assert!(verifies_tls("postgres://u:p@[::1]:5432/t"));
+        assert!(!verifies_tls(
+            "postgres://u:p@db.example.com/t?sslmode=require"
+        ));
+        assert!(!verifies_tls("postgres://u:p@db.example.com/t"));
+        assert!(!verifies_tls("postgres://u:p@localhost.evil.com/t"));
+    }
+
     use clap::Parser;
 
     use super::{Args, check_listen};

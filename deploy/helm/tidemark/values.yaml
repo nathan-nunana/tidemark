@@ -19,6 +19,16 @@ persistence:
   size: 10Gi
   storageClass: ""
 
+# Secret holding a postgres:// URL, such as
+# postgres://tidemark:<password>@db.example.com/tidemark?sslmode=verify-full.
+# verify-full checks the database's certificate against public CAs; the server
+# warns at startup when a database off loopback isn't verified.
+# When set, changes are stored there instead of SQLite and no volume is made.
+# Choose at install: Tidemark doesn't copy data between the two.
+postgres:
+  existingSecret: ""
+  key: url
+
 # Without OIDC the UI and read API answer only on the pod's loopback address:
 # reach them with `kubectl port-forward`. With OIDC every read needs a sign-in
 # and the UI is served on the `http` port of the Service.

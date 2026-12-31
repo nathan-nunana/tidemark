@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Postgres as well as SQLite: `--database-url postgres://…` stores changes there, running the same queries. The chart's `postgres.existingSecret` names a Secret holding the URL and drops the server's volume. Logs leave out the URL's credentials, and the server warns when a remote database's certificate isn't verified.
 - `tm changes` lists changes in a window with the API's filters, and `tm causes` prints an alert's likely causes with each rule's points and reason, or lists the last day's alerts. Both print text in UTC, or the API's JSON with `--json`. Without a token, `--server-url` defaults to `http://127.0.0.1:7800`; with one, it must be given.
 - The Ask an agent screen shows admins each question an agent asked through `tm mcp`, the reads it made and what each one answered. The audit log keeps agents' answers up to 128 KiB, and `GET /v1/agent-calls` lists them. `tm` tags its reads with the tool call they serve.
 - `tm mcp`: an MCP server over stdio with read-only tools for AI agents. `list_changes`, `get_change`, `changes_before_alert` and `who_changed` read the REST API with an agent token. The teams file's `agents` names each agent by its token's SHA-256 and the teams it reads as. Agents are never admins, and each call is in the read audit log as `agent:<name>`.

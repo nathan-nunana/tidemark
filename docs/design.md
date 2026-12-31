@@ -113,6 +113,8 @@ flowchart LR
 
 Alerts go straight to ranking, which reads the store and runs again when late events arrive. AWS events wait in a queue that Tidemark reads from, so AWS needs no inbound route to a server behind a VPN. Every consumer, including the web UI, uses the same API.
 
+The store runs the same queries on SQLite and Postgres through sqlx's `Any` driver, and `--database-url` picks one. Each database has its own migrations folder, because their column types differ: Postgres starts from one migration with the whole schema, numbered after the last SQLite one, so later migrations take the same number in both. Writes that group events into change sets take a lock first, `BEGIN IMMEDIATE` on SQLite and a transaction advisory lock on Postgres, so two servers or two requests never split one release into two change sets. Logs and errors print the database URL without its credentials or query. The server warns at startup when a Postgres database off loopback isn't reached with `sslmode=verify-full` or `verify-ca`.
+
 ## Data model
 
 Every source becomes one `ChangeEvent`. Keeping one schema is what makes cross-source timelines and correlation possible.

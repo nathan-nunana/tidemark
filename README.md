@@ -14,7 +14,7 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | --- | --- |
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
 | `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
-| `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
+| `crates/tidemark-server` | The server binary, `tidemark`: SQLite or Postgres change store and the v1 API |
 | `crates/tidemark-cli` | The `tm` binary: `tm changes` and `tm causes` from a terminal, and `tm mcp`, an MCP server that lets AI agents read changes and ranked causes |
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
@@ -33,6 +33,7 @@ just web      # UI with hot reload on localhost:5173, proxying API calls to the 
 just check    # everything CI runs
 just build    # release binary at target/release/tidemark, with the UI embedded
 just kind-test  # the agent against a throwaway kind cluster; needs kind and docker
+just test-postgres  # the server's tests against Postgres 17 in docker
 just ranking-cases  # rank the past incidents in the test suite; see docs/ranking-cases.md
 ```
 
@@ -58,7 +59,7 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | Flag | Environment variable | Default |
 | --- | --- | --- |
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
-| `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
+| `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
 | `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |

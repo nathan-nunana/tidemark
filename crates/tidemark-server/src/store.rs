@@ -1,15 +1,16 @@
-//! Change storage on SQLite. The SQL avoids SQLite-only features so the
-//! schema and statements port to Postgres, apart from `?` placeholders,
-//! which Postgres writes as `$1`.
+//! Change storage on SQLite or Postgres, chosen by the database URL. Every
+//! statement is one text for both: `$1` placeholders, which SQLite also
+//! reads, plain types, and numbers bound as `i64`. Each database has its own
+//! migrations, because their column types differ.
 
-use std::{str::FromStr, time::Duration};
+use std::str::FromStr;
 
 use anyhow::Context;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{
-    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+    Any, AnyPool, Arguments, Encode, Executor, Row, Transaction, Type,
+    any::{AnyArguments, AnyPoolOptions, AnyRow},
 };
 use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
 use time::OffsetDateTime;
@@ -43,7 +44,66 @@ pub struct Gap {
 
 #[derive(Debug, Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pool: AnyPool,
+    postgres: bool,
+}
+
+/// A statement built piece by piece, with `$1` placeholders for both
+/// databases. sqlx's `QueryBuilder` writes `?` for `Any`, which Postgres
+/// doesn't read.
+struct Sql {
+    text: String,
+    args: AnyArguments,
+    count: usize,
+}
+
+impl Sql {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            args: AnyArguments::default(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, text: &str) -> &mut Self {
+        self.text.push_str(text);
+        self
+    }
+
+    fn bind<T>(&mut self, value: T) -> &mut Self
+    where
+        T: for<'q> Encode<'q, Any> + Type<Any> + Send + 'static,
+    {
+        self.count += 1;
+        self.text.push('$');
+        self.text.push_str(&self.count.to_string());
+        self.args
+            .add(value)
+            .expect("binding a plain value to Any can't fail");
+        self
+    }
+
+    /// `(a, b, c)` for an `IN`.
+    fn bind_list<T>(&mut self, values: impl IntoIterator<Item = T>) -> &mut Self
+    where
+        T: for<'q> Encode<'q, Any> + Type<Any> + Send + 'static,
+    {
+        self.push("(");
+        for (index, value) in values.into_iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.bind(value);
+        }
+        self.push(")")
+    }
+
+    fn query(self) -> sqlx::query::Query<'static, Any, AnyArguments> {
+        // The text is fixed fragments and column names from this file;
+        // every value is bound.
+        sqlx::query_with(sqlx::AssertSqlSafe(self.text), self.args)
+    }
 }
 
 /// A search over stored changes. `since` is inclusive and `until` exclusive;
@@ -139,7 +199,7 @@ macro_rules! select_alerts {
     };
 }
 
-fn stored_alert(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<StoredAlert> {
+fn stored_alert(row: &AnyRow) -> anyhow::Result<StoredAlert> {
     Ok(StoredAlert {
         id: row.try_get("id")?,
         alert: Alert {
@@ -254,26 +314,61 @@ pub enum IngestError {
 }
 
 impl Store {
+    /// Connects to `sqlite:` or `postgres:` URL and brings its schema up to
+    /// date.
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        // WAL lets readers run while one ingest writes; the busy timeout makes
-        // a second writer wait its turn instead of failing at once.
-        let options = SqliteConnectOptions::from_str(url)?.busy_timeout(Duration::from_secs(5));
-        // Each connection to an in-memory database is a new empty database,
-        // so keep exactly one open for the life of the pool.
+        sqlx::any::install_default_drivers();
+        let postgres = url.starts_with("postgres:") || url.starts_with("postgresql:");
+        anyhow::ensure!(
+            postgres || url.starts_with("sqlite:"),
+            "the database URL must start with sqlite: or postgres:"
+        );
         let pool = if url == "sqlite::memory:" {
-            SqlitePoolOptions::new()
+            // Each connection to an in-memory database is a new empty
+            // database, so keep exactly one open for the life of the pool.
+            AnyPoolOptions::new()
                 .max_connections(1)
                 .idle_timeout(None)
                 .max_lifetime(None)
-                .connect_with(options)
+                .connect(url)
                 .await?
+        } else if postgres {
+            AnyPoolOptions::new().connect(url).await?
         } else {
-            SqlitePoolOptions::new()
-                .connect_with(options.journal_mode(SqliteJournalMode::Wal))
+            // WAL lets readers run while one ingest writes. sqlx's 5 second
+            // busy timeout makes a second writer wait its turn.
+            AnyPoolOptions::new()
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        conn.execute("PRAGMA journal_mode = WAL").await?;
+                        Ok(())
+                    })
+                })
+                .connect(url)
                 .await?
         };
-        sqlx::migrate!().run(&pool).await?;
-        Ok(Self { pool })
+        if postgres {
+            sqlx::migrate!("./migrations/postgres").run(&pool).await?;
+        } else {
+            sqlx::migrate!("./migrations/sqlite").run(&pool).await?;
+        }
+        Ok(Self { pool, postgres })
+    }
+
+    /// A transaction that holds the write lock from its start, so two
+    /// writers queue instead of both reading and then one failing. SQLite
+    /// does this with `BEGIN IMMEDIATE`; on Postgres every writer that needs
+    /// it takes the same advisory lock.
+    async fn begin_write(&self) -> Result<Transaction<'static, Any>, sqlx::Error> {
+        if self.postgres {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(7428)")
+                .execute(&mut *tx)
+                .await?;
+            Ok(tx)
+        } else {
+            self.pool.begin_with("BEGIN IMMEDIATE").await
+        }
     }
 
     /// Stores a batch in one transaction. A change already stored under the
@@ -292,9 +387,7 @@ impl Store {
             validate(index + 1, change)?;
         }
 
-        // IMMEDIATE takes the write lock up front, so two ingests queue rather
-        // than both reading and then failing when they try to write.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let mut outcome = IngestOutcome::default();
         for change in changes {
             let change_set_id = if change.revisions.is_empty() {
@@ -349,15 +442,14 @@ impl Store {
         q: &ChangeQuery,
         scope: &Scope,
     ) -> anyhow::Result<Vec<ChangeEvent>> {
-        let mut sql =
-            QueryBuilder::<Sqlite>::new("SELECT * FROM change_events WHERE occurred_at >= ");
-        sql.push_bind(unix_millis(q.since));
+        let mut sql = Sql::new("SELECT * FROM change_events WHERE occurred_at >= ");
+        sql.bind(unix_millis(q.since));
         if let Scope::Limited(grants) = scope {
             sql.push(" AND ");
             push_grants(&mut sql, grants);
         }
         sql.push(" AND occurred_at < ");
-        sql.push_bind(unix_millis(q.until));
+        sql.bind(unix_millis(q.until));
         let filters = [
             ("source", q.source.as_ref().map(wire_name)),
             ("cluster", q.cluster.clone()),
@@ -368,21 +460,21 @@ impl Store {
         ];
         for (column, value) in filters {
             if let Some(value) = value {
-                sql.push(format_args!(" AND {column} = "));
-                sql.push_bind(value);
+                sql.push(&format!(" AND {column} = "));
+                sql.bind(value);
             }
         }
         if let Some(resource) = &q.resource {
             sql.push(" AND (name = ");
-            sql.push_bind(resource.clone());
+            sql.bind(resource.clone());
             sql.push(" OR arn = ");
-            sql.push_bind(resource.clone());
+            sql.bind(resource.clone());
             sql.push(")");
         }
         sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ");
-        sql.push_bind(i64::from(q.limit));
+        sql.bind(i64::from(q.limit));
 
-        sql.build()
+        sql.query()
             .fetch_all(&self.pool)
             .await?
             .iter()
@@ -391,7 +483,7 @@ impl Store {
     }
 
     pub async fn change(&self, id: Ulid) -> anyhow::Result<Option<ChangeEvent>> {
-        sqlx::query("SELECT * FROM change_events WHERE id = ?")
+        sqlx::query("SELECT * FROM change_events WHERE id = $1")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -409,36 +501,36 @@ impl Store {
         let mut deleted = 0;
         for (source, cutoff) in &cutoffs.by_source {
             deleted +=
-                sqlx::query("DELETE FROM change_events WHERE source = ? AND occurred_at < ?")
+                sqlx::query("DELETE FROM change_events WHERE source = $1 AND occurred_at < $2")
                     .bind(wire_name(source))
                     .bind(unix_millis(*cutoff))
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
         }
-        let mut rest =
-            QueryBuilder::<Sqlite>::new("DELETE FROM change_events WHERE occurred_at < ");
-        rest.push_bind(unix_millis(cutoffs.default));
+        let mut rest = Sql::new("DELETE FROM change_events WHERE occurred_at < ");
+        rest.bind(unix_millis(cutoffs.default));
         if !cutoffs.by_source.is_empty() {
-            rest.push(" AND source NOT IN (");
-            let mut list = rest.separated(", ");
-            for (source, _) in &cutoffs.by_source {
-                list.push_bind(wire_name(source));
-            }
-            rest.push(")");
+            rest.push(" AND source NOT IN ");
+            rest.bind_list(
+                cutoffs
+                    .by_source
+                    .iter()
+                    .map(|(source, _)| wire_name(source)),
+            );
         }
-        deleted += rest.build().execute(&mut *tx).await?.rows_affected();
+        deleted += rest.query().execute(&mut *tx).await?.rows_affected();
 
         // An alert goes when it ended before the cutoff, or started before it
         // and never said it resolved.
-        sqlx::query("DELETE FROM alerts WHERE COALESCE(ended_at, started_at) < ?")
+        sqlx::query("DELETE FROM alerts WHERE COALESCE(ended_at, started_at) < $1")
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM notifications WHERE alert_id NOT IN (SELECT id FROM alerts)")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM read_audit WHERE at < ?")
+        sqlx::query("DELETE FROM read_audit WHERE at < $1")
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
             .await?;
@@ -449,23 +541,23 @@ impl Store {
             .iter()
             .map(|(_, cutoff)| *cutoff)
             .fold(cutoffs.default, OffsetDateTime::max);
-        sqlx::query("UPDATE read_audit SET answer = NULL WHERE answer IS NOT NULL AND at < ?")
+        sqlx::query("UPDATE read_audit SET answer = NULL WHERE answer IS NOT NULL AND at < $1")
             .bind(unix_millis(answers))
             .execute(&mut *tx)
             .await?;
         let kubernetes = unix_millis(cutoffs.of(Source::Kubernetes));
-        sqlx::query("DELETE FROM gaps WHERE ended_at < ?")
+        sqlx::query("DELETE FROM gaps WHERE ended_at < $1")
             .bind(kubernetes)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM agents WHERE last_seen < ?")
+        sqlx::query("DELETE FROM agents WHERE last_seen < $1")
             .bind(kubernetes)
             .execute(&mut *tx)
             .await?;
         // Keep each workload's latest report, which says how it is now,
         // unless the workload is gone.
         sqlx::query(
-            "DELETE FROM health WHERE at < ? AND (status = 'gone' OR id <> \
+            "DELETE FROM health WHERE at < $1 AND (status = 'gone' OR id <> \
              (SELECT latest.id FROM health latest \
               WHERE latest.cluster = health.cluster AND latest.namespace = health.namespace \
               AND latest.workload_kind = health.workload_kind \
@@ -482,12 +574,12 @@ impl Store {
     /// Stores health reports, skipping any that repeat the workload's latest
     /// status and text. Returns how many were stored.
     pub async fn record_health(&self, reports: &[HealthReport]) -> anyhow::Result<usize> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let mut stored = 0;
         for report in reports {
             let latest: Option<(String, String)> = sqlx::query_as(
                 "SELECT status, text FROM health \
-                 WHERE cluster = ? AND namespace = ? AND workload_kind = ? AND workload = ? \
+                 WHERE cluster = $1 AND namespace = $2 AND workload_kind = $3 AND workload = $4 \
                  ORDER BY at DESC, id DESC LIMIT 1",
             )
             .bind(&report.cluster)
@@ -502,7 +594,7 @@ impl Store {
             sqlx::query(
                 "INSERT INTO health \
                  (cluster, namespace, workload_kind, workload, service, status, text, at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
             .bind(&report.cluster)
             .bind(&report.namespace)
@@ -524,13 +616,13 @@ impl Store {
     /// except that the first one to say it resolved sets when. Returns how
     /// many were new or newly resolved.
     pub async fn record_alerts(&self, alerts: &[Alert]) -> anyhow::Result<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let mut changed = 0;
         for alert in alerts {
             changed += sqlx::query(
                 "INSERT INTO alerts (source, fingerprint, name, summary, severity, cluster, \
                  namespace, service, aws_account, url, started_at, ended_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
                  ON CONFLICT (source, fingerprint, started_at) DO UPDATE \
                  SET ended_at = excluded.ended_at \
                  WHERE alerts.ended_at IS NULL AND excluded.ended_at IS NOT NULL",
@@ -563,7 +655,7 @@ impl Store {
     ) -> anyhow::Result<Vec<Notification>> {
         let rows = sqlx::query(
             "SELECT stage, causes, posted FROM notifications \
-             WHERE alert_id = ? AND channel = ? ORDER BY stage DESC",
+             WHERE alert_id = $1 AND channel = $2 ORDER BY stage DESC",
         )
         .bind(alert_id)
         .bind(channel)
@@ -579,7 +671,7 @@ impl Store {
                         .filter(|id| !id.is_empty())
                         .map(str::to_owned)
                         .collect(),
-                    posted: row.try_get("posted")?,
+                    posted: row.try_get::<i64, _>("posted")? != 0,
                 })
             })
             .collect()
@@ -596,13 +688,13 @@ impl Store {
     ) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO notifications (alert_id, channel, stage, causes, posted, at) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
         )
         .bind(alert_id)
         .bind(channel)
         .bind(notification.stage)
         .bind(notification.causes.join(","))
-        .bind(notification.posted)
+        .bind(i64::from(notification.posted))
         .bind(unix_millis(at))
         .execute(&self.pool)
         .await?;
@@ -616,7 +708,7 @@ impl Store {
         until: OffsetDateTime,
     ) -> anyhow::Result<Vec<StoredAlert>> {
         let rows = sqlx::query(select_alerts!(
-            "WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?) ORDER BY started_at, id"
+            "WHERE started_at <= $1 AND (ended_at IS NULL OR ended_at >= $2) ORDER BY started_at, id"
         ))
         .bind(unix_millis(until))
         .bind(unix_millis(since))
@@ -626,7 +718,7 @@ impl Store {
     }
 
     pub async fn alert(&self, id: i64) -> anyhow::Result<Option<StoredAlert>> {
-        let row = sqlx::query(select_alerts!("WHERE id = ?"))
+        let row = sqlx::query(select_alerts!("WHERE id = $1"))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -645,11 +737,11 @@ impl Store {
         type Row = (String, String, String, String, String, String, String, i64);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT cluster, namespace, workload_kind, workload, service, status, text, at \
-                 FROM health WHERE (at >= ?1 AND at <= ?2) OR id = \
+                 FROM health WHERE (at >= $1 AND at <= $2) OR id = \
                  (SELECT before.id FROM health before \
                   WHERE before.cluster = health.cluster AND before.namespace = health.namespace \
                   AND before.workload_kind = health.workload_kind \
-                  AND before.workload = health.workload AND before.at < ?1 \
+                  AND before.workload = health.workload AND before.at < $1 \
                   ORDER BY before.at DESC, before.id DESC LIMIT 1) \
                  ORDER BY cluster, namespace, workload_kind, workload, at, id",
         )
@@ -685,7 +777,7 @@ impl Store {
         now: OffsetDateTime,
     ) -> anyhow::Result<AttributeOutcome> {
         let source = wire_name(source);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let mut outcome = AttributeOutcome::default();
         for Attribution {
             raw_ref,
@@ -694,7 +786,7 @@ impl Store {
         } in attributions
         {
             let stored: Option<(String, String, Option<String>)> = sqlx::query_as(
-                "SELECT actor, kind, diff FROM change_events WHERE source = ? AND raw_ref = ?",
+                "SELECT actor, kind, diff FROM change_events WHERE source = $1 AND raw_ref = $2",
             )
             .bind(&source)
             .bind(&raw_ref)
@@ -706,18 +798,20 @@ impl Store {
                     outcome.unchanged += 1;
                     continue;
                 }
-                sqlx::query("UPDATE change_events SET actor = ? WHERE source = ? AND raw_ref = ?")
-                    .bind(&actor)
-                    .bind(&source)
-                    .bind(&raw_ref)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE change_events SET actor = $1 WHERE source = $2 AND raw_ref = $3",
+                )
+                .bind(&actor)
+                .bind(&source)
+                .bind(&raw_ref)
+                .execute(&mut *tx)
+                .await?;
                 outcome.attributed += 1;
                 continue;
             }
             sqlx::query(
                 "INSERT INTO attributions (source, raw_ref, actor, received_at, replicas) \
-                 VALUES (?, ?, ?, ?, ?) ON CONFLICT (source, raw_ref) DO NOTHING",
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (source, raw_ref) DO NOTHING",
             )
             .bind(&source)
             .bind(&raw_ref)
@@ -734,7 +828,7 @@ impl Store {
 
     /// Deletes held actors received before `cutoff` whose change never came.
     pub async fn expire_pending_actors(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
-        let result = sqlx::query("DELETE FROM attributions WHERE received_at < ?")
+        let result = sqlx::query("DELETE FROM attributions WHERE received_at < $1")
             .bind(unix_millis(cutoff))
             .execute(&self.pool)
             .await?;
@@ -744,23 +838,22 @@ impl Store {
     /// When Tidemark last heard of a change, per source, cluster and AWS
     /// account, counting only changes inside `scope`.
     pub async fn source_activity(&self, scope: &Scope) -> anyhow::Result<Vec<SourceActivity>> {
-        let mut sql = QueryBuilder::<Sqlite>::new(
-            "SELECT source, cluster, aws_account, MAX(observed_at) FROM change_events",
+        let mut sql = Sql::new(
+            "SELECT source, cluster, aws_account, MAX(observed_at) AS last FROM change_events",
         );
         if let Scope::Limited(grants) = scope {
             sql.push(" WHERE ");
             push_grants(&mut sql, grants);
         }
         sql.push(" GROUP BY source, cluster, aws_account");
-        let rows: Vec<(String, Option<String>, Option<String>, i64)> =
-            sql.build_query_as().fetch_all(&self.pool).await?;
-        rows.into_iter()
-            .map(|(source, cluster, aws_account, last)| {
+        let rows = sql.query().fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
                 Ok(SourceActivity {
-                    source: from_wire_name(source)?,
-                    cluster,
-                    aws_account,
-                    last_event: from_unix_millis(last)?,
+                    source: from_wire_name(row.try_get("source")?)?,
+                    cluster: row.try_get("cluster")?,
+                    aws_account: row.try_get("aws_account")?,
+                    last_event: from_unix_millis(row.try_get("last")?)?,
                 })
             })
             .collect()
@@ -795,7 +888,7 @@ impl Store {
     /// Remembers a sign-in until the identity provider sends the user back.
     pub async fn start_login(&self, login: &Login, now: OffsetDateTime) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO logins (state, nonce, pkce_verifier, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO logins (state, nonce, pkce_verifier, created_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(&login.state)
         .bind(&login.nonce)
@@ -814,7 +907,7 @@ impl Store {
         started_after: OffsetDateTime,
     ) -> anyhow::Result<Option<Login>> {
         let row: Option<(String, String, i64)> = sqlx::query_as(
-            "DELETE FROM logins WHERE state = ? RETURNING nonce, pkce_verifier, created_at",
+            "DELETE FROM logins WHERE state = $1 RETURNING nonce, pkce_verifier, created_at",
         )
         .bind(state)
         .fetch_optional(&self.pool)
@@ -836,7 +929,7 @@ impl Store {
     ) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO sessions (token_hash, subject, name, groups, expires_at) \
-             VALUES (?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(token_hash)
         .bind(&session.subject)
@@ -855,7 +948,7 @@ impl Store {
         now: OffsetDateTime,
     ) -> anyhow::Result<Option<Session>> {
         let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT subject, name, groups FROM sessions WHERE token_hash = ? AND expires_at > ?",
+            "SELECT subject, name, groups FROM sessions WHERE token_hash = $1 AND expires_at > $2",
         )
         .bind(token_hash)
         .bind(unix_millis(now))
@@ -872,7 +965,7 @@ impl Store {
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
             .bind(token_hash)
             .execute(&self.pool)
             .await?;
@@ -885,11 +978,11 @@ impl Store {
         now: OffsetDateTime,
         logins_before: OffsetDateTime,
     ) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
             .bind(unix_millis(now))
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM logins WHERE created_at <= ?")
+        sqlx::query("DELETE FROM logins WHERE created_at <= $1")
             .bind(unix_millis(logins_before))
             .execute(&self.pool)
             .await?;
@@ -899,13 +992,13 @@ impl Store {
     pub async fn record_read(&self, read: &Read, agent: Option<&AgentRead>) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO read_audit (at, reader, path, status, agent, tool, call, answer, answer_bytes) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(unix_millis(read.at))
         .bind(&read.reader)
         .bind(&read.path)
         .bind(i64::from(read.status))
-        .bind(agent.is_some())
+        .bind(i64::from(agent.is_some()))
         .bind(agent.and_then(|a| a.tool.as_deref()))
         .bind(agent.and_then(|a| a.call.as_deref()))
         .bind(agent.and_then(|a| a.answer.as_deref()))
@@ -934,7 +1027,7 @@ impl Store {
         );
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT at, reader, path, status, tool, call, answer, COALESCE(answer_bytes, 0) \
-             FROM read_audit WHERE agent = 1 AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?",
+             FROM read_audit WHERE agent = 1 AND at >= $1 AND at <= $2 ORDER BY at DESC LIMIT $3",
         )
         .bind(unix_millis(since))
         .bind(unix_millis(until))
@@ -970,7 +1063,7 @@ impl Store {
     ) -> anyhow::Result<Vec<Read>> {
         let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
             "SELECT at, reader, path, status FROM read_audit \
-             WHERE at >= ? AND at <= ? ORDER BY at DESC LIMIT ?",
+             WHERE at >= $1 AND at <= $2 ORDER BY at DESC LIMIT $3",
         )
         .bind(unix_millis(since))
         .bind(unix_millis(until))
@@ -992,7 +1085,7 @@ impl Store {
     /// How far history for `scope` has been loaded, if a backfill finished.
     pub async fn backfilled_until(&self, scope: &str) -> anyhow::Result<Option<OffsetDateTime>> {
         let done: Option<i64> =
-            sqlx::query_scalar("SELECT done_until FROM backfills WHERE scope = ?")
+            sqlx::query_scalar("SELECT done_until FROM backfills WHERE scope = $1")
                 .bind(scope)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -1006,7 +1099,7 @@ impl Store {
         done_until: OffsetDateTime,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO backfills (scope, done_until) VALUES (?, ?) \
+            "INSERT INTO backfills (scope, done_until) VALUES ($1, $2) \
              ON CONFLICT (scope) DO UPDATE SET done_until = excluded.done_until",
         )
         .bind(scope)
@@ -1025,16 +1118,16 @@ impl Store {
         report: &AgentReport,
         now: OffsetDateTime,
     ) -> anyhow::Result<Option<OffsetDateTime>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let previous: Option<i64> =
-            sqlx::query_scalar("SELECT last_seen FROM agents WHERE cluster = ?")
+            sqlx::query_scalar("SELECT last_seen FROM agents WHERE cluster = $1")
                 .bind(cluster)
                 .fetch_optional(&mut *tx)
                 .await?;
         let previous = previous.map(from_unix_millis).transpose()?;
         sqlx::query(
             "INSERT INTO agents (cluster, last_seen, audit, extra_permissions) \
-             VALUES (?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4) \
              ON CONFLICT (cluster) DO UPDATE \
              SET last_seen = excluded.last_seen, audit = excluded.audit, \
              extra_permissions = excluded.extra_permissions",
@@ -1058,7 +1151,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         if let Some(previous) = previous.filter(|p| now - *p > GAP_AFTER) {
-            sqlx::query("INSERT INTO gaps (cluster, started_at, ended_at) VALUES (?, ?, ?)")
+            sqlx::query("INSERT INTO gaps (cluster, started_at, ended_at) VALUES ($1, $2, $3)")
                 .bind(cluster)
                 .bind(unix_millis(previous))
                 .bind(unix_millis(now))
@@ -1079,14 +1172,14 @@ impl Store {
     ) -> anyhow::Result<Vec<Gap>> {
         let closed: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT cluster, started_at, ended_at FROM gaps \
-             WHERE started_at < ? AND ended_at > ?",
+             WHERE started_at < $1 AND ended_at > $2",
         )
         .bind(unix_millis(until))
         .bind(unix_millis(since))
         .fetch_all(&self.pool)
         .await?;
         let open: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT cluster, last_seen FROM agents WHERE last_seen < ? AND last_seen < ?",
+            "SELECT cluster, last_seen FROM agents WHERE last_seen < $1 AND last_seen < $2",
         )
         .bind(unix_millis(now - GAP_AFTER))
         .bind(unix_millis(until))
@@ -1113,7 +1206,7 @@ impl Store {
     }
 }
 
-fn row_to_event(row: &SqliteRow) -> anyhow::Result<ChangeEvent> {
+fn row_to_event(row: &AnyRow) -> anyhow::Result<ChangeEvent> {
     let id: String = row.try_get("id")?;
     let risk: i64 = row.try_get("risk")?;
     Ok(ChangeEvent {
@@ -1182,13 +1275,13 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
 /// related. A change whose revisions belong to several sets bridges them: the
 /// oldest set takes in the others, events and revisions both.
 async fn change_set_for(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Any>,
     revisions: &[String],
 ) -> Result<Ulid, IngestError> {
     let mut known = std::collections::BTreeSet::new();
     for revision in revisions {
         let id: Option<String> =
-            sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = ?")
+            sqlx::query_scalar("SELECT id FROM change_sets WHERE revision = $1")
                 .bind(revision)
                 .fetch_optional(&mut **tx)
                 .await?;
@@ -1198,12 +1291,12 @@ async fn change_set_for(
     let mut known = known.into_iter();
     let id = known.next().unwrap_or_else(|| Ulid::generate().to_string());
     for absorbed in known {
-        sqlx::query("UPDATE change_events SET change_set_id = ? WHERE change_set_id = ?")
+        sqlx::query("UPDATE change_events SET change_set_id = $1 WHERE change_set_id = $2")
             .bind(&id)
             .bind(&absorbed)
             .execute(&mut **tx)
             .await?;
-        sqlx::query("UPDATE change_sets SET id = ? WHERE id = ?")
+        sqlx::query("UPDATE change_sets SET id = $1 WHERE id = $2")
             .bind(&id)
             .bind(&absorbed)
             .execute(&mut **tx)
@@ -1211,7 +1304,7 @@ async fn change_set_for(
     }
     for revision in revisions {
         sqlx::query(
-            "INSERT INTO change_sets (revision, id) VALUES (?, ?) ON CONFLICT (revision) DO NOTHING",
+            "INSERT INTO change_sets (revision, id) VALUES ($1, $2) ON CONFLICT (revision) DO NOTHING",
         )
         .bind(revision)
         .bind(&id)
@@ -1223,23 +1316,24 @@ async fn change_set_for(
 
 /// The actor held for a change stored as `unknown`, removed as it's used.
 async fn take_pending_actor(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Any>,
     event: &ChangeEvent,
 ) -> Result<Option<String>, sqlx::Error> {
     if event.actor != "unknown" {
         return Ok(None);
     }
     let source = wire_name(&event.source);
-    let held: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT actor, replicas FROM attributions WHERE source = ? AND raw_ref = ?")
-            .bind(&source)
-            .bind(&event.raw_ref)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let held: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT actor, replicas FROM attributions WHERE source = $1 AND raw_ref = $2",
+    )
+    .bind(&source)
+    .bind(&event.raw_ref)
+    .fetch_optional(&mut **tx)
+    .await?;
     let Some((actor, replicas)) = held else {
         return Ok(None);
     };
-    sqlx::query("DELETE FROM attributions WHERE source = ? AND raw_ref = ?")
+    sqlx::query("DELETE FROM attributions WHERE source = $1 AND raw_ref = $2")
         .bind(&source)
         .bind(&event.raw_ref)
         .execute(&mut **tx)
@@ -1252,16 +1346,13 @@ async fn take_pending_actor(
 
 /// Inserts the event and returns `false` if the same source and `raw_ref`
 /// was already stored.
-async fn insert(
-    tx: &mut Transaction<'_, Sqlite>,
-    event: &ChangeEvent,
-) -> Result<bool, sqlx::Error> {
+async fn insert(tx: &mut Transaction<'_, Any>, event: &ChangeEvent) -> Result<bool, sqlx::Error> {
     let target = &event.target;
     let result = sqlx::query(
         "INSERT INTO change_events (id, occurred_at, observed_at, source, kind, action, actor, \
          cluster, namespace, resource_type, name, aws_account, region, arn, service, summary, \
          diff, risk, links, raw_ref, revisions, found_late, change_set_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) \
          ON CONFLICT (source, raw_ref) DO NOTHING",
     )
     .bind(event.id.to_string())
@@ -1303,40 +1394,33 @@ async fn insert(
 /// The serde name of a unit enum variant, such as `cloudtrail`.
 /// The SQL form of `Scope::allows`: a change is visible when any grant
 /// covers it, and nothing is when there are no grants.
-fn push_grants(sql: &mut QueryBuilder<Sqlite>, grants: &Grants) {
+fn push_grants(sql: &mut Sql, grants: &Grants) {
     sql.push("(1 = 0");
     for (cluster, namespaces) in &grants.clusters {
         sql.push(" OR (cluster = ");
-        sql.push_bind(cluster.clone());
+        sql.bind(cluster.clone());
         if let Some(namespaces) = namespaces {
-            sql.push(" AND namespace IN (");
-            let mut list = sql.separated(", ");
-            for namespace in namespaces {
-                list.push_bind(namespace.clone());
-            }
-            sql.push(")");
+            sql.push(" AND namespace IN ");
+            sql.bind_list(namespaces.iter().cloned());
         }
         sql.push(")");
     }
     if !grants.aws_accounts.is_empty() {
-        sql.push(" OR aws_account IN (");
-        let mut list = sql.separated(", ");
-        for account in &grants.aws_accounts {
-            list.push_bind(account.clone());
-        }
-        sql.push(")");
+        sql.push(" OR aws_account IN ");
+        sql.bind_list(grants.aws_accounts.iter().cloned());
     }
     for path in &grants.gitlab {
         // A path covers itself and what is under it, as `teams::covers` says.
+        // Postgres has no substr for a BIGINT length, hence the cast.
         let under = format!("{path}/");
         sql.push(" OR (source = ");
-        sql.push_bind(wire_name(&Source::Gitlab));
+        sql.bind(wire_name(&Source::Gitlab));
         sql.push(" AND (name = ");
-        sql.push_bind(path.clone());
-        sql.push(" OR substr(name, 1, ");
-        sql.push_bind(i64::try_from(under.chars().count()).unwrap_or(i64::MAX));
-        sql.push(") = ");
-        sql.push_bind(under);
+        sql.bind(path.clone());
+        sql.push(" OR substr(name, 1, CAST(");
+        sql.bind(i64::try_from(under.chars().count()).unwrap_or(i64::MAX));
+        sql.push(" AS INTEGER)) = ");
+        sql.bind(under);
         sql.push("))");
     }
     sql.push(")");
@@ -1446,12 +1530,30 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// A store of its own for one test: in-memory SQLite, or a new schema
+    /// on the Postgres server that `TIDEMARK_TEST_POSTGRES_URL` names, so
+    /// `just test-postgres` runs every test on Postgres too.
     pub(crate) async fn memory_store() -> Store {
-        Store::connect("sqlite::memory:").await.unwrap()
+        let Ok(url) = std::env::var("TIDEMARK_TEST_POSTGRES_URL") else {
+            return Store::connect("sqlite::memory:").await.unwrap();
+        };
+        sqlx::any::install_default_drivers();
+        let schema = format!("test_{}", Ulid::generate()).to_lowercase();
+        let mut admin = <sqlx::AnyConnection as sqlx::Connection>::connect(&url)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let join = if url.contains('?') { '&' } else { '?' };
+        Store::connect(&format!("{url}{join}options=-c%20search_path%3D{schema}"))
+            .await
+            .unwrap()
     }
 
     pub(crate) async fn stored_by_ref(store: &Store, raw_ref: &str) -> ChangeEvent {
-        let row = sqlx::query("SELECT * FROM change_events WHERE raw_ref = ?")
+        let row = sqlx::query("SELECT * FROM change_events WHERE raw_ref = $1")
             .bind(raw_ref)
             .fetch_one(&store.pool)
             .await
@@ -1605,16 +1707,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn migration_keeps_existing_revisions() {
-        let pool = SqlitePoolOptions::new()
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
         for sql in [
-            include_str!("../migrations/0001_change_events.sql"),
-            include_str!("../migrations/0002_change_sets.sql"),
-            include_str!("../migrations/0003_found_late_and_gaps.sql"),
-            include_str!("../migrations/0004_attributions.sql"),
+            include_str!("../migrations/sqlite/0001_change_events.sql"),
+            include_str!("../migrations/sqlite/0002_change_sets.sql"),
+            include_str!("../migrations/sqlite/0003_found_late_and_gaps.sql"),
+            include_str!("../migrations/sqlite/0004_attributions.sql"),
         ] {
             sqlx::raw_sql(sql).execute(&pool).await.unwrap();
         }
@@ -1628,7 +1730,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        sqlx::raw_sql(include_str!("../migrations/0005_revisions.sql"))
+        sqlx::raw_sql(include_str!("../migrations/sqlite/0005_revisions.sql"))
             .execute(&pool)
             .await
             .unwrap();
@@ -2484,11 +2586,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_ingests_on_a_file_database_all_succeed() {
+    async fn concurrent_ingests_on_a_shared_database_all_succeed() {
+        // A file database, or Postgres, has many connections, unlike an
+        // in-memory one, so writers really race.
         let path = std::env::temp_dir().join(format!("tidemark-{}.db", Ulid::generate()));
-        let store = Store::connect(&format!("sqlite://{}?mode=rwc", path.display()))
-            .await
-            .unwrap();
+        let store = if std::env::var_os("TIDEMARK_TEST_POSTGRES_URL").is_some() {
+            memory_store().await
+        } else {
+            Store::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+                .await
+                .unwrap()
+        };
 
         let mut tasks = Vec::new();
         for i in 0..40 {

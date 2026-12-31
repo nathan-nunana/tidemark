@@ -4,7 +4,7 @@ This guide installs the Tidemark server and an agent on one EKS cluster, then co
 
 By the end you have:
 
-- the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume;
+- the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume, or in your own Postgres;
 - an agent that watches the cluster and names who made each change from the EKS audit log;
 - AWS write calls from CloudTrail, and GitLab merges, pipelines and deployments;
 - sign-in through your OIDC provider, with each team seeing only its own clusters, namespaces, accounts and projects.
@@ -68,6 +68,17 @@ Check it: open the UI through a port-forward and browse to http://localhost:7800
 
 ```bash
 kubectl -n tidemark port-forward statefulset/tidemark 7800
+```
+
+To store changes in Postgres instead, create the database, put its URL in a Secret and name the Secret at install. Keep `sslmode=verify-full` so the server checks the database's certificate against public CAs. A database with a private CA, RDS among them, also needs `sslrootcert=` naming the CA file, which the chart doesn't mount yet; until it does, the server warns at startup about a database it can't verify. The server then runs the migrations itself and the pod has no volume. Choose before you install: data isn't copied from SQLite to Postgres.
+
+```bash
+kubectl -n tidemark create secret generic tidemark-postgres \
+  --from-literal=url="postgres://tidemark:$PASSWORD@db.example.com:5432/tidemark?sslmode=verify-full"
+helm install tidemark deploy/helm/tidemark -n tidemark --wait \
+  --set image.repository="$REGISTRY/tidemark" \
+  --set ingestToken.existingSecret=tidemark-ingest \
+  --set postgres.existingSecret=tidemark-postgres
 ```
 
 ## 3. The agent and the audit log

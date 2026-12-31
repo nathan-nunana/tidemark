@@ -102,12 +102,12 @@ Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ra
 | 1. MCP server | `tm mcp` with the four read-only tools over stdio, agent tokens in the teams file scoped to teams, and every call in the read audit log | An agent asked about a firing alert gets its ranked causes, sees only its teams' changes, and each call is in the audit log |
 | 2. Ask an agent | The Ask an agent screen, built from the audit log | An admin sees each call an agent made and what it got back |
 | 3. `tm` CLI | `tm changes` and `tm causes` for a terminal, signed in with the same tokens | `tm changes --ns payments --since 2h` lists what changed there |
-| 4. Postgres | `--database-url postgres://…`, with the same migrations and queries as SQLite | The test suite passes on both |
+| 4. Postgres | `--database-url postgres://…`, with the same queries as SQLite and a Postgres copy of each migration | The test suite passes on both |
 | 5. GitHub and Flux | GitHub webhooks and Flux Kustomization status | A GitHub push and a Flux reconcile join the rollout they caused |
 | 6. Helm values diffs | Release values diffs from release Secrets in chosen namespaces, off by default, redacted before storage | A values change shows as a diff with no credential in it |
 | 7. KubeNx panel | Recent changes for a workload through the API | KubeNx shows the changes before a workload went unhealthy |
 
-Slice 1 is built. Agents are named in the teams file by their token's SHA-256 and read as the union of their teams, never as admins. `tm mcp` runs beside the agent and reads the REST API with its token. Slice 2 is built. The audit log keeps what each agent read answered, up to 128 KiB, and `tm` tags reads with their tool call, so the screen shows each question with its reads and answers. Slice 3 is built: `tm changes` and `tm causes` print text or the API's JSON, signed in with an agent token. People have no tokens of their own yet, so a terminal reads as an agent.
+Slice 1 is built. Agents are named in the teams file by their token's SHA-256 and read as the union of their teams, never as admins. `tm mcp` runs beside the agent and reads the REST API with its token. Slice 2 is built. The audit log keeps what each agent read answered, up to 128 KiB, and `tm` tags reads with their tool call, so the screen shows each question with its reads and answers. Slice 3 is built: `tm changes` and `tm causes` print text or the API's JSON, signed in with an agent token. People have no tokens of their own yet, so a terminal reads as an agent. Slice 4 is built: the store runs on SQLite or Postgres, chosen by `--database-url`, and `just test-postgres` runs the server's tests against Postgres 17 in Docker. The chart takes the Postgres URL from a Secret and then runs without a volume. Data isn't copied between the two.
 
 ## v1.0: Stable
 
