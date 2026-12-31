@@ -242,7 +242,7 @@ With `--slack-webhook-url`, `--pagerduty-api-token` or both, the server checks e
 
 All four interfaces sit on the same REST API, so nothing is UI-only.
 
-**The time slider is the main screen.** It shows a map of services and the AWS resources they depend on. Drag it to any recorded minute, or press play to watch a change land and the failure spread. Clicking a service compares “then” with “now”.
+**The time slider is the main screen.** It shows a map of services and the AWS resources they depend on. Drag it to any recorded minute, or press play to watch a change land and the failure spread. Clicking a service compares “then” with “now”. When an alert fires, the replay opens its most likely cause and draws the path from it to the service that alerted. The ranked causes stay after the alert resolves, and clicking one shows its diff without moving the slider. The panel for a service also lists changes upstream of it, with the path between. A link opens the replay at the same minute and service.
 
 | Interface | Main use | Example |
 | --- | --- | --- |
@@ -268,7 +268,7 @@ The web UI stays quiet until something is wrong: surfaces and icons are grey, an
 | Replay | What broke, when, and which change came first. Service map, time slider, ranked causes, and “then and now” for any service |
 | Changes | What changed, with related events grouped into one change and changes made outside CI marked |
 | Ask an agent | What an MCP agent asked, the call it made and the answer it got |
-| Sources | Which systems feed Tidemark, whether each one can name who made a change, and its last event |
+| Sources | Which systems feed Tidemark, whether each one can name who made a change, and its last event. Terraform, Argo CD, Flux and Helm appear once they have sent a change |
 
 ### Design rules
 

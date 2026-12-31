@@ -151,7 +151,11 @@ function ChangeSetRow({
           <span className="text-t3 block break-all">{set.actor}</span>
         </span>
         {set.foundLate && <span className="text-secondary text-t3">Found late</span>}
-        {set.outsideCi && <span className="text-secondary text-affected">Outside CI</span>}
+        {set.outsideCi && (
+          <span className="text-secondary text-t2 border-line rounded-full border px-2 leading-5">
+            Made outside CI
+          </span>
+        )}
         <span className="text-t2 flex-[0_0_72px] text-right">
           {plural(set.events.length, 'event', 'events')}
         </span>

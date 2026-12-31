@@ -257,8 +257,8 @@ describe('Changes screen', () => {
       expect.stringContaining('Database port closed'),
       expect.stringContaining('payments 1.43 merged'),
     ]);
-    expect(rows[0]).toHaveTextContent('Outside CI');
-    expect(rows[1]).not.toHaveTextContent('Outside CI');
+    expect(rows[0]).toHaveTextContent('Made outside CI');
+    expect(rows[1]).not.toHaveTextContent('Made outside CI');
   });
 
   it('filters by source', async () => {
@@ -510,6 +510,37 @@ describe('Replay screen', () => {
     render(<App />);
     expect(await screen.findByText(/^No changes or alerts in the last 2 hours/)).toHaveTextContent(
       'start the server with --demo to see a sample incident.',
+    );
+  });
+
+  it('opens at the moment and service a link names', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/?screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
+    );
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByRole('slider', { name: 'Time in the incident' })).toHaveValue(
+      String(ms('2026-12-30T02:20:00Z')),
+    );
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent('Failing');
+  });
+
+  it('keeps the incident after it resolves', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    fireEvent.change(slider, { target: { value: String(ms('2026-12-30T02:28:00Z')) } });
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
+      'Resolved: Checkout is failing',
+    );
+    expect(screen.getByRole('region', { name: 'Likely causes' })).toHaveTextContent(
+      "This alert wasn't stored",
     );
   });
 

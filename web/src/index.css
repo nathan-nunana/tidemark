@@ -5,7 +5,7 @@
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
   --text-body: 13px;
-  --text-secondary: 11px;
+  --text-secondary: 12px;
   --text-title: 15px;
   --text-heading: 17px;
 
@@ -30,6 +30,7 @@
   --color-failing: #b8251b;
   --color-affected: #8a4b00;
   --color-healthy: #1a7a37;
+  --color-on-lane: #111113;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -76,9 +77,22 @@ body {
   background-image: repeating-linear-gradient(135deg, var(--color-edge) 0 2px, transparent 2px 7px);
 }
 
+/* An affected span on a health lane: amber, striped so it doesn't rely on
+   colour alone. */
+.lane-hatch {
+  background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 0.16) 0 2px, transparent 2px 7px);
+}
+
 /* A link between two unhealthy services runs toward the one downstream. */
 @keyframes flow {
   to {
     stroke-dashoffset: -12;
   }
+}
+
+/* Keyboard focus is white or black, so it never reads as the teal of a
+   selected card. */
+:focus-visible {
+  outline: 2px solid var(--color-t1);
+  outline-offset: 3px;
 }

@@ -34,6 +34,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Replay tells the cause story: an alert opens its most likely cause and draws the path to the service that alerted, ranked causes show source, time, actor and points and stay after the alert resolves, the panel lists upstream changes, and the banner says when and how an incident resolved. Failing and affected cards and lanes carry words, timeline markers name their source and rank, a legend explains them, and links that cross no longer hide a failure path.
+- Replay fits the panel it is in and works on a phone, with the screens in a bar at the bottom. The address keeps the screen, and "Copy link to this moment" opens the same minute and service.
+- Sources lists Terraform, Argo CD, Flux and Helm once they have sent a change, and a cluster with no agent heartbeat says changes may be missing. Changes marks a change made outside CI in neutral text, since it isn't a failure.
 - The agent's ClusterRole reads Argo CD's Applications, and the agent reports it if it can write them.
 - The agent's ClusterRole reads Events. It still has no access to Secrets or Pods.
 

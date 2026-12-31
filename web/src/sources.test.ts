@@ -31,6 +31,7 @@ describe('sources', () => {
     expect(describeNamesWho(row({ names_who: true }))).toBe('Yes');
     expect(describeNamesWho(row({ names_who: false }))).toBe('No');
     expect(describeNamesWho(row({ names_who: null }))).toBe('Not reported');
+    expect(describeNamesWho(row({ source: 'terraform', names_who: null }))).toBe('Sometimes');
   });
 
   it('names what an agent can do beyond reading', () => {

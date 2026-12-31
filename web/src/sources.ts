@@ -67,7 +67,8 @@ export function formatWhen(iso: string, now: Date = new Date()): string {
 }
 
 export function describeNamesWho(row: SourceRow): string {
-  if (row.names_who === null) return 'Not reported';
+  // Only an agent leaves it unsaid; elsewhere it depends on each change.
+  if (row.names_who === null) return row.source === 'kubernetes' ? 'Not reported' : 'Sometimes';
   return row.names_who ? 'Yes' : 'No';
 }
 

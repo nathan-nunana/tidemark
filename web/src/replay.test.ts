@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { alertAt, diffLines, layOut, ms, nodeFor, replayFromChanges, statusAt } from './replay.ts';
+import {
+  alertAt,
+  chainBetween,
+  diffLines,
+  incidentAt,
+  layOut,
+  ms,
+  nodeFor,
+  replayFromChanges,
+  statusAt,
+  upstreamOf,
+} from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -25,6 +36,40 @@ describe('alertAt', () => {
     expect(alertAt(testReplay, ms('2026-12-30T02:15:59Z'))).toBeUndefined();
     expect(alertAt(testReplay, ms('2026-12-30T02:16:00Z'))?.title).toBe('Checkout is failing');
     expect(alertAt(testReplay, ms('2026-12-30T02:27:00Z'))).toBeUndefined();
+  });
+});
+
+describe('incidentAt', () => {
+  it('keeps the last alert that fired after it resolves', () => {
+    expect(incidentAt(testReplay, ms('2026-12-30T02:15:59Z'))).toBeUndefined();
+    expect(incidentAt(testReplay, ms('2026-12-30T02:29:00Z'))?.title).toBe('Checkout is failing');
+  });
+});
+
+describe('chainBetween and upstreamOf', () => {
+  const links = [
+    ['sg', 'db'],
+    ['db', 'checkout'],
+    ['payments', 'checkout'],
+    ['checkout', 'web'],
+  ] as const;
+
+  it('follows links down from a cause to the service that alerted', () => {
+    expect(chainBetween(links, 'sg', 'web')).toEqual(
+      new Set(['sg>db', 'db>checkout', 'checkout>web']),
+    );
+    expect(chainBetween(links, 'web', 'sg')).toEqual(new Set());
+    expect(chainBetween(links, 'web', 'web')).toEqual(new Set());
+  });
+
+  it('lists what is upstream of a service, with the path down to it', () => {
+    expect(upstreamOf(links, 'checkout')).toEqual(
+      new Map([
+        ['db', ['db', 'checkout']],
+        ['payments', ['payments', 'checkout']],
+        ['sg', ['sg', 'db', 'checkout']],
+      ]),
+    );
   });
 });
 
