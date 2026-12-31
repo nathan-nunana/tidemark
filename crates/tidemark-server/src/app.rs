@@ -12,7 +12,7 @@ use serde::Serialize;
 use tidemark_core::Redactor;
 
 use crate::{
-    api, auth, demo::Replay, notify::Notifier, ranking::Rules, retention::Retention,
+    api, auth, demo::Replay, limits, notify::Notifier, ranking::Rules, retention::Retention,
     services::Services, store::Store, ui,
 };
 
@@ -108,11 +108,12 @@ struct Health {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/healthz", get(healthz))
         .merge(api::routes(&state))
         .merge(auth::routes())
-        .fallback(get(ui::serve))
+        .fallback(get(ui::serve));
+    limits::bounded(routes, limits::MAX_IN_FLIGHT, limits::REQUEST_TIMEOUT)
         .layer(middleware::map_response_with_state(
             state.clone(),
             security_headers,
@@ -155,11 +156,11 @@ async fn security_headers(State(state): State<AppState>, mut response: Response)
 /// The intake listener's router: agent ingest, GitLab webhooks and the
 /// health check, and nothing that reads changes.
 pub fn intake_router(state: AppState) -> Router {
-    Router::new()
+    let routes = Router::new()
         // For probes: the main listener may only be reachable on loopback.
         .route("/healthz", get(healthz))
-        .merge(api::intake_routes(&state))
-        .with_state(state)
+        .merge(api::intake_routes(&state));
+    limits::bounded(routes, limits::MAX_IN_FLIGHT, limits::REQUEST_TIMEOUT).with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Health> {

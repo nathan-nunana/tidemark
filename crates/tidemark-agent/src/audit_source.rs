@@ -9,12 +9,13 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use axum_server::tls_rustls::RustlsConfig;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 
 use crate::{
     audit::{self, Attribution, EventList},
@@ -30,6 +31,14 @@ const POLL_EVERY: Duration = Duration::from_secs(10);
 const LOOK_BACK_MS: i64 = 5 * 60 * 1000;
 /// EKS writes audit events to streams named `kube-apiserver-audit-...`.
 const AUDIT_STREAM_PREFIX: &str = "kube-apiserver-audit";
+/// Longest a client may take to send a request's headers, so one sending
+/// them a byte at a time can't hold a connection for good.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most requests served at once; more get 503. The API server sends one
+/// batch at a time.
+const MAX_IN_FLIGHT: usize = 16;
+/// Longest a request may take, body included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct Intake {
@@ -56,7 +65,13 @@ pub async fn serve_intake(
     let app = intake(token, cluster, changes, actors).into_make_service();
     let served = match listener.into_std() {
         Ok(listener) => match axum_server::tls_rustls::from_tcp_rustls(listener, tls) {
-            Ok(server) => server.serve(app).await,
+            Ok(mut server) => {
+                server
+                    .http_builder()
+                    .http1()
+                    .header_read_timeout(HEADER_TIMEOUT);
+                server.serve(app).await
+            }
             Err(err) => Err(err),
         },
         Err(err) => Err(err),
@@ -78,12 +93,33 @@ fn intake(
         changes,
         actors,
     };
-    Router::new()
+    let routes = Router::new()
         .route("/audit", post(receive))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        // Outermost, so the token is checked first.
-        .layer(middleware::from_fn_with_state(state.clone(), require_token))
-        .with_state(state)
+        // Before the body is read, so the token is checked first.
+        .layer(middleware::from_fn_with_state(state.clone(), require_token));
+    // Outermost, so requests without a token count towards the limit too.
+    bounded(routes, MAX_IN_FLIGHT, REQUEST_TIMEOUT).with_state(state)
+}
+
+/// `router` with at most `max_in_flight` requests at once, each cut off
+/// after `timeout`.
+fn bounded<S>(router: Router<S>, max_in_flight: usize, timeout: Duration) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let slots = Arc::new(Semaphore::new(max_in_flight));
+    router.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let slots = slots.clone();
+        async move {
+            let Ok(_slot) = slots.try_acquire_owned() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            tokio::time::timeout(timeout, next.run(request))
+                .await
+                .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        }
+    }))
 }
 
 /// Checks the token before anything reads the body, so an unauthenticated

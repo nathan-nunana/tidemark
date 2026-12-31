@@ -7,6 +7,7 @@ mod cloudtrail_source;
 mod demo;
 mod github;
 mod gitlab;
+mod limits;
 mod notify;
 mod ranking;
 mod retention;
@@ -17,7 +18,7 @@ mod teams;
 mod terraform;
 mod ui;
 
-use std::{fmt, future::IntoFuture, net::SocketAddr, sync::Arc};
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
@@ -575,15 +576,36 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(notify::run(state.clone()));
     }
 
-    let reads = axum::serve(listener, app::router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .into_future();
+    serve(listener, intake_listener, state).await
+}
+
+/// Serves the read listener, and the intake listener when there is one,
+/// until the server is told to stop.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    intake_listener: Option<tokio::net::TcpListener>,
+    state: app::AppState,
+) -> anyhow::Result<()> {
+    let (reads_handle, intake_handle) = (axum_server::Handle::new(), axum_server::Handle::new());
+    tokio::spawn(limits::stop_on_signal(
+        vec![reads_handle.clone(), intake_handle.clone()],
+        shutdown_signal(),
+    ));
+    let reads = limits::serve(
+        listener,
+        app::router(state.clone()),
+        limits::HEADER_TIMEOUT,
+        reads_handle,
+    );
     match intake_listener {
         None => reads.await,
         Some(listener) => {
-            let intake = axum::serve(listener, app::intake_router(state))
-                .with_graceful_shutdown(shutdown_signal())
-                .into_future();
+            let intake = limits::serve(
+                listener,
+                app::intake_router(state),
+                limits::HEADER_TIMEOUT,
+                intake_handle,
+            );
             tokio::try_join!(reads, intake).map(|_| ())
         }
     }
