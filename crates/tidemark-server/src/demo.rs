@@ -148,7 +148,11 @@ pub async fn record_alert(store: &Store, replay: &mut Replay) -> anyhow::Result<
     };
     store.record_alerts(std::slice::from_ref(&alert)).await?;
     let stored = store
-        .alerts_between(alert.started_at, alert.started_at)
+        .alerts_between(
+            alert.started_at,
+            alert.started_at,
+            &crate::teams::Scope::All,
+        )
         .await?
         .into_iter()
         .find(|stored| stored.alert.fingerprint == alert.fingerprint)

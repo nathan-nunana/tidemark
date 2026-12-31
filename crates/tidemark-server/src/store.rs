@@ -760,20 +760,42 @@ impl Store {
         Ok(())
     }
 
-    /// Alerts firing at any time from `since` to `until`, oldest first, at
-    /// most `MAX_ALERTS` and one more.
+    /// Alerts inside `scope` firing at any time from `since` to `until`,
+    /// oldest first, at most `MAX_ALERTS` and one more.
     pub async fn alerts_between(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        scope: &Scope,
+    ) -> anyhow::Result<Vec<StoredAlert>> {
+        let mut sql = Sql::new(select_alerts!("WHERE started_at <= "));
+        sql.bind(unix_millis(until));
+        sql.push(" AND (ended_at IS NULL OR ended_at >= ");
+        sql.bind(unix_millis(since));
+        sql.push(")");
+        if let Scope::Limited(grants) = scope {
+            sql.push(" AND ");
+            push_alert_grants(&mut sql, grants);
+        }
+        sql.push(" ORDER BY started_at, id LIMIT ");
+        sql.bind(row_limit(MAX_ALERTS));
+        let rows = sql.query().fetch_all(&self.pool).await?;
+        rows.iter().map(stored_alert).collect()
+    }
+
+    /// Every alert that started from `since` to `until` and still fires,
+    /// oldest first. Not capped: the notifier must see each one.
+    pub async fn firing_since(
         &self,
         since: OffsetDateTime,
         until: OffsetDateTime,
     ) -> anyhow::Result<Vec<StoredAlert>> {
         let rows = sqlx::query(select_alerts!(
-            "WHERE started_at <= $1 AND (ended_at IS NULL OR ended_at >= $2) \
-             ORDER BY started_at, id LIMIT $3"
+            "WHERE ended_at IS NULL AND started_at >= $1 AND started_at <= $2 \
+             ORDER BY started_at, id"
         ))
-        .bind(unix_millis(until))
         .bind(unix_millis(since))
-        .bind(row_limit(MAX_ALERTS))
+        .bind(unix_millis(until))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(stored_alert).collect()
@@ -787,46 +809,87 @@ impl Store {
         row.as_ref().map(stored_alert).transpose()
     }
 
-    /// Health reports from `since` to `until`, plus each workload's last
-    /// report before `since`, which says how it was when the window opened.
-    /// Ordered by workload, then time, at most `MAX_HEALTH_REPORTS` and one more.
+    /// Health reports inside `scope` from `since` to `until`, plus each
+    /// workload's last report before `since`, which says how it was when
+    /// the window opened. Ordered by workload, then time, at most
+    /// `MAX_HEALTH_REPORTS` and one more.
     pub async fn health_history(
         &self,
         since: OffsetDateTime,
         until: OffsetDateTime,
+        scope: &Scope,
     ) -> anyhow::Result<Vec<HealthReport>> {
-        /// cluster, namespace, workload kind, workload, service, status, text, at
-        type Row = (String, String, String, String, String, String, String, i64);
-        let rows: Vec<Row> = sqlx::query_as(
+        self.health_reports(since, until, |sql| {
+            if let Scope::Limited(grants) = scope {
+                sql.push(" AND ");
+                push_namespace_grants(sql, grants);
+            }
+        })
+        .await
+    }
+
+    /// `health_history` for one workload.
+    pub async fn workload_health(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        cluster: &str,
+        namespace: &str,
+        (kind, name): (&str, &str),
+    ) -> anyhow::Result<Vec<HealthReport>> {
+        self.health_reports(since, until, |sql| {
+            let columns = [
+                ("cluster", cluster),
+                ("namespace", namespace),
+                ("workload_kind", kind),
+                ("workload", name),
+            ];
+            for (column, value) in columns {
+                sql.push(&format!(" AND {column} = "));
+                sql.bind(value.to_owned());
+            }
+        })
+        .await
+    }
+
+    async fn health_reports(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        narrow: impl FnOnce(&mut Sql),
+    ) -> anyhow::Result<Vec<HealthReport>> {
+        let mut sql = Sql::new(
             "SELECT cluster, namespace, workload_kind, workload, service, status, text, at \
-                 FROM health WHERE (at >= $1 AND at <= $2) OR id = \
-                 (SELECT before.id FROM health before \
-                  WHERE before.cluster = health.cluster AND before.namespace = health.namespace \
-                  AND before.workload_kind = health.workload_kind \
-                  AND before.workload = health.workload AND before.at < $1 \
-                  ORDER BY before.at DESC, before.id DESC LIMIT 1) \
-                 ORDER BY cluster, namespace, workload_kind, workload, at, id LIMIT $3",
-        )
-        .bind(unix_millis(since))
-        .bind(unix_millis(until))
-        .bind(row_limit(MAX_HEALTH_REPORTS))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(
-                |(cluster, namespace, workload_kind, workload, service, status, text, at)| {
-                    Ok(HealthReport {
-                        cluster,
-                        namespace,
-                        workload_kind,
-                        workload,
-                        service,
-                        status,
-                        text,
-                        at: from_unix_millis(at)?,
-                    })
-                },
-            )
+             FROM health WHERE ((at >= ",
+        );
+        sql.bind(unix_millis(since));
+        sql.push(" AND at <= ");
+        sql.bind(unix_millis(until));
+        sql.push(
+            ") OR id = (SELECT before.id FROM health before \
+             WHERE before.cluster = health.cluster AND before.namespace = health.namespace \
+             AND before.workload_kind = health.workload_kind \
+             AND before.workload = health.workload AND before.at < ",
+        );
+        sql.bind(unix_millis(since));
+        sql.push(" ORDER BY before.at DESC, before.id DESC LIMIT 1))");
+        narrow(&mut sql);
+        sql.push(" ORDER BY cluster, namespace, workload_kind, workload, at, id LIMIT ");
+        sql.bind(row_limit(MAX_HEALTH_REPORTS));
+        let rows = sql.query().fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(HealthReport {
+                    cluster: row.try_get("cluster")?,
+                    namespace: row.try_get("namespace")?,
+                    workload_kind: row.try_get("workload_kind")?,
+                    workload: row.try_get("workload")?,
+                    service: row.try_get("service")?,
+                    status: row.try_get("status")?,
+                    text: row.try_get("text")?,
+                    at: from_unix_millis(row.try_get("at")?)?,
+                })
+            })
             .collect()
     }
 
@@ -1506,15 +1569,7 @@ async fn insert(tx: &mut Transaction<'_, Any>, event: &ChangeEvent) -> Result<bo
 /// covers it, and nothing is when there are no grants.
 fn push_grants(sql: &mut Sql, grants: &Grants) {
     sql.push("(1 = 0");
-    for (cluster, namespaces) in &grants.clusters {
-        sql.push(" OR (cluster = ");
-        sql.bind(cluster.clone());
-        if let Some(namespaces) = namespaces {
-            sql.push(" AND namespace IN ");
-            sql.bind_list(namespaces.iter().cloned());
-        }
-        sql.push(")");
-    }
+    push_cluster_grants(sql, grants);
     if !grants.aws_accounts.is_empty() {
         sql.push(" OR aws_account IN ");
         sql.bind_list(grants.aws_accounts.iter().cloned());
@@ -1543,6 +1598,41 @@ fn push_grants(sql: &mut Sql, grants: &Grants) {
         sql.push("))");
     }
     sql.push(")");
+}
+
+/// The SQL form of `alerts::visible`: an alert with a namespace needs that
+/// namespace, one with only a cluster needs the whole cluster, and one with
+/// neither needs its AWS account.
+fn push_alert_grants(sql: &mut Sql, grants: &Grants) {
+    sql.push("(1 = 0");
+    push_cluster_grants(sql, grants);
+    if !grants.aws_accounts.is_empty() {
+        sql.push(" OR (cluster IS NULL AND aws_account IN ");
+        sql.bind_list(grants.aws_accounts.iter().cloned());
+        sql.push(")");
+    }
+    sql.push(")");
+}
+
+/// The SQL form of `Scope::sees_namespace`.
+fn push_namespace_grants(sql: &mut Sql, grants: &Grants) {
+    sql.push("(1 = 0");
+    push_cluster_grants(sql, grants);
+    sql.push(")");
+}
+
+/// ` OR` a match for each cluster grant. A grant of some namespaces never
+/// matches a row with no namespace.
+fn push_cluster_grants(sql: &mut Sql, grants: &Grants) {
+    for (cluster, namespaces) in &grants.clusters {
+        sql.push(" OR (cluster = ");
+        sql.bind(cluster.clone());
+        if let Some(namespaces) = namespaces {
+            sql.push(" AND namespace IN ");
+            sql.bind_list(namespaces.iter().cloned());
+        }
+        sql.push(")");
+    }
 }
 
 /// `max` and one more, as a bind value for `LIMIT`.
@@ -1714,6 +1804,34 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn alert_and_health_reads_stop_one_past_their_limit() {
         let store = memory_store().await;
+        fill_past_the_limits(&store).await;
+        let (since, until) = (
+            datetime!(2026-12-30 00:00 UTC),
+            datetime!(2026-12-31 00:00 UTC),
+        );
+        let alerts = store
+            .alerts_between(since, until, &Scope::All)
+            .await
+            .unwrap();
+        assert_eq!(alerts.len(), MAX_ALERTS + 1);
+        let health = store
+            .health_history(since, until, &Scope::All)
+            .await
+            .unwrap();
+        assert_eq!(health.len(), MAX_HEALTH_REPORTS + 1);
+        let refused = crate::api::at_most(alerts, MAX_ALERTS, "alerts").unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("more than 5000 alerts"),
+            "{refused:?}"
+        );
+        // The notifier is not capped: it must see every firing alert.
+        let firing = store.firing_since(since, until).await.unwrap();
+        assert_eq!(firing.len(), MAX_ALERTS + 5);
+    }
+
+    /// A store holding more alerts and health reports than a read may
+    /// return, none of which any team can see.
+    async fn fill_past_the_limits(store: &Store) {
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $1) \
              INSERT INTO alerts (source, fingerprint, name, summary, started_at) \
@@ -1733,18 +1851,118 @@ pub(crate) mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+    }
+
+    /// Alerts in, beside and over the namespace `prod/shop`, one for AWS
+    /// account 111122223333 alone and one for it inside cluster `dev`, and
+    /// health reports for two workloads in `shop` and one in `search`.
+    async fn record_one_of_each(store: &Store, at: OffsetDateTime) {
+        let in_shop = alert("in-shop", at, None);
+        let in_search = Alert {
+            namespace: Some("search".into()),
+            ..alert("in-search", at, None)
+        };
+        let whole_cluster = Alert {
+            namespace: None,
+            ..alert("whole-cluster", at, None)
+        };
+        let account = Alert {
+            cluster: None,
+            namespace: None,
+            aws_account: Some("111122223333".into()),
+            ..alert("account", at, None)
+        };
+        let account_in_cluster = Alert {
+            cluster: Some("dev".into()),
+            namespace: None,
+            aws_account: Some("111122223333".into()),
+            ..alert("account-in-cluster", at, None)
+        };
+        store
+            .record_alerts(&[
+                in_shop,
+                in_search,
+                whole_cluster,
+                account,
+                account_in_cluster,
+            ])
+            .await
+            .unwrap();
+        let report = |namespace: &str, workload: &str| HealthReport {
+            cluster: "prod".into(),
+            namespace: namespace.into(),
+            workload_kind: "Deployment".into(),
+            workload: workload.into(),
+            service: workload.into(),
+            status: "failing".into(),
+            text: String::new(),
+            at,
+        };
+        store
+            .record_health(&[
+                report("shop", "web"),
+                report("shop", "api"),
+                report("search", "web"),
+            ])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_read_limits_count_only_what_the_reader_may_see() {
+        let store = memory_store().await;
+        fill_past_the_limits(&store).await;
         let (since, until) = (
             datetime!(2026-12-30 00:00 UTC),
             datetime!(2026-12-31 00:00 UTC),
         );
-        let alerts = store.alerts_between(since, until).await.unwrap();
-        assert_eq!(alerts.len(), MAX_ALERTS + 1);
-        let health = store.health_history(since, until).await.unwrap();
-        assert_eq!(health.len(), MAX_HEALTH_REPORTS + 1);
-        let refused = crate::api::at_most(alerts, MAX_ALERTS, "alerts").unwrap_err();
-        assert!(
-            format!("{refused:?}").contains("more than 5000 alerts"),
-            "{refused:?}"
+        record_one_of_each(&store, datetime!(2026-12-30 01:00 UTC)).await;
+        let scope = |namespaces: Option<&[&str]>| {
+            Scope::Limited(Grants {
+                clusters: [(
+                    "prod".to_owned(),
+                    namespaces.map(|n| n.iter().map(|&n| n.to_owned()).collect()),
+                )]
+                .into(),
+                aws_accounts: ["111122223333".to_owned()].into(),
+                ..Grants::default()
+            })
+        };
+        let seen = |alerts: Vec<StoredAlert>| -> Vec<String> {
+            alerts.into_iter().map(|a| a.alert.fingerprint).collect()
+        };
+        let shop = scope(Some(&["shop"]));
+        assert_eq!(
+            seen(store.alerts_between(since, until, &shop).await.unwrap()),
+            ["in-shop", "account"]
+        );
+        assert_eq!(
+            seen(
+                store
+                    .alerts_between(since, until, &scope(None))
+                    .await
+                    .unwrap()
+            ),
+            ["in-shop", "in-search", "whole-cluster", "account"]
+        );
+        let workloads = |reports: Vec<HealthReport>| -> Vec<(String, String)> {
+            reports
+                .into_iter()
+                .map(|r| (r.namespace, r.workload))
+                .collect()
+        };
+        assert_eq!(
+            workloads(store.health_history(since, until, &shop).await.unwrap()),
+            [("shop".into(), "api".into()), ("shop".into(), "web".into())]
+        );
+        assert_eq!(
+            workloads(
+                store
+                    .workload_health(since, until, "prod", "shop", ("Deployment", "web"))
+                    .await
+                    .unwrap()
+            ),
+            [("shop".into(), "web".into())]
         );
     }
 
@@ -2355,7 +2573,7 @@ pub(crate) mod tests {
             0,
             "the first resolution stands"
         );
-        let between = |since, until| store.alerts_between(since, until);
+        let between = |since, until| store.alerts_between(since, until, &Scope::All);
         let found = between(
             datetime!(2026-12-30 02:20 UTC),
             datetime!(2026-12-30 03:00 UTC),
@@ -2405,6 +2623,7 @@ pub(crate) mod tests {
             .alerts_between(
                 datetime!(2026-12-29 00:00 UTC),
                 datetime!(2026-12-31 00:00 UTC),
+                &Scope::All,
             )
             .await
             .unwrap()
@@ -2444,6 +2663,7 @@ pub(crate) mod tests {
             .health_history(
                 datetime!(2026-12-30 00:00 UTC),
                 datetime!(2026-12-31 00:00 UTC),
+                &Scope::All,
             )
             .await
             .unwrap()

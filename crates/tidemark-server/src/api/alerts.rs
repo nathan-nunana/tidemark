@@ -273,10 +273,9 @@ async fn list(
     if !scope.sees_anything() {
         return Ok(Json(AlertList { alerts: Vec::new() }));
     }
-    let stored = state.store.alerts_between(since, until).await?;
+    let stored = state.store.alerts_between(since, until, scope).await?;
     let alerts = super::at_most(stored, crate::store::MAX_ALERTS, "alerts")?
         .into_iter()
-        .filter(|stored| visible(scope, &stored.alert))
         .map(listed)
         .collect();
     Ok(Json(AlertList { alerts }))
@@ -655,7 +654,7 @@ mod tests {
         };
         let ids: Vec<i64> = state
             .store
-            .alerts_between(day("00"), day("23"))
+            .alerts_between(day("00"), day("23"), &crate::teams::Scope::All)
             .await
             .unwrap()
             .iter()

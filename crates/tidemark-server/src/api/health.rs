@@ -224,12 +224,8 @@ async fn spans(
     if !scope.sees_anything() {
         return Ok(Json(list(&[], since)));
     }
-    let history = state.store.health_history(since, until).await?;
-    let history: Vec<HealthReport> =
-        super::at_most(history, crate::store::MAX_HEALTH_REPORTS, "health reports")?
-            .into_iter()
-            .filter(|report| scope.sees_namespace(&report.cluster, &report.namespace))
-            .collect();
+    let history = state.store.health_history(since, until, scope).await?;
+    let history = super::at_most(history, crate::store::MAX_HEALTH_REPORTS, "health reports")?;
     Ok(Json(list(&history, since)))
 }
 

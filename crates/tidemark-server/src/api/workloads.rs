@@ -91,17 +91,17 @@ async fn changes(
         None,
         now,
     )?;
-    let history = state.store.health_history(lookback, now).await?;
-    let history: Vec<HealthReport> =
-        super::at_most(history, crate::store::MAX_HEALTH_REPORTS, "health reports")?
-            .into_iter()
-            .filter(|r| {
-                r.cluster == params.cluster
-                    && r.namespace == params.namespace
-                    && r.workload_kind == params.kind
-                    && r.workload == params.name
-            })
-            .collect();
+    let history = state
+        .store
+        .workload_health(
+            lookback,
+            now,
+            &params.cluster,
+            &params.namespace,
+            (&params.kind, &params.name),
+        )
+        .await?;
+    let history = super::at_most(history, crate::store::MAX_HEALTH_REPORTS, "health reports")?;
     let unhealthy_since = last_unhealthy(&history);
     let alert = Alert {
         source: "tidemark".to_owned(),
