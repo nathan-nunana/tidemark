@@ -356,13 +356,70 @@ describe('Replay screen', () => {
     );
   }
 
-  it('draws the service map at the start of the incident', async () => {
+  it('opens where the latest alert fired', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);
     expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
+      'Port 5432 closed',
+    );
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
+  });
+
+  it('draws a box per app that says in words when something in it fails', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => (s.column === 0 ? s : { ...s, project: 'store' })),
+      }),
+    );
+    render(<App />);
+    const app = await screen.findByRole('region', { name: 'App store' });
+    expect(app).toHaveTextContent('Failing');
+  });
+
+  it('routes a link between apps outside their boxes', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => ({
+          ...s,
+          project: s.id === 'checkout' ? 'store' : 'data',
+        })),
+      }),
+    );
+    render(<App />);
+    const app = await screen.findByRole('region', { name: 'App store' });
+    const right = parseFloat(app.style.left) + parseFloat(app.style.width);
+    const map = screen.getByRole('region', { name: 'Service map' });
+    const paths = Array.from(map.querySelectorAll<SVGPathElement>('path[marker-end]'));
+    const reach = paths.map((path) => {
+      const values = (path.getAttribute('d') ?? '').split(' ');
+      return Math.max(...values.filter((v) => /^\d/.test(v)).map(Number));
+    });
+    // orders-db (data) to checkout (store) runs past the boxes' right edge.
+    expect(Math.max(...reach)).toBeGreaterThan(right);
+  });
+
+  it('plays from the start of the incident when opened at the alert', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Play from start' }));
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent(
       'Port 5432 open',
     );
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('All services are healthy');
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+  });
+
+  it('steps back to the event before the alert', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole<HTMLInputElement>('slider', {
+      name: 'Time in the incident',
+    });
+    const before = Number(slider.value);
+    fireEvent.click(screen.getByRole('button', { name: 'Previous event' }));
+    expect(Number(slider.value)).toBeLessThan(before);
   });
 
   it('shows failing services and the alert when the slider moves into the outage', async () => {
@@ -379,7 +436,8 @@ describe('Replay screen', () => {
   it('jumps to a change from its marker and shows its diff', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);
-    fireEvent.click(await screen.findByRole('button', { name: /RevokeSecurityGroupIngress/ }));
+    const slider = await screen.findByRole('region', { name: 'Time slider' });
+    fireEvent.click(within(slider).getByRole('button', { name: /RevokeSecurityGroupIngress/ }));
     expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -460,8 +518,16 @@ describe('Replay screen', () => {
     expect(screen.getByRole('button', { name: /^orders/ })).toHaveTextContent('Named in an alert');
     const causes = screen.getByRole('region', { name: 'Likely causes' });
     const first = await within(causes).findByRole('button', { name: /orders-config/ });
-    expect(first).toHaveTextContent('+50Changed orders, the service that alerted');
-    expect(first).toHaveTextContent('Arrived after the alert fired');
+    expect(first).toHaveAttribute('aria-pressed', 'true');
+    expect(causes).toHaveTextContent('Why cause 1 scored 71 points');
+    expect(causes).toHaveTextContent('+50Changed orders, the service that alerted');
+    expect(causes).toHaveTextContent('Arrived after the alert fired');
+    expect(screen.getByRole('heading', { level: 2 }).nextSibling).toHaveTextContent(
+      'Most likely: ConfigMap orders-config: pool 20 → 2',
+    );
+    expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
+      'Top cause: ConfigMap orders-config: pool 20 → 2',
+    );
   });
 
   it('shows a failing workload from the health an agent reported', async () => {

@@ -1,0 +1,291 @@
+[
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:38:00Z",
+      "source": "github",
+      "kind": "deploy",
+      "action": "merge",
+      "actor": "maria-k",
+      "target": { "resource_type": "pull_request", "name": "shop/search" },
+      "summary": "Merged #311 into main: Boost exact matches in search ranking",
+      "risk": 20,
+      "links": ["https://github.com/shop/search/pull/311"],
+      "raw_ref": "demo:github/shop/search/pull/311/merge",
+      "revisions": ["4be1c9d2a7f3e6b5c8d9e0f1a2b3c4d5e6f7a8b9"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:44:00Z",
+      "source": "github",
+      "kind": "deploy",
+      "action": "success",
+      "actor": "maria-k",
+      "target": { "resource_type": "workflow_run", "name": "shop/search" },
+      "summary": "CI #1201 on main succeeded",
+      "risk": 20,
+      "links": ["https://github.com/shop/search/actions/runs/88123"],
+      "raw_ref": "demo:github/shop/search/run/88123/1/success",
+      "revisions": ["4be1c9d2a7f3e6b5c8d9e0f1a2b3c4d5e6f7a8b9", "github-run:github.com/88123"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:47:00Z",
+      "source": "github",
+      "kind": "deploy",
+      "action": "deploy",
+      "actor": "maria-k",
+      "target": { "resource_type": "environment", "name": "shop/search" },
+      "summary": "Deployed 4be1c9d2 to production",
+      "risk": 40,
+      "links": ["https://github.com/shop/search/deployments/production"],
+      "raw_ref": "demo:github/shop/search/deployment/5521/success",
+      "revisions": ["4be1c9d2a7f3e6b5c8d9e0f1a2b3c4d5e6f7a8b9"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:52:00Z",
+      "source": "flux",
+      "kind": "deploy",
+      "action": "apply",
+      "actor": "flux",
+      "target": { "cluster": "prod-us-1", "namespace": "flux-system", "resource_type": "Kustomization", "name": "search" },
+      "service": "search",
+      "summary": "Applied search at main@sha1:4be1c9d2",
+      "risk": 40,
+      "raw_ref": "demo:flux/prod-us-1/flux-system/search/apply-1",
+      "revisions": ["4be1c9d2a7f3e6b5c8d9e0f1a2b3c4d5e6f7a8b9"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:53:00Z",
+      "source": "kubernetes",
+      "kind": "deploy",
+      "action": "update",
+      "actor": "system:serviceaccount:flux-system:kustomize-controller",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "Deployment", "name": "search" },
+      "service": "search",
+      "summary": "Rollout finished, image search:2.7 → search:2.8, 4 of 4 pods ready",
+      "diff": [
+        { "op": "test", "path": "/spec/template/spec/containers/0/image", "value": "search:2.7" },
+        { "op": "replace", "path": "/spec/template/spec/containers/0/image", "value": "search:2.8" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:kubernetes/prod-us-1/shop/deployment/search/rev-31",
+      "revisions": ["4be1c9d2a7f3e6b5c8d9e0f1a2b3c4d5e6f7a8b9"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T00:58:00Z",
+      "source": "cloudtrail",
+      "kind": "iam",
+      "action": "AttachRolePolicy",
+      "actor": "arn:aws:sts::111122223333:assumed-role/platform-admin/console",
+      "target": { "aws_account": "111122223333", "region": "us-east-1", "resource_type": "AWS::IAM::Role", "name": "reports-exporter", "arn": "arn:aws:iam::111122223333:role/reports-exporter" },
+      "service": "reports",
+      "summary": "AttachRolePolicy on reports-exporter: AmazonS3ReadOnlyAccess",
+      "diff": [{ "op": "add", "path": "/attached_policies/-", "value": "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess" }],
+      "risk": 80,
+      "raw_ref": "demo:cloudtrail/2b4d6f8a-0c1e-4a3b-8d5f-7a9c1e3b5d17"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:00:00Z",
+      "source": "github",
+      "kind": "deploy",
+      "action": "push",
+      "actor": "devon-r",
+      "target": { "resource_type": "branch", "name": "shop/notifier" },
+      "summary": "Pushed 1 commit to main: Post deploy notices to https://hooks.slack.com/services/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",
+      "risk": 20,
+      "links": ["https://github.com/shop/notifier/commit/c71e09ab"],
+      "raw_ref": "demo:github/shop/notifier/push/c71e09ab3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c/1",
+      "revisions": ["c71e09ab3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:05:00Z",
+      "source": "kubernetes",
+      "kind": "secret",
+      "action": "update",
+      "actor": "ana@example.com",
+      "target": { "cluster": "prod-eu-1", "namespace": "shop", "resource_type": "Secret", "name": "payments-api" },
+      "service": "payments",
+      "summary": "Secret shop/payments-api: written",
+      "risk": 80,
+      "raw_ref": "demo:kubernetes/prod-eu-1/shop/secret/payments-api/audit/7c1d"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:08:00Z",
+      "source": "kubernetes",
+      "kind": "scale",
+      "action": "update",
+      "actor": "system:serviceaccount:kube-system:horizontal-pod-autoscaler",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "HorizontalPodAutoscaler", "name": "search" },
+      "service": "search",
+      "summary": "HPA search: replicas 4 → 8",
+      "diff": [
+        { "op": "test", "path": "/spec/replicas", "value": 4 },
+        { "op": "replace", "path": "/spec/replicas", "value": 8 }
+      ],
+      "risk": 10,
+      "raw_ref": "demo:kubernetes/prod-us-1/shop/hpa/search/rv-40177"
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:11:00Z",
+      "source": "github",
+      "kind": "deploy",
+      "action": "merge",
+      "actor": "maria-k",
+      "target": { "resource_type": "pull_request", "name": "shop/search" },
+      "summary": "Merged #312 into main: Revert \"Boost exact matches in search ranking\"",
+      "risk": 20,
+      "links": ["https://github.com/shop/search/pull/312"],
+      "raw_ref": "demo:github/shop/search/pull/312/merge",
+      "revisions": ["e83a51f0b2c4d6e8f0a1b3c5d7e9f1a3b5c7d9e1"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:15:00Z",
+      "source": "flux",
+      "kind": "deploy",
+      "action": "apply",
+      "actor": "flux",
+      "target": { "cluster": "prod-us-1", "namespace": "flux-system", "resource_type": "Kustomization", "name": "search" },
+      "service": "search",
+      "summary": "Applied search at main@sha1:e83a51f0",
+      "risk": 40,
+      "raw_ref": "demo:flux/prod-us-1/flux-system/search/apply-2",
+      "revisions": ["e83a51f0b2c4d6e8f0a1b3c5d7e9f1a3b5c7d9e1"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:16:00Z",
+      "source": "kubernetes",
+      "kind": "deploy",
+      "action": "update",
+      "actor": "system:serviceaccount:flux-system:kustomize-controller",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "Deployment", "name": "search" },
+      "service": "search",
+      "summary": "Rollout finished, image search:2.8 → search:2.9, 8 of 8 pods ready",
+      "diff": [
+        { "op": "test", "path": "/spec/template/spec/containers/0/image", "value": "search:2.8" },
+        { "op": "replace", "path": "/spec/template/spec/containers/0/image", "value": "search:2.9" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:kubernetes/prod-us-1/shop/deployment/search/rev-32",
+      "revisions": ["e83a51f0b2c4d6e8f0a1b3c5d7e9f1a3b5c7d9e1"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:24:00Z",
+      "source": "helm",
+      "kind": "deploy",
+      "action": "upgrade",
+      "actor": "unknown",
+      "target": { "cluster": "prod-us-1", "namespace": "ingress", "resource_type": "Release", "name": "ingress-nginx" },
+      "summary": "Upgraded ingress-nginx to revision 7 (ingress-nginx-4.11.3)",
+      "diff": [
+        { "op": "test", "path": "/chart", "value": "ingress-nginx-4.11.2" },
+        { "op": "replace", "path": "/chart", "value": "ingress-nginx-4.11.3" },
+        { "op": "replace", "path": "/values/controller/config/proxy-read-timeout", "value": "changed" },
+        { "op": "add", "path": "/values/controller/config/upstream-keepalive-timeout", "value": "changed" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:helm/prod-us-1/ingress/ingress-nginx/7",
+      "revisions": ["helm-release:prod-us-1/ingress/ingress-nginx/7"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:33:00Z",
+      "source": "terraform",
+      "kind": "infra",
+      "action": "apply",
+      "actor": "gitlab-ci, pipeline 9098",
+      "target": { "aws_account": "111122223333", "region": "us-east-1", "resource_type": "aws_db_instance", "name": "orders-replica-us" },
+      "service": "orders-db",
+      "summary": "Apply: 0 to add, 1 to change, 0 to destroy",
+      "diff": [
+        { "op": "test", "path": "/instance_class", "value": "db.r6g.large" },
+        { "op": "replace", "path": "/instance_class", "value": "db.r6g.xlarge" }
+      ],
+      "risk": 50,
+      "links": ["https://gitlab.example.com/platform/infra/-/pipelines/9098"],
+      "raw_ref": "demo:terraform/platform-infra/apply/9098",
+      "revisions": ["gitlab-pipeline:gitlab.example.com/9098"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T01:47:00Z",
+      "source": "kubernetes",
+      "kind": "config",
+      "action": "update",
+      "actor": "unknown",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "ConfigMap", "name": "search-flags" },
+      "service": "search",
+      "summary": "ConfigMap search-flags: exact_match_boost true → false",
+      "diff": [
+        { "op": "test", "path": "/data/exact_match_boost", "value": "true" },
+        { "op": "replace", "path": "/data/exact_match_boost", "value": "false" }
+      ],
+      "risk": 50,
+      "raw_ref": "demo:kubernetes/prod-us-1/shop/configmap/search-flags/rv-40391",
+      "found_late": true
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:13:00Z",
+      "source": "helm",
+      "kind": "deploy",
+      "action": "upgrade",
+      "actor": "unknown",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "Release", "name": "recommendations" },
+      "summary": "Upgrade of recommendations to revision 13 (recommendations-3.5.0) failed",
+      "diff": [
+        { "op": "test", "path": "/chart", "value": "recommendations-3.4.2" },
+        { "op": "replace", "path": "/chart", "value": "recommendations-3.5.0" },
+        { "op": "replace", "path": "/values/ranker/model", "value": "changed" },
+        { "op": "replace", "path": "/values/resources/limits/memory", "value": "changed" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:helm/prod-us-1/shop/recommendations/13",
+      "revisions": ["helm-release:prod-us-1/shop/recommendations/13"]
+    }
+  },
+  {
+    "change": {
+      "occurred_at": "2026-12-30T02:21:00Z",
+      "source": "helm",
+      "kind": "deploy",
+      "action": "rollback",
+      "actor": "unknown",
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "Release", "name": "recommendations" },
+      "summary": "Rolled back recommendations to revision 14 (recommendations-3.4.2)",
+      "diff": [
+        { "op": "test", "path": "/chart", "value": "recommendations-3.5.0" },
+        { "op": "replace", "path": "/chart", "value": "recommendations-3.4.2" },
+        { "op": "replace", "path": "/values/ranker/model", "value": "changed" },
+        { "op": "replace", "path": "/values/resources/limits/memory", "value": "changed" }
+      ],
+      "risk": 40,
+      "raw_ref": "demo:helm/prod-us-1/shop/recommendations/14",
+      "revisions": ["helm-release:prod-us-1/shop/recommendations/14"]
+    }
+  }
+]

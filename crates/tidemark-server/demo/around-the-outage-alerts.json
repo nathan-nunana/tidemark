@@ -1,0 +1,38 @@
+[
+  {
+    "source": "pagerduty",
+    "fingerprint": "Q2X7K9MZ4B1N",
+    "name": "Search latency above 800 ms",
+    "summary": "p95 latency for search in prod-us-1 is 1.4 s",
+    "severity": "high",
+    "cluster": "prod-us-1",
+    "namespace": "shop",
+    "service": "search",
+    "started_at": "2026-12-30T01:02:00Z",
+    "ended_at": "2026-12-30T01:19:00Z"
+  },
+  {
+    "source": "grafana",
+    "fingerprint": "a3f19c0d7e2b4c58",
+    "name": "Ingress5xxRate",
+    "summary": "2.6% of requests through ingress-nginx in prod-us-1 return 5xx",
+    "severity": "warning",
+    "cluster": "prod-us-1",
+    "namespace": "ingress",
+    "service": "ingress-nginx",
+    "started_at": "2026-12-30T01:31:00Z",
+    "ended_at": "2026-12-30T01:38:00Z"
+  },
+  {
+    "source": "alertmanager",
+    "fingerprint": "7d2e9b41c06fa358",
+    "name": "RecommendationsDown",
+    "summary": "No ready recommendations pods in prod-us-1",
+    "severity": "critical",
+    "cluster": "prod-us-1",
+    "namespace": "shop",
+    "service": "recommendations",
+    "started_at": "2026-12-30T02:17:00Z",
+    "ended_at": "2026-12-30T02:25:00Z"
+  }
+]

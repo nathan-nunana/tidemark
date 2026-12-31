@@ -11,7 +11,7 @@
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or a Postgres URL, such as `postgres://tidemark:<password>@db.example.com/tidemark?sslmode=verify-full` |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90`. Days to keep changes, counted from when each happened. The read audit log expires with it too |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
-| `--demo` | `TIDEMARK_DEMO` | Off. Loads the sample incident into an in-memory database. Can't be combined with `--database-url`, `--intake-listen`, sign-in, the CloudTrail flags or any write token. Without `--services-file` or `--ranking-file` it may listen on any address, as in a container |
+| `--demo` | `TIDEMARK_DEMO` | Off. Loads the sample data into an in-memory database: a checkout outage, the two hours around it in two clusters, four alerts and some agent questions. Can't be combined with `--database-url`, `--intake-listen`, sign-in, the CloudTrail flags or any write token. Without `--services-file` or `--ranking-file` it may listen on any address, as in a container |
 
 ## Who may write
 

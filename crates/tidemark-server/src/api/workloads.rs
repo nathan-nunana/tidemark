@@ -176,6 +176,7 @@ mod tests {
             workload_kind: "Deployment".into(),
             workload: "checkout".into(),
             service: "checkout".into(),
+            project: None,
             status: status.into(),
             text: format!("{status} text"),
             at,

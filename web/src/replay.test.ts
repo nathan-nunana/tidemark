@@ -3,6 +3,7 @@ import {
   alertAt,
   chainBetween,
   diffLines,
+  groupedByProject,
   incidentAt,
   layOut,
   ms,
@@ -243,6 +244,103 @@ describe('replayFromChanges with links from the services file', () => {
       ['orders', 2, 0],
       ['orders-db', 1, 0],
     ]);
+  });
+});
+
+describe('replayFromChanges grouped by app', () => {
+  const healthy = (service: string, namespace: string, project?: string) => ({
+    cluster: 'prod',
+    namespace,
+    workload_kind: 'Deployment',
+    workload: service,
+    service,
+    ...(project === undefined ? {} : { project }),
+    status: 'healthy' as const,
+    text: 'ready',
+    since: '2026-12-30T03:00:00Z',
+  });
+  const replay = replayFromChanges(
+    [
+      change({ id: 'a', source: 'cloudtrail', target: { name: 'orders-db-sg' } }),
+      change({ id: 'b', source: 'cloudtrail', target: { name: 'audit-bucket' } }),
+      change({ id: 'c', target: { name: 'cache', namespace: 'infra' } }),
+    ],
+    ms('2026-12-30T04:00:00Z'),
+    {
+      spans: [],
+      workloads: [
+        healthy('checkout', 'shop', 'store'),
+        healthy('web', 'shop', 'store'),
+        healthy('reports', 'shop', 'store'),
+        healthy('billing', 'finance'),
+      ],
+    },
+    [
+      { from: 'checkout', to: 'orders-db' },
+      { from: 'orders-db', to: 'orders-db-sg' },
+      { from: 'web', to: 'checkout' },
+      { from: 'reports', to: 'audit-bucket' },
+      { from: 'billing', to: 'audit-bucket' },
+    ],
+    [],
+    { reports: 'reporting' },
+  );
+  const app = (id: string) => replay.services.find((s) => s.id === id)?.project;
+
+  it('takes the services file over the part-of label over the namespace', () => {
+    expect(app('reports')).toBe('reporting');
+    expect(app('checkout')).toBe('store');
+    expect(app('billing')).toBe('finance');
+    expect(app('cache')).toBe('infra');
+  });
+
+  it('puts a resource in the app of what depends on it, down a chain', () => {
+    expect(app('orders-db')).toBe('store');
+    expect(app('orders-db-sg')).toBe('store');
+  });
+
+  it('puts a resource two apps depend on in the shared group', () => {
+    expect(app('audit-bucket')).toBe('Shared');
+  });
+
+  it('lays out each app from its own first row', () => {
+    const at = (id: string) => {
+      const s = replay.services.find((n) => n.id === id);
+      return s && [s.column, s.row];
+    };
+    expect(at('orders-db-sg')).toEqual([0, 0]);
+    expect(at('orders-db')).toEqual([1, 0]);
+    expect(at('checkout')).toEqual([2, 0]);
+    expect(at('web')).toEqual([3, 0]);
+    expect(at('billing')?.[1]).toBe(0);
+    expect(at('reports')?.[1]).toBe(0);
+  });
+
+  it('groups nothing when no node names an app', () => {
+    const plain = replayFromChanges(
+      [change({ id: 'a', service: 'checkout' })],
+      ms('2026-12-30T04:00:00Z'),
+    );
+    expect(plain.services.map((s) => s.project)).toEqual([undefined]);
+  });
+});
+
+describe('groupedByProject', () => {
+  it('leaves a demo without apps as it was placed', () => {
+    expect(groupedByProject(testReplay)).toBe(testReplay);
+  });
+
+  it('lays a demo out again app by app when it names them', () => {
+    const named = {
+      ...testReplay,
+      services: testReplay.services.map((s) =>
+        s.column === 0 ? s : { ...s, project: s.id === 'reports' ? 'reporting' : 'store' },
+      ),
+    };
+    const grouped = groupedByProject(named);
+    const sg = grouped.services.find((s) => s.id === 'orders-db-sg');
+    expect(sg?.project).toBe('store');
+    expect(grouped.services.every((s) => s.project !== undefined)).toBe(true);
   });
 });
 

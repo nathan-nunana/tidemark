@@ -190,6 +190,8 @@ pub struct HealthReport {
     pub workload_kind: String,
     pub workload: String,
     pub service: String,
+    /// The app the workload is part of, when its labels say.
+    pub project: Option<String>,
     pub status: String,
     pub text: String,
     pub at: OffsetDateTime,
@@ -639,6 +641,7 @@ impl Store {
                 &mut report.text,
             ]
             .into_iter()
+            .chain(&mut report.project)
             .for_each(without_nul);
             let latest: Option<(String, String)> = sqlx::query_as(
                 "SELECT status, text FROM health \
@@ -656,14 +659,15 @@ impl Store {
             }
             sqlx::query(
                 "INSERT INTO health \
-                 (cluster, namespace, workload_kind, workload, service, status, text, at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (cluster, namespace, workload_kind, workload, service, project, status, text, at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(&report.cluster)
             .bind(&report.namespace)
             .bind(&report.workload_kind)
             .bind(&report.workload)
             .bind(&report.service)
+            .bind(&report.project)
             .bind(&report.status)
             .bind(&report.text)
             .bind(unix_millis(report.at))
@@ -878,8 +882,8 @@ impl Store {
         narrow: impl FnOnce(&mut Sql),
     ) -> anyhow::Result<Vec<HealthReport>> {
         let mut sql = Sql::new(
-            "SELECT cluster, namespace, workload_kind, workload, service, status, text, at \
-             FROM health WHERE ((at >= ",
+            "SELECT cluster, namespace, workload_kind, workload, service, project, status, text, \
+             at FROM health WHERE ((at >= ",
         );
         sql.bind(unix_millis(since));
         sql.push(" AND at <= ");
@@ -904,6 +908,7 @@ impl Store {
                     workload_kind: row.try_get("workload_kind")?,
                     workload: row.try_get("workload")?,
                     service: row.try_get("service")?,
+                    project: row.try_get("project")?,
                     status: row.try_get("status")?,
                     text: row.try_get("text")?,
                     at: from_unix_millis(row.try_get("at")?)?,
@@ -1875,6 +1880,7 @@ pub(crate) mod tests {
             workload_kind: "Deployment".into(),
             workload: "web".into(),
             service: "web".into(),
+            project: None,
             status: "failing".into(),
             text: "Back-off \0 restarting".into(),
             at: datetime!(2026-12-30 00:00 UTC),
@@ -1978,6 +1984,7 @@ pub(crate) mod tests {
             workload_kind: "Deployment".into(),
             workload: workload.into(),
             service: workload.into(),
+            project: None,
             status: "failing".into(),
             text: String::new(),
             at,
@@ -2736,6 +2743,7 @@ pub(crate) mod tests {
             workload_kind: "Deployment".into(),
             workload: workload.into(),
             service: workload.into(),
+            project: None,
             status: status.into(),
             text: status.into(),
             at,

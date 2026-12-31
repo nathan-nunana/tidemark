@@ -5,11 +5,11 @@
     { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "healthy": "Port 5432 open" },
     { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "healthy": "Healthy" },
     { "id": "reports-bucket", "name": "reports bucket", "kind": "AWS S3 bucket", "column": 0, "row": 3, "resource": "reports", "healthy": "Available" },
-    { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "healthy": "3 of 3 ready" },
-    { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "healthy": "4 of 4 ready" },
-    { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "healthy": "Next run 03:00" },
-    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "healthy": "2 of 2 ready" },
-    { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "healthy": "All pods ready" }
+    { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "project": "storefront", "healthy": "3 of 3 ready" },
+    { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "project": "storefront", "healthy": "4 of 4 ready" },
+    { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "project": "reporting", "healthy": "Next run 03:00" },
+    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "project": "storefront", "healthy": "2 of 2 ready" },
+    { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "project": "storefront", "healthy": "All pods ready" }
   ],
   "links": [
     ["orders-db-sg", "orders-db"],

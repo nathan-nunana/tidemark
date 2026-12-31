@@ -30,6 +30,8 @@ const MESSAGE_CHARS: usize = 200;
 const PENDING_WARNINGS: usize = 1000;
 /// The label a workload's service is read from, as for changes.
 const SERVICE_LABEL: &str = "app.kubernetes.io/name";
+/// The label naming the app a workload is part of, which groups the map.
+const PROJECT_LABEL: &str = "app.kubernetes.io/part-of";
 
 /// Pods a workload wants, how many of them are ready, how many run its
 /// current spec, and how many it has, old ones included.
@@ -62,6 +64,9 @@ pub struct HealthReport {
     pub workload_kind: String,
     pub workload: String,
     pub service: String,
+    /// The app the workload is part of, from its `app.kubernetes.io/part-of` label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub status: Status,
     pub text: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -88,6 +93,7 @@ struct Pending {
 #[derive(Debug)]
 struct Workload {
     service: String,
+    project: Option<String>,
     readiness: Readiness,
     warning: Option<(String, OffsetDateTime)>,
     reported: Option<(Status, String)>,
@@ -121,7 +127,7 @@ impl Board {
         kind: &str,
         namespace: &str,
         name: &str,
-        service: String,
+        (service, project): (String, Option<String>),
         readiness: Readiness,
         now: OffsetDateTime,
     ) -> Option<HealthReport> {
@@ -136,11 +142,13 @@ impl Board {
         let new = !self.workloads.contains_key(&key);
         let workload = self.workloads.entry(key.clone()).or_insert(Workload {
             service: service.clone(),
+            project: project.clone(),
             readiness,
             warning: None,
             reported: None,
         });
         workload.service = service;
+        workload.project = project;
         workload.readiness = readiness;
         if new {
             self.claim_pending(&key, now);
@@ -262,7 +270,7 @@ impl Board {
         workload.reported.as_ref()?;
         Some(self.report(
             key,
-            &workload.service,
+            (workload.service, workload.project),
             Status::Gone,
             "Deleted".to_owned(),
             now,
@@ -343,17 +351,17 @@ impl Board {
         if !moved {
             return None;
         }
-        let service = workload.service.clone();
+        let names = (workload.service.clone(), workload.project.clone());
         if let Some(workload) = self.workloads.get_mut(key) {
             workload.reported = Some((status, text.clone()));
         }
-        Some(self.report(key, &service, status, text, now))
+        Some(self.report(key, names, status, text, now))
     }
 
     fn report(
         &self,
         key: &Key,
-        service: &str,
+        (service, project): (String, Option<String>),
         status: Status,
         text: String,
         now: OffsetDateTime,
@@ -363,7 +371,8 @@ impl Board {
             namespace: key.namespace.clone(),
             workload_kind: key.kind.clone(),
             workload: key.name.clone(),
-            service: service.to_owned(),
+            service,
+            project,
             status,
             text,
             at: now,
@@ -435,16 +444,17 @@ impl Health {
                 .readiness()
                 .and_then(|readiness| {
                     let name = object.name_any();
-                    let service = object
-                        .labels()
+                    let labels = object.labels();
+                    let service = labels
                         .get(SERVICE_LABEL)
                         .cloned()
                         .unwrap_or_else(|| name.clone());
+                    let project = labels.get(PROJECT_LABEL).cloned();
                     board.workload(
                         &kind,
                         &object.namespace().unwrap_or_default(),
                         &name,
-                        service,
+                        (service, project),
                         readiness,
                         now,
                     )
@@ -562,7 +572,7 @@ mod tests {
                 "Deployment",
                 "shop",
                 "checkout",
-                "checkout".into(),
+                ("checkout".into(), None),
                 counts(ready, desired),
                 NOW,
             ))
@@ -575,13 +585,32 @@ mod tests {
     }
 
     #[test]
+    fn a_report_names_the_app_its_workload_is_part_of() {
+        let mut b = board();
+        let report = b
+            .workload(
+                "Deployment",
+                "shop",
+                "checkout",
+                ("checkout".into(), Some("shop".into())),
+                counts(3, 3),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(report.project.as_deref(), Some("shop"));
+        assert_eq!(serde_json::to_value(&report).unwrap()["project"], "shop");
+        let gone = b.deleted("Deployment", "shop", "checkout", NOW).unwrap();
+        assert_eq!(gone.project.as_deref(), Some("shop"));
+    }
+
+    #[test]
     fn a_pod_warning_explains_its_deployment() {
         let mut b = board();
         b.workload(
             "Deployment",
             "shop",
             "checkout",
-            "checkout".into(),
+            ("checkout".into(), None),
             counts(0, 2),
             NOW,
         );
@@ -589,7 +618,7 @@ mod tests {
             "Deployment",
             "shop",
             "checkout-worker",
-            "worker".into(),
+            ("worker".into(), None),
             counts(1, 1),
             NOW,
         );
@@ -625,7 +654,7 @@ mod tests {
                 "Deployment",
                 "shop",
                 "checkout-worker",
-                "worker".into(),
+                ("worker".into(), None),
                 counts(0, 1),
                 NOW,
             )
@@ -639,7 +668,14 @@ mod tests {
     #[test]
     fn the_first_warning_stays_the_reason_while_unhealthy() {
         let mut b = board();
-        b.workload("Deployment", "shop", "web", "web".into(), counts(0, 2), NOW);
+        b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            ("web".into(), None),
+            counts(0, 2),
+            NOW,
+        );
         let first = b.warning(
             "shop",
             "Pod",
@@ -669,7 +705,7 @@ mod tests {
             "Deployment",
             "shop",
             "web",
-            "web".into(),
+            ("web".into(), None),
             counts(1, 2),
             later + Duration::minutes(8),
         );
@@ -696,7 +732,7 @@ mod tests {
                 "Deployment",
                 "shop",
                 "checkout",
-                "checkout".into(),
+                ("checkout".into(), None),
                 rolling,
                 NOW,
             ))
@@ -735,7 +771,14 @@ mod tests {
             pods: 2,
         };
         assert_eq!(
-            summary(b.workload("Deployment", "shop", "web", "web".into(), rolling, NOW)),
+            summary(b.workload(
+                "Deployment",
+                "shop",
+                "web",
+                ("web".into(), None),
+                rolling,
+                NOW
+            )),
             Some((Status::Healthy, "1 of 1 ready".into()))
         );
         let report = b.warning(
@@ -755,7 +798,7 @@ mod tests {
         );
         let done = Readiness { pods: 1, ..rolling };
         assert_eq!(
-            summary(b.workload("Deployment", "shop", "web", "web".into(), done, NOW)),
+            summary(b.workload("Deployment", "shop", "web", ("web".into(), None), done, NOW)),
             Some((Status::Healthy, "1 of 1 ready".into())),
             "once the old pod is gone the rollout is done"
         );
@@ -777,7 +820,7 @@ mod tests {
             "Deployment",
             "shop",
             "search",
-            "search".into(),
+            ("search".into(), None),
             counts(0, 2),
             NOW,
         );
@@ -794,13 +837,27 @@ mod tests {
     #[test]
     fn pod_names_must_fit_the_controllers_pattern() {
         let mut b = board();
-        b.workload("Deployment", "shop", "web", "web".into(), counts(0, 1), NOW);
-        b.workload("StatefulSet", "shop", "db", "db".into(), counts(0, 1), NOW);
+        b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            ("web".into(), None),
+            counts(0, 1),
+            NOW,
+        );
+        b.workload(
+            "StatefulSet",
+            "shop",
+            "db",
+            ("db".into(), None),
+            counts(0, 1),
+            NOW,
+        );
         b.workload(
             "DaemonSet",
             "shop",
             "logs",
-            "logs".into(),
+            ("logs".into(), None),
             counts(0, 1),
             NOW,
         );
@@ -833,7 +890,14 @@ mod tests {
     #[test]
     fn a_warning_dated_ahead_counts_from_now() {
         let mut b = board();
-        b.workload("Deployment", "shop", "web", "web".into(), counts(0, 1), NOW);
+        b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            ("web".into(), None),
+            counts(0, 1),
+            NOW,
+        );
         let ahead = NOW + Duration::days(365);
         assert!(
             b.warning("shop", "Deployment", "web", "BackOff".into(), ahead, NOW)
@@ -844,7 +908,7 @@ mod tests {
             "Deployment",
             "shop",
             "web",
-            "web".into(),
+            ("web".into(), None),
             counts(0, 1),
             later,
         );
@@ -858,7 +922,14 @@ mod tests {
     #[test]
     fn old_warnings_are_ignored_and_fade() {
         let mut b = board();
-        b.workload("Deployment", "shop", "web", "web".into(), counts(0, 1), NOW);
+        b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            ("web".into(), None),
+            counts(0, 1),
+            NOW,
+        );
         let old = NOW - Duration::minutes(11);
         assert_eq!(
             b.warning("shop", "Deployment", "web", "Old".into(), old, NOW),
@@ -875,7 +946,7 @@ mod tests {
             "Deployment",
             "shop",
             "web",
-            "web".into(),
+            ("web".into(), None),
             counts(0, 1),
             later,
         );
@@ -888,8 +959,22 @@ mod tests {
     #[test]
     fn deleted_workloads_and_ones_a_relist_misses_are_gone() {
         let mut b = board();
-        b.workload("Deployment", "shop", "web", "web".into(), counts(1, 1), NOW);
-        b.workload("Deployment", "shop", "api", "api".into(), counts(1, 1), NOW);
+        b.workload(
+            "Deployment",
+            "shop",
+            "web",
+            ("web".into(), None),
+            counts(1, 1),
+            NOW,
+        );
+        b.workload(
+            "Deployment",
+            "shop",
+            "api",
+            ("api".into(), None),
+            counts(1, 1),
+            NOW,
+        );
         let gone = b.deleted("Deployment", "shop", "web", NOW).unwrap();
         assert_eq!((gone.status, gone.text.as_str()), (Status::Gone, "Deleted"));
 
