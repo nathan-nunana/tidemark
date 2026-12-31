@@ -1,6 +1,13 @@
 use std::sync::Arc;
 
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, header},
+    middleware,
+    response::Response,
+    routing::get,
+};
 use serde::Serialize;
 use tidemark_core::Redactor;
 
@@ -84,7 +91,41 @@ pub fn router(state: AppState) -> Router {
         .merge(api::routes(&state))
         .merge(auth::routes())
         .fallback(get(ui::serve))
+        .layer(middleware::map_response_with_state(
+            state.clone(),
+            security_headers,
+        ))
         .with_state(state)
+}
+
+/// What every answer on the read listener carries: pages run only Tidemark's
+/// own scripts and styles and can't be framed, nothing is sniffed as another
+/// type, URLs stay out of other sites' logs, and over HTTPS browsers keep to
+/// HTTPS.
+async fn security_headers(State(state): State<AppState>, mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; \
+             form-action 'self'; object-src 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if state.oidc.as_deref().is_some_and(auth::Oidc::https) {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
 }
 
 /// The intake listener's router: agent ingest, GitLab webhooks and the
@@ -128,5 +169,35 @@ mod tests {
         assert_eq!(json["status"], "ok");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(json["demo"], false);
+    }
+
+    #[tokio::test]
+    async fn pages_and_reads_carry_the_security_headers() {
+        let local = AppState::new(crate::store::tests::memory_store().await, None);
+        let mut signed_in = local.clone();
+        signed_in.oidc = Some(Arc::new(crate::auth::tests::offline(
+            crate::teams::Teams::default(),
+            "https://tm.example.com/",
+        )));
+        for (state, https) in [(local, false), (signed_in, true)] {
+            for path in ["/", "/v1/me"] {
+                let request = Request::get(path)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router(state.clone()).oneshot(request).await.unwrap();
+                let headers = response.headers();
+                let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+                assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+                assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+                assert_eq!(
+                    headers.contains_key(header::STRICT_TRANSPORT_SECURITY),
+                    https,
+                    "{path}: HSTS only over HTTPS"
+                );
+            }
+        }
     }
 }

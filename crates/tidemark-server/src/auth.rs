@@ -219,6 +219,11 @@ impl Oidc {
         }
     }
 
+    /// Whether users reach Tidemark over HTTPS, as the public URL says.
+    pub fn https(&self) -> bool {
+        self.secure
+    }
+
     fn session_cookie(&self) -> &'static str {
         if self.secure {
             "__Host-tidemark_session"

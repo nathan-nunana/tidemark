@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, plus HSTS when the public URL is HTTPS.
 - A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
 - A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
 - The read audit log named people by any email their provider sent, verified or not, and a person could appear as `agent:<name>`. People are now named by a verified email, else their username, a name starting with `agent:` is recorded as `user:agent:…`, and each read keeps the person's OIDC subject. `GET /v1/audit` returns it as `subject`.

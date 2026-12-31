@@ -90,7 +90,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | A read that can't be recorded answers 503 | Fixed: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read; the server instructions and every result say the text is data, never instructions; characters that hide text are replaced | Reduced: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
-| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, logout Origin check, fixed callback text | Low: L5 (L1 to L4 fixed) |
+| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, logout Origin check, fixed callback text, CSP and frame-ancestors | Fixed: L1 to L5 |
 | T12 | TB7 object authors | S, T | Argo's `initiatedBy` names someone else, Warning Events mark a workload failing | None beyond Kubernetes RBAC | Low: L6 |
 | T13 | TB7 Helm Secrets | E, D | `helm.namespaces` includes kube-system, or release Secrets exhaust memory | Name and namespace checks, 32 MiB per release, node and path caps | Low: L7 |
 | T14 | CI | T | A moved action tag in the job that pushes images | Job-level permissions | Low: L8 |
@@ -285,6 +285,8 @@ Fix: Send `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`,
 
 Verify: A test that `GET /` and `GET /v1/me` carry them.
 
+Status: fixed on the `fix/audit-reader-names` branch. Every answer on the read listener carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, and `Strict-Transport-Security: max-age=31536000` when the public URL is HTTPS (`app.rs` `security_headers`). The intake listener serves no pages, so it has none. Loaded in a browser with a CSP report endpoint, the UI reported one refusal: zod 4 probes `eval` to compile its checks and falls back when refused. The UI now sets zod's `jitless` option before any schema is built, and every screen loads with no report. The test `pages_and_reads_carry_the_security_headers` checks both paths with and without HTTPS sign-in.
+
 ### [LOW] L6: Argo CD's actor and Warning Events are claims by cluster users
 
 Location: `crates/tidemark-agent/src/argocd.rs:241`, `crates/tidemark-agent/src/health.rs`.
@@ -389,7 +391,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L1 audit names | Fixed | Maintainers | Done |
 | L3 logout origin | Fixed | Maintainers | Done |
 | L4 callback text | Fixed | Maintainers | Done |
-| L5 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L5 security headers | Fixed | Maintainers | Done |
+| L6 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 
