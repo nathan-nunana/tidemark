@@ -46,7 +46,7 @@ Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it neve
 
 ## The tm CLI
 
-`tm` reads a running server. It reaches `http://127.0.0.1:7800` unless `TIDEMARK_URL` says otherwise, and sends `TIDEMARK_TOKEN`, an agent token from the teams file, when sign-in is on.
+`tm` reads a running server. Without a token it reaches a server without sign-in at `http://127.0.0.1:7800`. With sign-in on, set `TIDEMARK_TOKEN` to an agent token from the teams file and `TIDEMARK_URL` to the server it is for; `tm` refuses a token without a URL.
 
 ```bash
 cargo run -p tidemark-cli -- changes --ns payments --since 2h
