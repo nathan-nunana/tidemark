@@ -21,7 +21,10 @@ use crate::{
     gitlab::{Gitlab, Hook},
     store::{IngestError, IngestOutcome},
 };
+use std::time::Duration;
+
 use tidemark_core::IncomingChange;
+use tokio::sync::Semaphore;
 
 /// GitLab sends the webhook's secret token in this header.
 const TOKEN_HEADER: &str = "x-gitlab-token";
@@ -39,29 +42,58 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(
             Router::new()
                 .route("/v1/webhooks/github", post(github))
-                .route_layer(middleware::from_fn(require_github_signature))
+                .route_layer(middleware::from_fn_with_state(state.clone(), guard_github))
                 .layer(DefaultBodyLimit::max(MAX_GITHUB_BODY_BYTES)),
         )
 }
 
-/// Refuses a GitHub request without a well-formed signature before the body
-/// is read, so only a sender that looks like GitHub can make the server
-/// buffer a large one. The handler checks the signature itself.
-async fn require_github_signature(request: Request, next: Next) -> Result<Response, ApiError> {
+/// GitHub deliveries read at once. The signature covers the whole body, so
+/// each is buffered before it can be checked; this bounds that memory.
+const GITHUB_AT_ONCE: usize = 4;
+/// GitHub gives up on a delivery after 10 seconds, so a slower sender isn't
+/// GitHub and loses its turn.
+const GITHUB_DELIVERY_TIME: Duration = Duration::from_secs(20);
+
+/// Checks what it can before the body is read: GitHub webhooks are on and
+/// the signature header is well formed. Anyone can forge a well-formed
+/// header, so deliveries also take turns, at most [`GITHUB_AT_ONCE`] at a
+/// time and each within [`GITHUB_DELIVERY_TIME`]; the handler checks the
+/// signature itself. A delivery waits for its turn rather than being
+/// refused, because GitHub doesn't resend a refused one.
+async fn guard_github(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    static TURNS: Semaphore = Semaphore::const_new(GITHUB_AT_ONCE);
+    if state.github_secret.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub webhooks are off; start the server with --github-webhook-secret",
+        ));
+    }
     let well_formed = request
         .headers()
         .get(SIGNATURE_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("sha256="))
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if well_formed {
-        Ok(next.run(request).await)
-    } else {
-        Err(ApiError::new(
+    if !well_formed {
+        return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "missing or wrong X-Hub-Signature-256",
-        ))
+        ));
     }
+    let _turn = TURNS
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+    tokio::time::timeout(GITHUB_DELIVERY_TIME, next.run(request))
+        .await
+        .map_err(|_| {
+            tracing::warn!("a GitHub delivery took too long to arrive; refused it");
+            ApiError::new(StatusCode::REQUEST_TIMEOUT, "the delivery took too long")
+        })
 }
 
 fn gitlab_routes(state: &AppState) -> Router<AppState> {
@@ -440,21 +472,26 @@ mod tests {
         };
 
         let polled = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&polled);
-        let stream = futures_util::stream::poll_fn(move |_| {
-            flag.store(true, Ordering::SeqCst);
-            std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
-        });
-        let request = Request::post("/v1/webhooks/github")
-            .header("X-GitHub-Event", "push")
-            .header("X-Hub-Signature-256", "sha256=nope")
-            .body(Body::from_stream(stream))
-            .unwrap();
-        let (status, _) = deliver(&github_state().await, request).await;
+        let request = |signature: &str| {
+            let flag = Arc::clone(&polled);
+            let unread = futures_util::stream::poll_fn(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
+            });
+            Request::post("/v1/webhooks/github")
+                .header("X-GitHub-Event", "push")
+                .header("X-Hub-Signature-256", signature)
+                .body(Body::from_stream(unread))
+                .unwrap()
+        };
+        let (status, _) = deliver(&github_state().await, request("sha256=nope")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let off = AppState::new(memory_store().await, None);
+        let (status, _) = deliver(&off, request(&format!("sha256={}", "0".repeat(64)))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             !polled.load(Ordering::SeqCst),
-            "body was read before the signature was checked"
+            "body was read before the checks"
         );
     }
 }
