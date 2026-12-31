@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
+import { type Gap, fetchGaps, formatClock } from './changes.ts';
 import {
   type SourceRow,
   describeExtraPermissions,
@@ -42,63 +43,175 @@ function Message({ children }: { children: ReactNode }) {
   );
 }
 
+function useGaps(): Gap[] {
+  const [gaps, setGaps] = useState<Gap[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchGaps('since=2h', { signal: controller.signal }).then(
+      (found) => {
+        if (!controller.signal.aborted) setGaps(found);
+      },
+      () => undefined,
+    );
+    return () => {
+      controller.abort();
+    };
+  }, []);
+  return gaps;
+}
+
+const th = 'px-4 py-3 font-medium';
+const td = 'border-line border-t px-4 py-3';
+
 function SourceTable({ rows }: { rows: SourceRow[] }) {
+  const gaps = useGaps();
+  const agents = rows.filter((row) => row.source === 'kubernetes' && row.name !== undefined);
   return (
     <div className="max-w-[1080px] px-6 pt-6 pb-10">
       <p className="text-t2 mt-0 mb-4 max-w-[64ch]">
-        Where changes come from, whether they say who made them, and how long they are kept.
+        Where changes come from, whether each can say who made them, and how long they are kept.
       </p>
-      <table className="bg-surface w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left">
+      <table
+        aria-label="Sources"
+        className="bg-surface w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
+      >
         <thead className="text-t3">
           <tr>
-            <th className="px-4 py-3 font-medium">Source</th>
-            <th className="px-4 py-3 font-medium">Names who</th>
-            <th className="px-4 py-3 font-medium whitespace-nowrap">Last event</th>
-            <th className="px-4 py-3 font-medium whitespace-nowrap">Kept for</th>
+            <th scope="col" className={th}>
+              Source
+            </th>
+            <th scope="col" className={th}>
+              Says who made a change
+            </th>
+            <th scope="col" className={th}>
+              Status
+            </th>
+            <th scope="col" className={`${th} text-right whitespace-nowrap`}>
+              Last change
+            </th>
+            <th scope="col" className={`${th} text-right whitespace-nowrap`}>
+              Kept for
+            </th>
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
-            <tr key={row.source + (row.name ?? '')} className="border-line align-top">
-              <td className="border-line border-t px-4 py-3">
-                <div className="font-medium">{sourceTitle(row)}</div>
-                <Status row={row} />
-              </td>
-              <td className="border-line border-t px-4 py-3">
-                <div>{describeNamesWho(row)}</div>
-                <div className="text-t3">{row.how}</div>
-              </td>
-              <td className="border-line border-t px-4 py-3 whitespace-nowrap">
-                {row.last_event === null ? (
-                  <span className="text-t3">None yet</span>
-                ) : (
-                  formatWhen(row.last_event)
-                )}
-              </td>
-              <td className="border-line border-t px-4 py-3 whitespace-nowrap">
-                {String(row.retention_days)} {row.retention_days === 1 ? 'day' : 'days'}
-              </td>
-            </tr>
-          ))}
+          {rows.map((row) => {
+            const says = describeNamesWho(row);
+            return (
+              <tr key={row.source + (row.name ?? '')} className="align-top">
+                <td className={`${td} font-semibold`}>{sourceTitle(row)}</td>
+                <td className={td}>
+                  <span
+                    className={`font-semibold ${says === 'No' || says === 'Not reported' ? 'text-t3' : ''}`}
+                  >
+                    {says}
+                  </span>
+                  <span className="text-t3 block">{row.how}</span>
+                </td>
+                <td className={td}>
+                  <Status row={row} gaps={gaps} />
+                </td>
+                <td className={`${td} text-right whitespace-nowrap tabular-nums`}>
+                  {row.last_event === null ? (
+                    <span className="text-t3">None yet</span>
+                  ) : (
+                    formatWhen(row.last_event)
+                  )}
+                </td>
+                <td className={`${td} text-right whitespace-nowrap`}>
+                  {String(row.retention_days)} {row.retention_days === 1 ? 'day' : 'days'}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
+
+      {agents.length > 0 && (
+        <>
+          <h2 className="text-title mt-8 mb-3 font-semibold">Agents</h2>
+          <table
+            aria-label="Agents"
+            className="bg-surface w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
+          >
+            <thead className="text-t3">
+              <tr>
+                <th scope="col" className={th}>
+                  Cluster
+                </th>
+                <th scope="col" className={th}>
+                  Reads who made changes from
+                </th>
+                <th scope="col" className={th}>
+                  Can do beyond reading
+                </th>
+                <th scope="col" className={`${th} text-right whitespace-nowrap`}>
+                  Last heard
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {agents.map((row) => {
+                const extra = describeExtraPermissions(row);
+                const gap = gaps.filter((g) => g.cluster === row.name).at(-1);
+                return (
+                  <tr key={row.name} className="align-top">
+                    <td className={`${td} font-semibold`}>{row.name}</td>
+                    <td className={td}>{row.how}</td>
+                    <td className={td}>
+                      {extra === null ? (
+                        'Nothing'
+                      ) : (
+                        <span className="text-affected max-w-[48ch]">{extra}</span>
+                      )}
+                    </td>
+                    <td className={`${td} text-right whitespace-nowrap tabular-nums`}>
+                      {row.last_heard === undefined ? (
+                        <span className="text-affected">Never</span>
+                      ) : (
+                        formatWhen(row.last_heard)
+                      )}
+                      {gap?.to !== undefined && (
+                        <span className="text-t3 block">
+                          Offline {formatClock(gap.from)} to {formatClock(gap.to)}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </>
+      )}
     </div>
   );
 }
 
-/** An offline agent, or one that can do more than read, in words. */
-function Status({ row }: { row: SourceRow }) {
-  if (row.source !== 'kubernetes') return null;
-  if (row.last_heard === undefined) {
-    return <div className="text-affected">No agent heartbeat, so changes may be missing</div>;
+/**
+ * How a source is doing, in words. Only an agent sends heartbeats; the
+ * others are known by the changes they send.
+ */
+function Status({ row, gaps }: { row: SourceRow; gaps: Gap[] }) {
+  if (row.source !== 'kubernetes') {
+    return row.last_event === null ? (
+      <span className="text-t3">Nothing received yet</span>
+    ) : (
+      <span className="text-t3">Receiving</span>
+    );
   }
-  const extra = describeExtraPermissions(row);
-  return (
-    <>
-      {row.offline && (
-        <div className="text-failing">Agent offline since {formatWhen(row.last_heard)}</div>
-      )}
-      {extra !== null && <div className="text-affected max-w-[48ch]">{extra}</div>}
-    </>
+  if (row.last_heard === undefined) {
+    return <span className="text-affected">No agent heartbeat, so changes may be missing</span>;
+  }
+  if (row.offline) {
+    return <span className="text-failing">Offline since {formatWhen(row.last_heard)}</span>;
+  }
+  const gap = gaps.filter((g) => g.cluster === row.name && g.to !== undefined).at(-1);
+  return gap?.to !== undefined ? (
+    <span className="text-affected">
+      Online, after being offline {formatClock(gap.from)} to {formatClock(gap.to)}
+    </span>
+  ) : (
+    <span className="text-t3">Online</span>
   );
 }

@@ -103,11 +103,19 @@ describe('App', () => {
       ),
     );
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Sources/ }));
     expect(await screen.findByText('Kubernetes staging')).toBeInTheDocument();
-    expect(screen.getByText(/^Agent offline since/)).toBeInTheDocument();
-    expect(screen.getByText('No audit log reader, so actors are unknown')).toBeInTheDocument();
+    const sources = screen.getByRole('table', { name: 'Sources' });
+    expect(within(sources).getByText(/^Offline since/)).toHaveClass('text-failing');
+    expect(within(sources).getByText('No')).toHaveClass('text-t3');
+    expect(within(sources).getByText('Yes')).not.toHaveClass('text-t3');
+    expect(within(sources).getByText('Receiving')).toBeInTheDocument();
+    expect(
+      within(sources).getByText('No audit log reader, so actors are unknown'),
+    ).toBeInTheDocument();
     expect(screen.getByText('None yet')).toBeInTheDocument();
+    const agents = screen.getByRole('table', { name: 'Agents' });
+    expect(within(agents).getByRole('row', { name: /^staging/ })).toHaveTextContent('Nothing');
     expect(screen.getByText('30 days')).toBeInTheDocument();
     expect(screen.getByText('1 day')).toBeInTheDocument();
   });
@@ -171,9 +179,15 @@ describe('App', () => {
     const row = await screen.findByRole('button', { name: /What changed before CheckoutErrors\?/ });
     expect(row).toHaveTextContent('Asked by holmes with changes_before_alert');
     expect(row).toHaveTextContent('1 likely cause');
-    fireEvent.click(row);
-    expect(screen.getByText('GET /v1/alerts/7/causes')).toBeInTheDocument();
-    expect(screen.getByText('94 points')).toBeInTheDocument();
+    // The latest call is open, with each read's status and size.
+    expect(row).toHaveAttribute('aria-expanded', 'true');
+    const reads = screen.getByRole('region', { name: 'Reads Tidemark answered' });
+    expect(reads).toHaveTextContent('2 reads Tidemark answered');
+    expect(within(reads).getByText('GET /v1/alerts/7/causes').closest('li')).toHaveTextContent(
+      /200300 B$/,
+    );
+    const got = screen.getByRole('region', { name: 'What it got back' });
+    expect(got).toHaveTextContent('94 points');
     expect(screen.getByText('A config change')).toBeInTheDocument();
     expect(screen.getByText(/Older calls from the last 24 hours/)).toBeInTheDocument();
   });
