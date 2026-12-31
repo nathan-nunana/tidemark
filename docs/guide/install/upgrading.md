@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.3.0 to the next release
+
+Upgrade the server before the agents. Agents now send a workload's `app.kubernetes.io/part-of` label with its health, and a 0.3.0 server refuses a report with a field it doesn't know, so a new agent's reports for labelled workloads fail until the server is upgraded.
+
 ## From 0.1.0 to 0.3.0
 
 Check out the new tag, then upgrade the server, then each cluster's agent. Use `--reset-then-reuse-values` (Helm 3.14 or later), not `--reuse-values`: it starts from the new chart's defaults and applies the values you set before, while `--reuse-values` skips the new defaults and the server's chart fails to render. The server migrates its database when it starts, so back it up first.

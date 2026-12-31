@@ -84,6 +84,9 @@ struct Report {
     workload_kind: WorkloadKind,
     workload: String,
     service: String,
+    /// The app the workload is part of, from its `app.kubernetes.io/part-of` label.
+    #[serde(default)]
+    project: Option<String>,
     status: Status,
     text: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -136,7 +139,8 @@ async fn report(
             &report.service,
         ];
         if names
-            .iter()
+            .into_iter()
+            .chain(&report.project)
             .any(|name| name.trim().is_empty() || name.len() > MAX_NAME_BYTES)
             || report.text.len() > MAX_TEXT_BYTES
         {
@@ -155,6 +159,7 @@ async fn report(
             workload_kind: report.workload_kind.name().to_owned(),
             workload: name(&report.workload),
             service: name(&report.service),
+            project: report.project.as_deref().map(name),
             status: report.status.wire_name().to_owned(),
             // A report from the future would stay the workload's latest
             // until that time came, hiding every real one after it.
@@ -179,6 +184,8 @@ struct WorkloadRef {
     workload_kind: String,
     workload: String,
     service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
 }
 
 /// A workload was affected or failing from `from` until `to`, or still is
@@ -241,6 +248,7 @@ fn list(history: &[HealthReport], since: OffsetDateTime) -> SpanList {
         workload_kind: report.workload_kind.clone(),
         workload: report.workload.clone(),
         service: report.service.clone(),
+        project: report.project.clone(),
     };
     let same = |a: &HealthReport, b: &HealthReport| {
         a.cluster == b.cluster
@@ -360,6 +368,35 @@ mod tests {
             span["to"].is_string(),
             "the healthy report ended it: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_app_a_workload_is_part_of_comes_back_with_it() {
+        let state = AppState::new(memory_store().await, Some("dev".into()));
+        let now = OffsetDateTime::now_utc();
+        let mut labelled = report("shop", "checkout", "failing", "0 of 3 ready", now);
+        labelled["project"] = json!("storefront");
+        let unlabelled = report("shop", "orders", "healthy", "2 of 2 ready", now);
+        let (status, body) = send(state.clone(), post(&json!([labelled, unlabelled]))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let request = Request::get("/v1/health-spans?since=1h")
+            .body(Body::empty())
+            .unwrap();
+        let (_, body) = send(state.clone(), request).await;
+        assert_eq!(body["spans"][0]["project"], "storefront", "{body}");
+        let orders = body["workloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["workload"] == "orders")
+            .unwrap();
+        assert!(orders.get("project").is_none(), "{body}");
+
+        let mut blank = report("shop", "web", "healthy", "1 of 1 ready", now);
+        blank["project"] = json!(" ");
+        let (status, _) = send(state, post(&json!([blank]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

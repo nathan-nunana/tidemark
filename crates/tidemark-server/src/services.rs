@@ -28,6 +28,10 @@ struct Service {
     /// when they carry no label or tag naming it.
     #[serde(default)]
     resources: BTreeSet<String>,
+    /// The app this service is part of, which groups the Replay map. It wins
+    /// over a workload's `app.kubernetes.io/part-of` label.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 /// One service depending on another service or resource.
@@ -62,6 +66,12 @@ impl Services {
                 valid_name(name),
                 "a service name must be 1 to {MAX_NAME_BYTES} bytes, not blank"
             );
+            if let Some(project) = &service.project {
+                ensure!(
+                    valid_name(project),
+                    "{name} has a project that is blank or over {MAX_NAME_BYTES} bytes"
+                );
+            }
             for dependency in &service.depends_on {
                 ensure!(
                     valid_name(dependency),
@@ -82,6 +92,7 @@ impl Services {
                 .or_insert_with(|| Service {
                     depends_on: BTreeSet::new(),
                     resources: BTreeSet::new(),
+                    project: None,
                 })
                 .depends_on
                 .insert(to.to_owned());
@@ -141,6 +152,14 @@ impl Services {
         None
     }
 
+    /// The app each service names, by service.
+    pub fn projects(&self) -> BTreeMap<String, String> {
+        self.services
+            .iter()
+            .filter_map(|(name, service)| Some((name.clone(), service.project.clone()?)))
+            .collect()
+    }
+
     /// Every dependency, sorted by service and then by what it depends on.
     pub fn links(&self) -> Vec<Link> {
         self.services
@@ -190,6 +209,24 @@ mod tests {
                 link("orders", "orders-db"),
             ]
         );
+    }
+
+    #[test]
+    fn names_the_app_each_service_is_part_of() {
+        let services = Services::parse(
+            "services:
+  checkout:
+    project: storefront
+    depends_on: [orders-db]
+  orders-db: {}
+",
+        )
+        .unwrap();
+        assert_eq!(
+            services.projects(),
+            BTreeMap::from([("checkout".into(), "storefront".into())])
+        );
+        assert!(Services::parse("services:\n  checkout:\n    project: ' '\n").is_err());
     }
 
     #[test]

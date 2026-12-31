@@ -34,7 +34,7 @@ export const changeSchema = z.object({
   kind: z.string(),
   action: z.string(),
   actor: z.string(),
-  target: z.object({ name: z.string().optional() }).optional(),
+  target: z.object({ name: z.string().optional(), namespace: z.string().optional() }).optional(),
   service: z.string().optional(),
   summary: z.string(),
   diff: z.unknown().optional(),

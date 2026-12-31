@@ -20,6 +20,8 @@ const mapServiceSchema = z.object({
   row: z.number().int().min(0),
   service: z.string().optional(),
   resource: z.string().optional(),
+  /** The app the node is part of. With it, the map draws a box per app. */
+  project: z.string().optional(),
   healthy: z.string(),
 });
 
@@ -55,6 +57,8 @@ const workloadFields = {
   workload_kind: z.string(),
   workload: z.string(),
   service: z.string(),
+  /** The workload's `app.kubernetes.io/part-of` label. */
+  project: z.string().optional(),
   text: z.string(),
 };
 
@@ -94,10 +98,17 @@ const noHealth: HealthList = { spans: [], workloads: [] };
 
 const linkListSchema = z.object({
   links: z.array(z.object({ from: z.string(), to: z.string() })),
+  projects: z.record(z.string(), z.string()).optional(),
 });
 
 /** What each service depends on, from the server's services file. */
 export type ServiceLink = z.infer<typeof linkListSchema>['links'][number];
+
+/** The app each service is part of, from the services file's `project:` keys. */
+export type Projects = Readonly<Record<string, string>>;
+
+/** The group for nodes whose dependents span apps, or that nothing places. */
+export const SHARED = 'Shared';
 
 export type Replay = z.infer<typeof replaySchema>;
 export type MapService = Replay['services'][number];
@@ -265,11 +276,14 @@ async function fetchHealth(init: RequestInit): Promise<HealthList> {
   return healthListSchema.parse(await response.json());
 }
 
-/** Links from the services file. A server that can't answer has none. */
-async function fetchLinks(init: RequestInit): Promise<ServiceLink[]> {
+/** Links and apps from the services file. A server that can't answer has none. */
+async function fetchLinks(
+  init: RequestInit,
+): Promise<{ links: ServiceLink[]; projects: Projects }> {
   const response = await fetch('/v1/service-links', init);
-  if (!response.ok) return [];
-  return linkListSchema.parse(await response.json()).links;
+  if (!response.ok) return { links: [], projects: {} };
+  const { links, projects = {} } = linkListSchema.parse(await response.json());
+  return { links, projects };
 }
 
 /** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
@@ -284,7 +298,7 @@ async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
  * and the links the services file names.
  */
 async function recorded(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps, health, links, alerts] = await Promise.all([
+  const [response, gaps, health, { links, projects }, alerts] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
     fetchHealth(init),
@@ -309,7 +323,7 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now(), health, links, alerts),
+    replay: replayFromChanges(changes, Date.now(), health, links, alerts, projects),
     changes,
     gaps,
     health: health.workloads.length > 0 || health.spans.length > 0,
@@ -375,6 +389,78 @@ export function layOut(
   return place;
 }
 
+/**
+ * Lays out each app on its own, so its nodes read left to right in its box.
+ * Links between apps don't move anything; they are drawn across the boxes.
+ */
+function layOutByProject(
+  ids: readonly string[],
+  outside: ReadonlySet<string>,
+  flow: readonly (readonly [string, string])[],
+  project: ReadonlyMap<string, string>,
+): Map<string, { column: number; row: number }> {
+  if (project.size === 0) return layOut(ids, outside, flow);
+  const place = new Map<string, { column: number; row: number }>();
+  for (const group of new Set(project.values())) {
+    const members = ids.filter((id) => project.get(id) === group);
+    const inside = flow.filter(([a, b]) => project.get(a) === group && project.get(b) === group);
+    for (const [id, p] of layOut(members, outside, inside)) place.set(id, p);
+  }
+  return place;
+}
+
+/**
+ * Each node's app: the one the services file names, else its workload's
+ * part-of label, else its namespace. A node with none of those, such as an
+ * AWS resource, joins the app of what depends on it when that is one app,
+ * and the shared group otherwise. When no node names an app, nothing is
+ * grouped.
+ */
+export function projectsOf(
+  ids: readonly string[],
+  own: ReadonlyMap<string, string>,
+  flow: readonly (readonly [string, string])[],
+): Map<string, string> {
+  if (!ids.some((id) => own.has(id))) return new Map();
+  const found = new Map<string, string>();
+  // Follows dependents down a chain, such as a security group to a database
+  // to a service. A cycle stops at the node it started from.
+  const appOf = (id: string, seen: ReadonlySet<string>): string => {
+    const known = own.get(id) ?? found.get(id);
+    if (known !== undefined) return known;
+    const dependents = flow.filter(([from, to]) => from === id && !seen.has(to));
+    const apps = new Set(dependents.map(([, to]) => appOf(to, new Set([...seen, id]))));
+    const [only] = apps;
+    const app = apps.size === 1 && only !== undefined ? only : SHARED;
+    found.set(id, app);
+    return app;
+  };
+  return new Map(ids.map((id) => [id, appOf(id, new Set([id]))]));
+}
+
+/**
+ * The demo places its nodes by hand. When they name apps, they are laid out
+ * again, app by app, the way a recorded replay is.
+ */
+export function groupedByProject(replay: Replay): Replay {
+  const own = new Map(
+    replay.services.flatMap((s) => (s.project === undefined ? [] : [[s.id, s.project] as const])),
+  );
+  if (own.size === 0) return replay;
+  const ids = replay.services.map((s) => s.id);
+  const outside = new Set(replay.services.filter((s) => s.column === 0).map((s) => s.id));
+  const project = projectsOf(ids, own, replay.links);
+  const place = layOutByProject(ids, outside, replay.links, project);
+  return {
+    ...replay,
+    services: replay.services.map((s) => ({
+      ...s,
+      ...place.get(s.id),
+      project: project.get(s.id) ?? SHARED,
+    })),
+  };
+}
+
 /** Sources whose changes happen outside the cluster, drawn in the first column. */
 const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform']);
 
@@ -392,6 +478,7 @@ export function replayFromChanges(
   health: HealthList = noHealth,
   links: readonly ServiceLink[] = [],
   alerts: readonly RecordedAlert[] = [],
+  projects: Projects = {},
 ): Replay {
   const nodes = new Map<
     string,
@@ -438,7 +525,23 @@ export function replayFromChanges(
       .filter(([, node]) => node.source && node.source !== 'alert' && OUTSIDE.has(node.source))
       .map(([id]) => id),
   );
-  const place = layOut([...nodes.keys()], outside, flow);
+  // The services file wins over the part-of label, which wins over the namespace.
+  const own = new Map<string, string>();
+  for (const change of changes) {
+    const id = change.service ?? change.target?.name;
+    const namespace = change.target?.namespace;
+    if (id !== undefined && namespace !== undefined) own.set(id, namespace);
+  }
+  for (const workload of [...health.workloads, ...health.spans]) {
+    own.set(workload.service, workload.namespace);
+  }
+  for (const workload of [...health.workloads, ...health.spans]) {
+    if (workload.project !== undefined) own.set(workload.service, workload.project);
+  }
+  for (const [service, project] of Object.entries(projects)) own.set(service, project);
+  const ids = [...nodes.keys()];
+  const project = projectsOf(ids, own, flow);
+  const place = layOutByProject(ids, outside, flow, project);
   const services = [...nodes.entries()].map(([id, node]): MapService => {
     const { column, row } = place.get(id) ?? { column: 1, row: 0 };
     return {
@@ -454,6 +557,7 @@ export function replayFromChanges(
       row,
       ...(node.service === undefined ? {} : { service: node.service }),
       ...(node.resource === undefined ? {} : { resource: node.resource }),
+      ...(project.has(id) ? { project: project.get(id) } : {}),
       healthy:
         [
           current.get(id),
@@ -555,7 +659,7 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
     if (!response.ok) {
       return { state: 'failed', reason: `The server answered ${String(response.status)}` };
     }
-    const replay = replaySchema.parse(await response.json());
+    const replay = groupedByProject(replaySchema.parse(await response.json()));
     // `until` is exclusive, so ask for one millisecond past the end.
     const until = new Date(ms(replay.end) + 1).toISOString();
     const query = new URLSearchParams({ since: replay.start, until, limit: '1000' });

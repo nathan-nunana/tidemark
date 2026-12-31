@@ -15,6 +15,7 @@ import {
   type HealthStatus,
   type MapService,
   type Replay,
+  SHARED,
   alertAt,
   chainBetween,
   diffLines,
@@ -52,6 +53,10 @@ const ROW_H = CARD_H + 24;
 const PAD = 24;
 /** Room above the first row for the column headings. */
 const TOP = 60;
+/** An app's box: room for its name above its cards, and the space between boxes. */
+const GROUP_HEAD = 44;
+const GROUP_FOOT = 18;
+const GROUP_GAP = 20;
 
 const n = (v: number) => String(Math.round(v));
 
@@ -567,18 +572,41 @@ function ServiceMap({
   const first = replay.services.some((s) => s.column === 0) ? 0 : 1;
   const last = Math.max(first, ...replay.services.map((s) => s.column));
   const columns = last - first + 1;
-  const rows = Math.max(1, ...replay.services.map((s) => s.row + 1));
+  // One band per app, stacked; without apps, one band and no box.
+  const names = [...new Set(replay.services.flatMap((s) => (s.project ? [s.project] : [])))];
+  const grouped = names.length > 0;
+  // Apps with trouble anywhere in the window come first. The order holds
+  // while the replay plays, so boxes don't move under the reader.
+  const troubled = new Set(
+    [...replay.health, ...replay.alerts].flatMap((e) => {
+      const project = byId.get(e.service)?.project;
+      return project ? [project] : [];
+    }),
+  );
+  const rank = (name: string) => (troubled.has(name) ? 0 : name === SHARED ? 2 : 1);
+  names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  let next = TOP;
+  const bands = (grouped ? names : [undefined]).map((name) => {
+    const members = replay.services.filter((s) => s.project === name);
+    const rows = Math.max(1, ...members.map((s) => s.row + 1));
+    const cards = rows * ROW_H - (ROW_H - CARD_H);
+    const top = next;
+    const h = grouped ? GROUP_HEAD + cards + GROUP_FOOT : cards;
+    next += h + (grouped ? GROUP_GAP : 0);
+    return { name, members, top, h, cards };
+  });
+  const bandOf = new Map(bands.flatMap((b) => b.members.map((s) => [s.id, b] as const)));
   const fit = (available - PAD * 2 - (columns - 1) * GAP) / columns;
   const cardW = Math.round(Math.min(CARD_MAX, Math.max(CARD_MIN, available ? fit : CARD_MAX)));
   const columnW = cardW + GAP;
   const geometry: Geometry = {
     cardW,
     x: (s) => PAD + (s.column - first) * columnW,
-    y: (s) => TOP + s.row * ROW_H,
+    y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
   };
   const { x, y } = geometry;
   const width = PAD * 2 + (columns - 1) * columnW + cardW;
-  const height = TOP + rows * ROW_H - (ROW_H - CARD_H) + PAD;
+  const height = next - (grouped ? GROUP_GAP : 0) + PAD;
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
     alerted === undefined ? new Set<string>() : chainBetween(replay.links, selected, alerted);
@@ -633,7 +661,7 @@ function ServiceMap({
                 Outside the cluster
               </div>
             )}
-            {last >= 1 && (
+            {!grouped && last >= 1 && (
               <div
                 aria-hidden="true"
                 className="border-card-line absolute rounded-xl border border-dashed"
@@ -645,6 +673,64 @@ function ServiceMap({
                 }}
               />
             )}
+            {grouped &&
+              bands.map((band) => {
+                const worst = band.members
+                  .map((s) => status(s).status)
+                  .reduce<HealthStatus>(
+                    (w, st) =>
+                      st === 'failing' || w === 'failing' ? 'failing' : st === 'affected' ? st : w,
+                    'healthy',
+                  );
+                return (
+                  <section
+                    key={band.name}
+                    aria-label={`App ${band.name ?? ''}`}
+                    className="border-card-line bg-side/60 absolute rounded-2xl border"
+                    style={{
+                      left: `${String(PAD - 20)}px`,
+                      width: `${String(width - 2 * (PAD - 20))}px`,
+                      top: `${String(band.top)}px`,
+                      height: `${String(band.h)}px`,
+                    }}
+                  >
+                    <h3 className="absolute top-3 left-4 flex items-center gap-2 font-semibold">
+                      {band.name}
+                      {worst !== 'healthy' && (
+                        <span
+                          className={`flex items-center gap-1 text-[12px] ${statusText[worst]}`}
+                        >
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 16 16"
+                            className={`size-3.5 rounded-full fill-none stroke-2 ${
+                              worst === 'failing'
+                                ? 'bg-lane-failing stroke-white'
+                                : 'bg-lane-affected stroke-black'
+                            }`}
+                            strokeLinecap="round"
+                          >
+                            <path d={BADGE[worst]} />
+                          </svg>
+                          {statusWord[worst]}
+                        </span>
+                      )}
+                    </h3>
+                    {band.members.some((s) => s.column >= 1) && (
+                      <div
+                        aria-hidden="true"
+                        className="border-card-line absolute rounded-xl border border-dashed"
+                        style={{
+                          left: `${String(clusterX - (PAD - 20))}px`,
+                          width: `${String(clusterW)}px`,
+                          top: `${String(GROUP_HEAD - 12)}px`,
+                          height: `${String(band.cards + 24)}px`,
+                        }}
+                      />
+                    )}
+                  </section>
+                );
+              })}
             <div
               className="text-secondary text-t3 absolute top-4 font-semibold"
               style={{ left: `${String(clusterX + 12)}px` }}

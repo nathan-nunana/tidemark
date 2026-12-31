@@ -1,4 +1,7 @@
-//! `GET /v1/service-links`: the dependencies the services file names.
+//! `GET /v1/service-links`: the dependencies the services file names, and the
+//! app each service is part of.
+
+use std::collections::BTreeMap;
 
 use axum::{Extension, Json, Router, extract::State, middleware, routing::get};
 use serde::Serialize;
@@ -22,6 +25,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 #[derive(Debug, Serialize)]
 struct LinkList {
     links: Vec<Link>,
+    /// The app each service names with `project:`, by service.
+    projects: BTreeMap<String, String>,
 }
 
 /// The whole file for anyone whose teams cover something: its entries have
@@ -31,12 +36,16 @@ async fn links(
     State(state): State<AppState>,
     Extension(reader): Extension<Reader>,
 ) -> Json<LinkList> {
-    let links = if reader.scope().sees_anything() {
-        state.services.links()
-    } else {
-        Vec::new()
-    };
-    Json(LinkList { links })
+    if !reader.scope().sees_anything() {
+        return Json(LinkList {
+            links: Vec::new(),
+            projects: BTreeMap::new(),
+        });
+    }
+    Json(LinkList {
+        links: state.services.links(),
+        projects: state.services.projects(),
+    })
 }
 
 #[cfg(test)]
@@ -68,15 +77,21 @@ mod tests {
     async fn serves_the_files_links_and_none_without_one() {
         let mut state = AppState::new(memory_store().await, None);
         let (_, body) = send(state.clone(), get()).await;
-        assert_eq!(body, json!({"links": []}));
+        assert_eq!(body, json!({"links": [], "projects": {}}));
 
         state.services = Arc::new(
-            Services::parse("services:\n  checkout:\n    depends_on: [orders]\n").unwrap(),
+            Services::parse(
+                "services:\n  checkout:\n    project: storefront\n    depends_on: [orders]\n",
+            )
+            .unwrap(),
         );
         let (_, body) = send(state, get()).await;
         assert_eq!(
             body,
-            json!({"links": [{"from": "checkout", "to": "orders"}]})
+            json!({
+                "links": [{"from": "checkout", "to": "orders"}],
+                "projects": {"checkout": "storefront"},
+            })
         );
     }
 

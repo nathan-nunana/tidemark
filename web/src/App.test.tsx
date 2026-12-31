@@ -365,6 +365,18 @@ describe('Replay screen', () => {
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
   });
 
+  it('draws a box per app that says in words when something in it fails', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => (s.column === 0 ? s : { ...s, project: 'store' })),
+      }),
+    );
+    render(<App />);
+    const app = await screen.findByRole('region', { name: 'App store' });
+    expect(app).toHaveTextContent('Failing');
+  });
+
   it('plays from the start of the incident when opened at the alert', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);

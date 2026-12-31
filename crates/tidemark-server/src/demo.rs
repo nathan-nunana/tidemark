@@ -77,6 +77,10 @@ pub struct MapService {
     pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// The app the node is part of. AWS resources leave it out and join the
+    /// app of what depends on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Status text while no health span covers the time.
     pub healthy: String,
 }
