@@ -1,0 +1,20 @@
+{{- if .Values.auditWebhook.enabled }}
+# The address the API server posts audit events to. It runs on the node's
+# network, so its webhook config names this Service's clusterIP, not its name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tidemark-agent.name" . }}
+  labels:
+    {{- include "tidemark-agent.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.auditWebhook.service.clusterIP }}
+  clusterIP: {{ . }}
+  {{- end }}
+  selector:
+    {{- include "tidemark-agent.selector" . | nindent 4 }}
+  ports:
+    - name: audit
+      port: {{ .Values.auditWebhook.port }}
+      targetPort: audit
+{{- end }}

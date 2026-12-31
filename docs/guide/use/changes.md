@@ -22,7 +22,7 @@ When an agent stopped sending heartbeats for more than 2 minutes, a note above t
 
 The second line of each change is who made it. Tidemark takes the actor from the source and never guesses. When a source can't say, the actor is `unknown`:
 
-- **Kubernetes** names the user only when the agent reads the audit log. Without it, every Kubernetes change is `unknown`. [Install on EKS](../install/eks.md#3-the-agent-and-the-audit-log) sets it up.
+- **Kubernetes** names the user only when the agent reads the audit log. Without it, every Kubernetes change is `unknown`. [Install on EKS](../install/eks.md#3-the-agent-and-the-audit-log) sets it up, and on other clusters the API server can send it [as a webhook](../install/another-cluster.md#a-cluster-that-isnt-on-eks).
 - **Helm** records no one in a release, so Helm values diffs are always `unknown`.
 - **Terraform** is `unknown` when CI doesn't send a user with the apply.
 - **Argo CD** is `unknown` when it doesn't say who started a sync, and `argocd` when the sync was automated.

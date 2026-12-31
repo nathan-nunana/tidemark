@@ -35,6 +35,11 @@ spec:
             {{- with .Values.auditLogGroup }}
             - --audit-log-group={{ . }}
             {{- end }}
+            {{- if .Values.auditWebhook.enabled }}
+            - --audit-listen=0.0.0.0:{{ .Values.auditWebhook.port }}
+            - --audit-tls-cert=/etc/tidemark/audit-tls/tls.crt
+            - --audit-tls-key=/etc/tidemark/audit-tls/tls.key
+            {{- end }}
           env:
             - name: TIDEMARK_INGEST_TOKEN
               valueFrom:
@@ -46,6 +51,13 @@ spec:
                 secretKeyRef:
                   name: {{ required "hmacKey.existingSecret is required" .Values.hmacKey.existingSecret }}
                   key: {{ .Values.hmacKey.key }}
+            {{- if .Values.auditWebhook.enabled }}
+            - name: TIDEMARK_AUDIT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "auditWebhook.token.existingSecret is required" .Values.auditWebhook.token.existingSecret }}
+                  key: {{ .Values.auditWebhook.token.key }}
+            {{- end }}
             {{- with .Values.helm.namespaces }}
             - name: TIDEMARK_HELM_NAMESPACES
               value: {{ join "," . | quote }}
@@ -57,9 +69,19 @@ spec:
             exec:
               command: [/usr/local/bin/tidemark-agent, --check-ready, /run/tidemark/ready]
             periodSeconds: 5
+          {{- if .Values.auditWebhook.enabled }}
+          ports:
+            - name: audit
+              containerPort: {{ .Values.auditWebhook.port }}
+          {{- end }}
           volumeMounts:
             - name: run
               mountPath: /run/tidemark
+            {{- if .Values.auditWebhook.enabled }}
+            - name: audit-tls
+              mountPath: /etc/tidemark/audit-tls
+              readOnly: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -74,6 +96,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        {{- if .Values.auditWebhook.enabled }}
+        - name: audit-tls
+          secret:
+            secretName: {{ required "auditWebhook.tls.existingSecret is required" .Values.auditWebhook.tls.existingSecret }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
