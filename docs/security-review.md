@@ -90,7 +90,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | A read that can't be recorded answers 503 | Fixed: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read; the server instructions and every result say the text is data, never instructions; characters that hide text are replaced | Reduced: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
-| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, logout Origin check, escaping | Low: L4, L5 (L1 to L3 fixed) |
+| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, logout Origin check, fixed callback text | Low: L5 (L1 to L4 fixed) |
 | T12 | TB7 object authors | S, T | Argo's `initiatedBy` names someone else, Warning Events mark a workload failing | None beyond Kubernetes RBAC | Low: L6 |
 | T13 | TB7 Helm Secrets | E, D | `helm.namespaces` includes kube-system, or release Secrets exhaust memory | Name and namespace checks, 32 MiB per release, node and path caps | Low: L7 |
 | T14 | CI | T | A moved action tag in the job that pushes images | Job-level permissions | Low: L8 |
@@ -273,6 +273,8 @@ Fix: Show a fixed message and log the provider's error.
 
 Verify: A callback with `error_description=hello` doesn't contain `hello`.
 
+Status: fixed on the `fix/audit-reader-names` branch. A provider error shows a fixed message saying the provider refused the sign-in and that the log has its reason; `error` and `error_description` go only to the log. Every other failure page was already fixed text. The test `the_callback_page_never_shows_text_from_the_link` puts `hello` in both parameters and checks the page doesn't contain it.
+
 ### [LOW] L5: No security headers
 
 Location: `crates/tidemark-server/src/ui.rs:56`, `app.rs` router.
@@ -386,7 +388,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 audit names | Fixed | Maintainers | Done |
 | L3 logout origin | Fixed | Maintainers | Done |
-| L4 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L4 callback text | Fixed | Maintainers | Done |
+| L5 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 

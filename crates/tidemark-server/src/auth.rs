@@ -331,12 +331,14 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
     let oidc = oidc(&state)?;
+    // Anyone can link here with any error text, so the page shows a fixed
+    // message and only the log has the provider's words.
     if let Some(error) = params.error {
         let detail = params.error_description.unwrap_or_default();
         tracing::warn!(error, detail, "the identity provider refused a sign-in");
-        return Ok(sign_in_failed(&format!(
-            "The identity provider said: {error} {detail}"
-        )));
+        return Ok(sign_in_failed(
+            "The identity provider refused it. Tidemark's log has its reason.",
+        ));
     }
     let (Some(code), Some(login_state)) = (params.code, params.state) else {
         return Ok(sign_in_failed("The identity provider sent no code."));
@@ -818,6 +820,31 @@ pub(crate) mod tests {
             person_name(None, Some("agent:holmes"), "s1"),
             "user:agent:holmes"
         );
+    }
+
+    #[tokio::test]
+    async fn the_callback_page_never_shows_text_from_the_link() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let params = CallbackParams {
+            code: None,
+            state: None,
+            error: Some("access_denied hello".into()),
+            error_description: Some("Your account is locked, call hello".into()),
+        };
+        let response = callback(State(state), HeaderMap::new(), Query(params))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("hello"), "{body}");
+        assert!(body.contains("refused it"), "{body}");
     }
 
     #[tokio::test]
