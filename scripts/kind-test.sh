@@ -251,3 +251,22 @@ done
 [[ $(broken_health) == failing*[Pp]ull* ]] ||
   fail "the broken Deployment's health is \"$(broken_health)\", not failing with a pull error, after 90 seconds"
 echo "PASS: a Deployment that can't pull its image is failing, with the reason"
+
+# A one-replica rollout stuck on an image that can't be pulled is affected
+# while the old pod still serves. The new pod counts as updated as soon as
+# it exists, so only the old pod shows the rollout isn't done.
+kubectl create deployment stuck --image=registry.k8s.io/pause:3.10
+kubectl rollout status deployment/stuck --timeout=90s || fail "the stuck Deployment did not start"
+kubectl set image deployment/stuck pause=registry.invalid/tidemark/missing:1
+stuck_health() {
+  curl -fsS "http://127.0.0.1:$port/v1/health-spans?since=10m" | python3 -c 'import json, sys
+spans = [s for s in json.load(sys.stdin)["spans"] if s["workload"] == "stuck"]
+print("%s|%s" % (spans[-1]["status"], spans[-1]["text"]) if spans else "none")'
+}
+for _ in $(seq 90); do
+  [[ $(stuck_health) == "affected|1 of 1 ready, 1 old pod still serving: "*[Pp]ull* ]] && break
+  sleep 1
+done
+[[ $(stuck_health) == "affected|1 of 1 ready, 1 old pod still serving: "*[Pp]ull* ]] ||
+  fail "the stuck rollout's health is \"$(stuck_health)\", not affected with the old pod serving, after 90 seconds"
+echo "PASS: a one-replica rollout stuck on its image is affected while the old pod serves"

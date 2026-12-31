@@ -31,13 +31,14 @@ const PENDING_WARNINGS: usize = 1000;
 /// The label a workload's service is read from, as for changes.
 const SERVICE_LABEL: &str = "app.kubernetes.io/name";
 
-/// Pods a workload wants, how many of them are ready, and how many run its
-/// current spec.
+/// Pods a workload wants, how many of them are ready, how many run its
+/// current spec, and how many it has, old ones included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Readiness {
     pub ready: i32,
     pub desired: i32,
     pub updated: i32,
+    pub pods: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -299,6 +300,7 @@ impl Board {
             ready,
             desired,
             updated,
+            pods,
         } = workload.readiness;
         let warning = workload
             .warning
@@ -306,7 +308,11 @@ impl Board {
             .filter(|(_, at)| now - *at <= WARNING_FRESH)
             .map(|(text, _)| text);
         // Old pods serving while new ones fail is a stuck rollout, not health.
-        let stuck = updated < desired && warning.is_some();
+        // A rollout is under way while fewer pods than wanted run the new
+        // spec, or old pods remain: with one replica the new pod counts as
+        // updated as soon as it exists, ready or not.
+        let old = (pods - updated).max(0);
+        let stuck = (updated < desired || old > 0) && warning.is_some();
         let status = if desired <= 0 || (ready >= desired && !stuck) {
             Status::Healthy
         } else if ready <= 0 {
@@ -320,8 +326,11 @@ impl Board {
             format!("{} of {desired} ready", ready.clamp(0, desired))
         };
         if status != Status::Healthy {
-            if stuck {
+            if stuck && updated < desired {
                 text = format!("{text}, {} of {desired} updated", updated.max(0));
+            } else if stuck {
+                let pods = if old == 1 { "pod" } else { "pods" };
+                text = format!("{text}, {old} old {pods} still serving");
             }
             if let Some(warning) = warning {
                 text = format!("{text}: {warning}");
@@ -537,6 +546,7 @@ mod tests {
             ready,
             desired,
             updated: desired,
+            pods: desired,
         }
     }
 
@@ -679,6 +689,7 @@ mod tests {
             ready: 3,
             desired: 3,
             updated: 1,
+            pods: 4,
         };
         let set = |b: &mut Board| {
             summary(b.workload(
@@ -709,6 +720,44 @@ mod tests {
                 Status::Affected,
                 "3 of 3 ready, 1 of 3 updated: Failed: Error: ErrImagePull".into()
             ))
+        );
+    }
+
+    #[test]
+    fn a_stuck_rollout_of_one_replica_is_affected_while_the_old_pod_serves() {
+        // The new pod counts as updated as soon as it exists, so only the
+        // old pod still running shows the rollout hasn't finished.
+        let mut b = board();
+        let rolling = Readiness {
+            ready: 1,
+            desired: 1,
+            updated: 1,
+            pods: 2,
+        };
+        assert_eq!(
+            summary(b.workload("Deployment", "shop", "web", "web".into(), rolling, NOW)),
+            Some((Status::Healthy, "1 of 1 ready".into()))
+        );
+        let report = b.warning(
+            "shop",
+            "Pod",
+            "web-7d4b9c8f5-abcde",
+            "Failed: Failed to pull image".into(),
+            NOW,
+            NOW,
+        );
+        assert_eq!(
+            summary(report),
+            Some((
+                Status::Affected,
+                "1 of 1 ready, 1 old pod still serving: Failed: Failed to pull image".into()
+            ))
+        );
+        let done = Readiness { pods: 1, ..rolling };
+        assert_eq!(
+            summary(b.workload("Deployment", "shop", "web", "web".into(), done, NOW)),
+            Some((Status::Healthy, "1 of 1 ready".into())),
+            "once the old pod is gone the rollout is done"
         );
     }
 

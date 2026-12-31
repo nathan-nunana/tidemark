@@ -85,6 +85,14 @@ kubectl create deployment broken --image=registry.k8s.io/pause:no-such-tag
 
 Within a minute **Replay** marks `broken` as failing, with the reason Kubernetes gave, such as `Failed to pull image "registry.k8s.io/pause:no-such-tag"`.
 
+A rollout that gets stuck while the old pod still serves is affected rather than failing:
+
+```bash
+kubectl set image deployment/web pause=registry.k8s.io/pause:no-such-tag
+```
+
+`web` turns amber, with `1 of 1 ready, 1 old pod still serving` and the same reason.
+
 When you're done, delete the cluster:
 
 ```bash
