@@ -69,7 +69,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | TB3 | Server to OIDC provider | PKCE S256, single-use state tied to a cookie, nonce, `at_hash` | Groups claim maps to teams | Redirects not followed. Callback always lands on `/` |
 | TB4 | Agent to intake | Each cluster's own ingest token, known to the server by its hash (`--cluster-tokens-file`); the older shared `--ingest-token` still works | A cluster's token writes only its own cluster's changes, actors, heartbeats and health, from agent sources only. The actor of a Kubernetes change is still whatever its own agent says | H2 fixed; see M1 |
 | TB5 | Webhooks and CI to intake | GitHub and PagerDuty: HMAC. GitLab, Alertmanager, Grafana, Terraform: shared bearer secrets, compared in constant time | None. GitLab and Terraform senders name their own actor and target | Body limits per route. Intake serves no read routes |
-| TB6 | SQS to server | IAM on the queue, queue policy pinned to the rule's ARN | The rule matches `detail-type` only | Request parameters are never stored. See M2 |
+| TB6 | SQS to server | IAM on the queue, queue policy pinned to the rule's ARN | The rule and the server accept only an `aws.` source, which `PutEvents` can't send | Request parameters are never stored. M2 fixed |
 | TB7 | Kubernetes API to agent | ServiceAccount token | get, list and watch only. Secrets only through a per-namespace Role when `helm.namespaces` is set | Helm Secrets are filtered to `type=helm.sh/release.v1`, and a release must match its Secret's name and namespace |
 | TB7a | Audit webhook to agent | Bearer, checked before the body is read | None | rustls, 32 MiB limit. The chart doesn't expose it yet |
 | TB8 | Server to database | DB credentials in the URL | n/a | Logs drop the URL's credentials. A warning when remote Postgres isn't `sslmode=verify-full` |
@@ -83,7 +83,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T1 | TB4 agent to intake | S, T | A token from one cluster writes changes, actors, heartbeats and health for another cluster, under any source | Token bound to its cluster and to agent sources | Fixed: H2, unless the shared token is still set |
 | T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Agent hashes env values and credential args; redactor masks env value ops | Fixed: H1 |
 | T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide; the agent refuses plain HTTP off its cluster and follows no redirects | Fixed in the agent: M1. The intake relies on the Ingress |
-| T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN | Yes: M2 |
+| T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN; `aws.` source required by the rule and the server | Fixed: M2 |
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Constant-time secret check | Yes: M3 |
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | `limit` on changes only | Yes: M4 |
 | T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Rows expire after 10 minutes | Yes: M5 |
@@ -144,6 +144,8 @@ Fix: The agent refuses an `http://` server URL unless the host is loopback or a 
 Verify: A unit test that the agent's `Server::new("http://10.0.0.5:7801", …)` is an error, and one that a redirect isn't followed.
 
 ### [MEDIUM] M2: Custom EventBridge events are stored as real CloudTrail changes
+
+Status: fixed on the `docs/security-review` branch. Both rules match `source` prefix `aws.` as well as the detail-type, and the server ignores an envelope whose `source` doesn't start with `aws.` (`cloudtrail.rs`); the server test is in place, and `terraform validate` passes (a `terraform plan` needs an account, which we didn't use). We left out the `account` against `recipientAccountId` check: a cross-account call is logged in both accounts, so the caller's copy has its own account and the other as recipient, and the check would drop real events while closing no forgery path once the source is checked. Operators who applied the module before this need to apply it again to get the new pattern; the server check covers them meanwhile.
 
 Location: `deploy/terraform/cloudtrail/main.tf:78`, `deploy/terraform/cloudtrail/forward/main.tf:52` (the rule matches `detail-type` only), `crates/tidemark-server/src/cloudtrail.rs:72` (the envelope's `source` is ignored).
 
@@ -359,7 +361,8 @@ Verify: A test that URLs in the message are inside backticks.
 | H1 env values stored | Fixed | Maintainers | Done |
 | H2 shared ingest token | Fixed with per-cluster tokens; the shared token stays for one trust domain and warns | Maintainers | Remove the shared token at v1.0 |
 | M1 plain-HTTP tokens | Fixed in the agent; TLS in front of the intake is a documented requirement | Maintainers | If the server serves TLS itself |
-| M2 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M2 forged CloudTrail events | Fixed | Maintainers | Done |
+| M3 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
