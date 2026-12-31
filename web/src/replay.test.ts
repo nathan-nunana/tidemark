@@ -365,6 +365,20 @@ describe('layOut', () => {
     });
   });
 
+  it('puts a node that depends on nothing just left of what depends on it', () => {
+    const place = layOut(['db', 'orders', 'payments', 'checkout'], new Set(), [
+      ['db', 'orders'],
+      ['orders', 'checkout'],
+      ['payments', 'checkout'],
+    ]);
+    expect(at(place)).toEqual({
+      db: [1, 0],
+      orders: [2, 0],
+      payments: [2, 1],
+      checkout: [3, 0],
+    });
+  });
+
   it('survives a cycle in the services file', () => {
     const place = layOut(['a', 'b'], new Set(), [
       ['a', 'b'],

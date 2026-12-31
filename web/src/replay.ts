@@ -334,7 +334,8 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
  * Places nodes as a tree that reads left to right, upstream first. Nodes
  * outside the cluster take the first column. Inside it, a node sits one
  * column right of the deepest node it depends on, so every link points
- * right. Within a column, linked nodes come first, ordered by where what
+ * right, and one that depends on nothing inside sits just left of the
+ * nearest node that depends on it. Within a column, linked nodes come first, ordered by where what
  * they depend on sits, which keeps lines from crossing. Unlinked nodes fill
  * in below, across at least two columns.
  */
@@ -360,6 +361,19 @@ export function layOut(
   for (const id of ids) {
     if (outside.has(id)) column.set(id, 0);
     else if (linked.has(id)) column.set(id, 1 + depthOf(id, new Set()));
+  }
+  // A node inside that depends on nothing inside sits just left of the
+  // nearest node that depends on it, rather than in the first column, so
+  // its links don't have to skip columns.
+  const downstream = new Map<string, string[]>();
+  for (const [from, to] of flow) downstream.set(from, [...(downstream.get(from) ?? []), to]);
+  for (const id of ids) {
+    if (outside.has(id) || depth.get(id) !== 0) continue;
+    const next = (downstream.get(id) ?? []).flatMap((to) => {
+      const c = column.get(to);
+      return c === undefined || outside.has(to) ? [] : [c];
+    });
+    if (next.length) column.set(id, Math.max(1, Math.min(...next) - 1));
   }
   const columns = Math.max(2, ...[...column.values()]);
   const place = new Map<string, { column: number; row: number }>();

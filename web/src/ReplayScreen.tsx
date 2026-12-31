@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   type Change,
   type Gap,
@@ -106,29 +106,29 @@ function linkPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
   };
 }
 
-/** How far a link between apps runs from a card before it turns, and the
- * space between the lanes it takes outside the boxes. */
+/** The space between the boxes and the first lane a link between apps
+ * takes outside them, and between lanes. */
 const CROSS_TURN = 12;
 const CROSS_LANE = 6;
 
 /**
  * A link between two apps' boxes, routed round the boxes in between. It
- * leaves the card's right side, runs along the gap below its row out past
- * the right edge of the boxes, along its own lane there to the other app,
- * back in along the gap above the other card's row, and into its left side.
+ * drops from the bottom of its card into the gap below the row, runs out
+ * past the right edge of the boxes, along its own lane there to the other
+ * app, back in along the gap above the other card's row, and down into
+ * the top of that card.
  */
 function crossPath(a: MapService, b: MapService, lane: number, { cardW, x, y }: Geometry) {
   // Nearer the card than the middle of the gap, so a run along the first
   // or last row doesn't sit on the cluster box's dashed edge.
-  const off = 7;
-  const x1 = x(a) + cardW;
-  const y1 = y(a) + CARD_H / 2;
-  const y2 = y(b) + CARD_H / 2;
-  const x2 = x(b) - 2;
+  const off = 8;
+  const x1 = x(a) + cardW / 2;
+  const y1 = y(a) + CARD_H;
+  const x2 = x(b) + cardW / 2;
   return {
     x1,
     y1,
-    d: `M ${n(x1)} ${n(y1)} H ${n(x1 + CROSS_TURN)} V ${n(y(a) + CARD_H + off)} H ${n(lane)} V ${n(y(b) - off)} H ${n(x(b) - CROSS_TURN)} V ${n(y2)} H ${n(x2)}`,
+    d: `M ${n(x1)} ${n(y1)} V ${n(y1 + off)} H ${n(lane)} V ${n(y(b) - off)} H ${n(x2)} V ${n(y(b) - 2)}`,
   };
 }
 
@@ -255,6 +255,8 @@ function Replayer({
   const [focus, setFocus] = useState(start?.change?.id);
   const running = playing && t < end;
   const [speed, setSpeed] = useState(2);
+  const frame = useRef<HTMLDivElement>(null);
+  const [panelH, setPanelH] = usePanelHeight();
   /** Playback stops at each change, alert and health change, so none flies past. */
   const [stopAtEvents, setStopAtEvents] = useState(true);
   const marks = useMemo(
@@ -329,7 +331,7 @@ function Replayer({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col max-md:h-auto">
+    <div ref={frame} className="flex h-full min-h-0 flex-col max-md:h-auto">
       <Banner
         replay={replay}
         t={t}
@@ -376,7 +378,9 @@ function Replayer({
           )}
         </div>
       </div>
+      <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
+        height={panelH}
         replay={replay}
         changes={changes}
         gaps={gaps}
@@ -1224,6 +1228,7 @@ const MARKER_ROW = 30;
 const MARKER_ROWS = 4;
 
 function TimeSlider({
+  height,
   replay,
   changes,
   gaps,
@@ -1241,6 +1246,8 @@ function TimeSlider({
   onPlay,
   onJump,
 }: {
+  /** The height dragged to, in pixels; without one it fits its content. */
+  height: number | undefined;
   replay: Replay;
   changes: Change[];
   gaps: Gap[];
@@ -1300,7 +1307,8 @@ function TimeSlider({
   return (
     <section
       aria-label="Time slider"
-      className="bg-side border-line border-t pt-2.5 pr-5 pb-2 pl-4 max-md:pr-4 max-md:pl-3"
+      className="bg-side shrink-0 overflow-auto pt-2.5 pr-5 pb-2 pl-4 max-md:h-auto! max-md:pr-4 max-md:pl-3"
+      style={height === undefined ? undefined : { height: `${String(height)}px` }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <div className="flex gap-1">
@@ -1484,6 +1492,75 @@ function TimeSlider({
         </div>
       </div>
     </section>
+  );
+}
+
+/** The panel never gets shorter than its controls, nor leaves the map less than this. */
+const PANEL_MIN = 96;
+const MAP_MIN = 160;
+const PANEL_KEY = 'tidemark.replayPanelHeight';
+
+/** Remembers how tall the replay panel was dragged, between visits. */
+function usePanelHeight(): [number | undefined, (h: number) => void] {
+  const [height, setHeight] = useState<number | undefined>(() => {
+    const saved = Number(localStorage.getItem(PANEL_KEY));
+    return saved > 0 ? saved : undefined;
+  });
+  return [
+    height,
+    (h) => {
+      setHeight(h);
+      localStorage.setItem(PANEL_KEY, String(Math.round(h)));
+    },
+  ];
+}
+
+/** The bar above the replay panel: drag it, or use the arrow keys, to share
+ * the height between the map and the panel. */
+function PanelHandle({
+  frame,
+  height,
+  onResize,
+}: {
+  frame: RefObject<HTMLDivElement | null>;
+  height: number | undefined;
+  onResize: (h: number) => void;
+}) {
+  const bar = useRef<HTMLDivElement>(null);
+  const clamp = (h: number) => {
+    const total = frame.current?.getBoundingClientRect().height ?? 0;
+    return Math.round(Math.max(PANEL_MIN, Math.min(h, total - MAP_MIN - 120)));
+  };
+  const current = () =>
+    height ?? bar.current?.nextElementSibling?.getBoundingClientRect().height ?? 240;
+  return (
+    <div
+      ref={bar}
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Resize the replay panel"
+      {...(height === undefined ? {} : { 'aria-valuenow': height })}
+      tabIndex={0}
+      title="Drag to resize"
+      className="group bg-side border-line focus-visible:outline-accent relative h-2 shrink-0 cursor-row-resize touch-none border-t focus-visible:outline-2 max-md:hidden"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+        const bottom = frame.current?.getBoundingClientRect().bottom ?? 0;
+        onResize(clamp(bottom - e.clientY));
+      }}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 80 : 24;
+        if (e.key === 'ArrowUp') onResize(clamp(current() + step));
+        else if (e.key === 'ArrowDown') onResize(clamp(current() - step));
+        else return;
+        e.preventDefault();
+      }}
+    >
+      <span className="bg-edge group-hover:bg-accent absolute top-[3px] left-1/2 h-[3px] w-10 -translate-x-1/2 rounded-full" />
+    </div>
   );
 }
 
