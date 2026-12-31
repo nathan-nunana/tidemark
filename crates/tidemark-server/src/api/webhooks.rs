@@ -38,14 +38,17 @@ const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// GitHub sends webhook bodies of up to 25 MB.
 const MAX_GITHUB_BODY_BYTES: usize = 25 * 1024 * 1024;
 
+/// GitLab's routes, whose token is checked before the body is read.
 pub fn routes(state: &AppState) -> Router<AppState> {
+    gitlab_routes(state).layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+/// GitHub's route, whose signature can only be checked once the whole body
+/// has arrived.
+pub fn github_routes(state: &AppState) -> Router<AppState> {
     Router::new()
-        .merge(gitlab_routes(state).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
-        .merge(
-            Router::new()
-                .route("/v1/webhooks/github", post(github))
-                .route_layer(middleware::from_fn_with_state(state.clone(), guard_github)),
-        )
+        .route("/v1/webhooks/github", post(github))
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard_github))
 }
 
 /// Bytes of GitHub deliveries held at once, unchecked ones included. The

@@ -22,6 +22,9 @@ pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most requests one listener serves at once. More get 503 straight away,
 /// so a flood can't queue without bound.
 pub const MAX_IN_FLIGHT: usize = 256;
+/// Most signed webhooks the intake reads at once. They come from
+/// PagerDuty and GitHub, a few at a time.
+pub const MAX_SIGNED_IN_FLIGHT: usize = 32;
 /// Longest a request may take, body included, so a slow sender can't keep
 /// its place. The largest body, a 32 MiB Terraform plan, needs about
 /// 0.5 MiB/s.
@@ -54,14 +57,18 @@ where
 }
 
 /// Serves `router` on `listener` until `handle` shuts it down, closing a
-/// connection whose headers take longer than `header_timeout`.
+/// connection whose headers take longer than `header_timeout`. HTTP/2 is
+/// refused: hyper has no header timeout for it, so one client could hold a
+/// connection open for good.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     router: Router,
     header_timeout: Duration,
     handle: Handle<SocketAddr>,
 ) -> io::Result<()> {
-    let mut server = axum_server::from_tcp(listener.into_std()?)?.handle(handle);
+    let mut server = axum_server::from_tcp(listener.into_std()?)?
+        .http1_only()
+        .handle(handle);
     server
         .http_builder()
         .http1()
@@ -153,6 +160,19 @@ mod tests {
         let mut reply = Vec::new();
         whole.read_to_end(&mut reply).await.unwrap();
         assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200 OK"));
+
+        // HTTP/2 has no header timeout in hyper, so it isn't spoken at all.
+        let mut h2 = TcpStream::connect(addr).await.unwrap();
+        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), h2.read_to_end(&mut reply));
+        assert!(read.await.is_ok(), "the HTTP/2 connection stayed open");
+        assert!(
+            reply.is_empty() || reply.starts_with(b"HTTP/1.1 "),
+            "answered in HTTP/2: {reply:?}"
+        );
         handle.graceful_shutdown(None);
     }
 }

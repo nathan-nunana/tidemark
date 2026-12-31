@@ -156,11 +156,23 @@ async fn security_headers(State(state): State<AppState>, mut response: Response)
 /// The intake listener's router: agent ingest, GitLab webhooks and the
 /// health check, and nothing that reads changes.
 pub fn intake_router(state: AppState) -> Router {
-    let routes = Router::new()
+    // Signed webhooks get slots of their own: their bodies are read before
+    // they can be checked, so a stranger sending slow ones mustn't hold the
+    // slots agents need.
+    Router::new()
         // For probes: the main listener may only be reachable on loopback.
         .route("/healthz", get(healthz))
-        .merge(api::intake_routes(&state));
-    limits::bounded(routes, limits::MAX_IN_FLIGHT, limits::REQUEST_TIMEOUT).with_state(state)
+        .merge(limits::bounded(
+            api::intake_routes(&state),
+            limits::MAX_IN_FLIGHT,
+            limits::REQUEST_TIMEOUT,
+        ))
+        .merge(limits::bounded(
+            api::signed_intake_routes(&state),
+            limits::MAX_SIGNED_IN_FLIGHT,
+            limits::REQUEST_TIMEOUT,
+        ))
+        .with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Health> {
@@ -173,10 +185,43 @@ async fn healthz(State(state): State<AppState>) -> Json<Health> {
 
 #[cfg(test)]
 mod tests {
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn slow_signed_webhooks_leave_the_agents_slots_free() {
+        let token = "intake-test-token-0123456789abcdef".to_string();
+        let state = AppState::new(crate::store::tests::memory_store().await, Some(token));
+        let intake = intake_router(state);
+        let stalled = || {
+            let body = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+            Request::post("/v1/alerts/pagerduty")
+                .body(Body::from_stream(body))
+                .unwrap()
+        };
+        let held: Vec<_> = (0..limits::MAX_SIGNED_IN_FLIGHT)
+            .map(|_| tokio::spawn(intake.clone().oneshot(stalled())))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let more = intake.clone().oneshot(stalled()).await.unwrap();
+        assert_eq!(more.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Agents still get in: this one is turned away for its missing
+        // token, not for want of a slot.
+        let agent = intake
+            .oneshot(Request::post("/v1/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(agent.status(), StatusCode::UNAUTHORIZED);
+        for request in held {
+            request.abort();
+        }
+    }
 
     #[tokio::test]
     async fn healthz_reports_ok_and_version() {

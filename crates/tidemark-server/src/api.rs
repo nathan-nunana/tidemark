@@ -42,17 +42,25 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(demo::routes())
 }
 
-/// The only routes the intake listener serves: what agents, CI and webhooks send.
-/// It may listen beyond loopback, so nothing here reads stored changes.
+/// What agents, CI and webhooks send to the intake listener, each checked
+/// by token before its body is read. The listener may listen beyond
+/// loopback, so nothing here reads stored changes.
 pub fn intake_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .merge(ingest::routes(state))
         .merge(agents::heartbeat_routes(state))
         .merge(health::report_routes(state))
         .merge(alerts::receive_routes(state))
-        .merge(pagerduty::routes())
         .merge(webhooks::routes(state))
         .merge(terraform::routes(state))
+}
+
+/// The intake's webhooks that sign their body, so anyone can make them
+/// read one before it is checked.
+pub fn signed_intake_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .merge(pagerduty::routes())
+        .merge(webhooks::github_routes(state))
 }
 
 #[derive(Debug)]

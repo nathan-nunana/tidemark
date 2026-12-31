@@ -63,9 +63,15 @@ pub async fn serve_intake(
         tracing::info!(%addr, "receiving audit events");
     }
     let app = intake(token, cluster, changes, actors).into_make_service();
+    // HTTP/1.1 only, offered and served: hyper has no header timeout for
+    // HTTP/2, so one client could hold a connection open for good.
+    let mut config = (*tls.get_inner()).clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls.reload_from_config(Arc::new(config));
     let served = match listener.into_std() {
         Ok(listener) => match axum_server::tls_rustls::from_tcp_rustls(listener, tls) {
-            Ok(mut server) => {
+            Ok(server) => {
+                let mut server = server.http1_only();
                 server
                     .http_builder()
                     .http1()
