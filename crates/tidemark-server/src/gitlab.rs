@@ -92,9 +92,21 @@ struct User {
 
 #[derive(Debug, Deserialize)]
 struct Project {
-    id: u64,
     path_with_namespace: String,
     web_url: String,
+}
+
+impl Hook {
+    /// Whether the hook's project page is the project its path names; true
+    /// for hooks Tidemark ignores.
+    pub fn url_matches_path(&self) -> bool {
+        match self {
+            Self::MergeRequest(hook) => hook.project.url_matches_path(),
+            Self::Pipeline(hook) => hook.project.url_matches_path(),
+            Self::Deployment(hook) => hook.project.url_matches_path(),
+            Self::Other => true,
+        }
+    }
 }
 
 impl Project {
@@ -106,9 +118,58 @@ impl Project {
         rest.split('/').next().unwrap_or(rest).to_ascii_lowercase()
     }
 
-    fn raw_ref(&self, path: &str) -> String {
-        format!("gitlab:{}/{}/{path}", self.host(), self.id)
+    /// The project's path, as teams and the senders file name it. Keys use it
+    /// rather than the numeric ID, so a hook bound to some paths can only
+    /// make keys under them.
+    fn path(&self) -> String {
+        self.path_with_namespace.trim().to_ascii_lowercase()
     }
+
+    fn raw_ref(&self, rest: &str) -> String {
+        format!("gitlab:{}/{}/{rest}", self.host(), self.path())
+    }
+
+    /// Whether `web_url` points at the project its path names, so a hook
+    /// can't link a change to another project's page.
+    /// Whether `link` is one of the project's pages: under its `web_url`,
+    /// then `/-/`, over HTTP or HTTPS, with no dot segment or backslash that
+    /// a browser would resolve to somewhere outside it.
+    fn owns_link(&self, link: &str) -> bool {
+        let base = self.web_url.trim().trim_end_matches('/');
+        let path = link.split(['?', '#']).next().unwrap_or(link);
+        // Browsers drop tabs and newlines from a URL, so `.\t.` is `..`.
+        let wanders = link
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+            || path.contains('\\')
+            || path.to_ascii_lowercase().contains("%2e")
+            || path
+                .split('/')
+                .any(|segment| segment == "." || segment == "..");
+        !wanders
+            && (base.starts_with("https://") || base.starts_with("http://"))
+            && link
+                .get(..base.len() + 3)
+                .is_some_and(|start| start.eq_ignore_ascii_case(&format!("{base}/-/")))
+    }
+
+    fn url_matches_path(&self) -> bool {
+        let url = self.web_url.trim().trim_end_matches('/');
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.split_once('/')
+            .is_some_and(|(_, path)| path.eq_ignore_ascii_case(self.path_with_namespace.trim()))
+    }
+}
+
+/// `gitlab-pipeline:<host>/<project path>/<id>`. Pipeline IDs are unique per
+/// GitLab instance, but the path keeps a pipeline from joining another
+/// project's change set under a borrowed ID.
+pub fn pipeline_ref(host: &str, path: &str, id: impl std::fmt::Display) -> String {
+    format!(
+        "gitlab-pipeline:{}/{}/{id}",
+        host.to_ascii_lowercase(),
+        path.trim_matches('/').to_ascii_lowercase()
+    )
 }
 
 #[derive(Debug, Default)]
@@ -173,7 +234,7 @@ fn finished_pipeline(hook: PipelineHook, now: OffsetDateTime) -> Option<Incoming
         .unwrap_or_default();
     let revisions = commit_sha(&pipeline.sha)
         .into_iter()
-        .chain([format!("gitlab-pipeline:{host}/{}", pipeline.id)])
+        .chain([pipeline_ref(&host, &hook.project.path(), pipeline.id)])
         .collect();
     let link = pipeline.url.or_else(|| {
         Some(format!(
@@ -279,7 +340,13 @@ fn change(project: &Project, user: Option<User>, shape: Shape<'_>) -> IncomingCh
         summary: shape.summary,
         diff: None,
         risk: Risk::try_from(shape.risk).expect("GitLab risks stay within 0 to 100"),
-        links: shape.link.into_iter().collect(),
+        // Only links to the project's own pages, which GitLab's always are, so
+        // a hook can't put a link to somewhere else on a change.
+        links: shape
+            .link
+            .filter(|link| project.owns_link(link))
+            .into_iter()
+            .collect(),
         raw_ref: shape.raw_ref,
         revisions: shape.revisions,
         found_late: false,
@@ -399,6 +466,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn links_only_to_the_projects_own_pages() {
+        let [change] = collect(merge_hook()).try_into().unwrap();
+        assert_eq!(
+            change.links,
+            ["https://gitlab.example.com:8443/shop/payments/-/merge_requests/16"]
+        );
+        for elsewhere in [
+            "https://phish.example.com/shop/payments/-/merge_requests/16",
+            "https://gitlab.example.com:8443/search/api/-/merge_requests/16",
+            "https://gitlab.example.com:8443/shop/payments-evil/-/merge_requests/16",
+            "https://gitlab.example.com:8443/shop/payments/-/../../../search/api/-/jobs/1",
+            "https://gitlab.example.com:8443/shop/payments/-/%2e%2e/%2E%2E/search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/..\\..\\search",
+            "https://gitlab.example.com:8443/shop/payments/-/.\t./.\n./search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/%\t2e%2\re/search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/a b",
+            "javascript:alert(1)",
+        ] {
+            let mut hook = merge_hook();
+            hook["object_attributes"]["url"] = json!(elsewhere);
+            let [change] = collect(hook).try_into().unwrap();
+            assert!(change.links.is_empty(), "{elsewhere}");
+        }
+    }
+
+    #[test]
     fn merge_becomes_a_change_with_its_commits() {
         let [change] = collect(merge_hook()).try_into().unwrap();
         assert_eq!(change.source, Source::Gitlab);
@@ -416,7 +509,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             change.raw_ref,
-            "gitlab:gitlab.example.com:8443/30/merge_request/16/merge"
+            "gitlab:gitlab.example.com:8443/shop/payments/merge_request/16/merge"
         );
         assert_eq!(
             change.revisions,
@@ -443,7 +536,10 @@ pub(crate) mod tests {
         assert_eq!(change.occurred_at, datetime!(2016-08-12 15:26:29 UTC));
         assert_eq!(
             change.revisions,
-            [SHA, "gitlab-pipeline:gitlab.example.com:8443/9113"]
+            [
+                SHA,
+                "gitlab-pipeline:gitlab.example.com:8443/shop/payments/9113"
+            ]
         );
         assert_eq!(
             change.links,
@@ -451,7 +547,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             change.raw_ref,
-            "gitlab:gitlab.example.com:8443/30/pipeline/9113/failed"
+            "gitlab:gitlab.example.com:8443/shop/payments/pipeline/9113/failed"
         );
     }
 

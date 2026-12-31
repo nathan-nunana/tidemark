@@ -35,16 +35,44 @@ use time::{Duration, OffsetDateTime};
 use crate::{
     api::ApiError,
     app::AppState,
-    store::{AgentRead, Login, Read, Session},
+    store::{AgentRead, Read, Session},
     teams::{Access, Scope, Teams},
 };
 
 /// How long a session lasts. There is no refresh: users sign in again.
 const SESSION_LIFETIME: Duration = Duration::hours(12);
 /// How long a sign-in may wait for the identity provider.
-pub const LOGIN_LIFETIME: Duration = Duration::minutes(10);
-/// Holds a sign-in's `state`, so only the browser that started it can finish it.
-const LOGIN_COOKIE: &str = "tidemark_login";
+const LOGIN_LIFETIME: Duration = Duration::minutes(10);
+
+/// A sign-in that is waiting for the identity provider's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Login {
+    state: String,
+    nonce: String,
+    pkce_verifier: String,
+}
+
+impl Login {
+    /// The login cookie's value. Each part is base64url, which has no `.`.
+    fn to_cookie(&self) -> String {
+        format!("{}.{}.{}", self.state, self.nonce, self.pkce_verifier)
+    }
+
+    /// Not signed: anyone can get a valid value from `/auth/login`. What
+    /// keeps a value planted by someone else out is the `__Host-` prefix of
+    /// `Oidc::login_cookie` over HTTPS.
+    fn from_cookie(value: &str) -> Option<Self> {
+        let mut parts = value.split('.');
+        let login = Self {
+            state: parts.next()?.to_owned(),
+            nonce: parts.next()?.to_owned(),
+            pkce_verifier: parts.next()?.to_owned(),
+        };
+        let filled =
+            !(login.state.is_empty() || login.nonce.is_empty() || login.pkce_verifier.is_empty());
+        (parts.next().is_none() && filled).then_some(login)
+    }
+}
 
 type Client = CoreClient<
     EndpointSet,
@@ -160,6 +188,18 @@ impl Oidc {
         })
     }
 
+    /// Holds a sign-in while the identity provider answers, so only the
+    /// browser that started it can finish it and starting one writes nothing
+    /// to the database. Over HTTPS, `__Host-` stops a sibling subdomain from
+    /// planting its own sign-in to sign a victim in as someone else.
+    fn login_cookie(&self) -> &'static str {
+        if self.secure {
+            "__Host-tidemark_login"
+        } else {
+            "tidemark_login"
+        }
+    }
+
     fn session_cookie(&self) -> &'static str {
         if self.secure {
             "__Host-tidemark_session"
@@ -250,14 +290,10 @@ async fn login(State(state): State<AppState>) -> Result<Response, ApiError> {
         nonce: nonce.secret().clone(),
         pkce_verifier: verifier.secret().clone(),
     };
-    state
-        .store
-        .start_login(&login, OffsetDateTime::now_utc())
-        .await?;
     let mut response = Redirect::to(url.as_str()).into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
-        oidc.cookie(LOGIN_COOKIE, &login.state, LOGIN_LIFETIME),
+        oidc.cookie(oidc.login_cookie(), &login.to_cookie(), LOGIN_LIFETIME),
     );
     Ok(response)
 }
@@ -286,22 +322,18 @@ async fn callback(
     let (Some(code), Some(login_state)) = (params.code, params.state) else {
         return Ok(sign_in_failed("The identity provider sent no code."));
     };
-    // Only the browser that started this sign-in may finish it.
-    if cookie(&headers, LOGIN_COOKIE) != Some(login_state.as_str()) {
-        return Ok(sign_in_failed(
-            "This sign-in was started in another browser.",
-        ));
-    }
-    let now = OffsetDateTime::now_utc();
-    let Some(login) = state
-        .store
-        .take_login(&login_state, now - LOGIN_LIFETIME)
-        .await?
-    else {
+    // The cookie lapses after LOGIN_LIFETIME and is cleared once used.
+    let Some(login) = cookie(&headers, oidc.login_cookie()).and_then(Login::from_cookie) else {
         return Ok(sign_in_failed(
             "This sign-in took too long or was already used.",
         ));
     };
+    // Only the browser that started this sign-in may finish it.
+    if login.state != login_state {
+        return Ok(sign_in_failed(
+            "This sign-in was started in another browser.",
+        ));
+    }
     let session = match finish(oidc, code, login).await {
         Ok(session) => session,
         Err(err) => {
@@ -319,7 +351,7 @@ async fn callback(
         .create_session(
             &token_hash(token.secret()),
             &session,
-            now + SESSION_LIFETIME,
+            OffsetDateTime::now_utc() + SESSION_LIFETIME,
         )
         .await?;
     let mut response = Redirect::to("/").into_response();
@@ -330,7 +362,7 @@ async fn callback(
     );
     cookies.append(
         header::SET_COOKIE,
-        oidc.cookie(LOGIN_COOKIE, "", Duration::ZERO),
+        oidc.cookie(oidc.login_cookie(), "", Duration::ZERO),
     );
     Ok(response)
 }
@@ -463,6 +495,7 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
 
 /// Runs a read as its reader. Without OIDC this is the loopback Host guard;
 /// with it, a session is required and the request goes in the audit log.
+/// A read that can't be recorded is not answered.
 pub async fn require_reader(
     State(state): State<AppState>,
     mut request: Request,
@@ -520,8 +553,14 @@ pub async fn require_reader(
     if let Err(err) = state.store.record_read(&read, agent_read.as_ref()).await {
         tracing::error!(
             error = format!("{err:#}"),
-            "could not record a read in the audit log"
+            reader = read.reader,
+            path = read.path,
+            "could not record a read in the audit log, so it was not answered"
         );
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Tidemark could not record this read in its audit log; try again later",
+        ));
     }
     Ok(response)
 }
@@ -611,7 +650,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Sessions are stored by this hash, so the database never holds a token
 /// that would sign anyone in.
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     use std::fmt::Write as _;
     Sha256::digest(token.as_bytes())
         .iter()
@@ -702,6 +741,7 @@ pub(crate) mod tests {
     fn https_sessions_use_a_secure_host_cookie() {
         let oidc = offline(Teams::default(), "https://tidemark.example.com/");
         assert_eq!(oidc.session_cookie(), "__Host-tidemark_session");
+        assert_eq!(oidc.login_cookie(), "__Host-tidemark_login");
         let cookie = oidc.cookie(oidc.session_cookie(), "t", SESSION_LIFETIME);
         assert_eq!(
             cookie,
@@ -744,7 +784,65 @@ pub(crate) mod tests {
             "{location}"
         );
         let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
-        assert!(cookie.starts_with("tidemark_login="), "{cookie}");
+        let value = cookie
+            .strip_prefix("__Host-tidemark_login=")
+            .and_then(|rest| rest.split(';').next())
+            .unwrap();
+        let login = Login::from_cookie(value).unwrap();
+        assert!(
+            location.contains(&format!("state={}&", login.state)),
+            "{location}"
+        );
+    }
+
+    #[test]
+    fn a_login_cookie_needs_three_filled_parts() {
+        let login = Login {
+            state: "s".into(),
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+        };
+        assert_eq!(Login::from_cookie(&login.to_cookie()), Some(login));
+        for forged in ["s.n", "s.n.v.x", "s..v", ".n.v", "s.n.", ""] {
+            assert_eq!(Login::from_cookie(forged), None, "{forged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_refuses_a_login_cookie_from_another_sign_in() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let params = |state: &str| CallbackParams {
+            code: Some("code".into()),
+            state: Some(state.into()),
+            error: None,
+            error_description: None,
+        };
+        for (cookie, says) in [
+            (
+                "__Host-tidemark_login=theirs.nonce.verifier",
+                "started in another browser",
+            ),
+            (
+                "__Host-tidemark_login=mine.nonce",
+                "took too long or was already used",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_static(cookie));
+            let response = callback(State(state.clone()), headers, Query(params("mine")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(says), "{body}");
+        }
     }
 
     #[tokio::test]

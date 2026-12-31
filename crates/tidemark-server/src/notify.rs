@@ -148,11 +148,8 @@ pub async fn check(state: &AppState, now: OffsetDateTime) -> anyhow::Result<()> 
         return Ok(());
     };
     let since = now - LOOK_BACK;
-    for stored in state.store.alerts_between(since, now).await? {
+    for stored in state.store.firing_since(since, now).await? {
         let alert = &stored.alert;
-        if alert.ended_at.is_some() || alert.started_at < since {
-            continue;
-        }
         let due = stage(now - alert.started_at);
         let mut pending = Vec::new();
         for channel in notifier.channels(alert) {

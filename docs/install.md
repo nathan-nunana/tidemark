@@ -44,13 +44,22 @@ Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` 
 
 ## 1. Secrets
 
-The agents prove who they are to the server with an ingest token, and hash ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values:
+Each cluster's agent proves who it is to the server with its own ingest token, and hashes ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values. The server keeps only each token's SHA-256 hash, listed with the cluster it writes for, so a token taken from one cluster can't write changes for another:
 
 ```bash
 kubectl create namespace tidemark
-kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$(openssl rand -hex 32)"
+token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+cat > senders.yaml <<EOF
+clusters:
+  - name: prod-eu-1
+    token_sha256: $(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)
+EOF
+unset token
 ```
+
+The name must match the agent's `cluster` in step 3. `deploy/senders.example.yaml` explains the file.
 
 Keep the HMAC key the same for as long as the agent runs. A new key makes every ConfigMap look changed once.
 
@@ -59,7 +68,7 @@ Keep the HMAC key the same for as long as the agent runs. A new key makes every 
 ```bash
 helm install tidemark deploy/helm/tidemark -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark" \
-  --set ingestToken.existingSecret=tidemark-ingest
+  --set-file senders=senders.yaml
 ```
 
 The server runs as one pod. Without sign-in it serves the UI on the pod's loopback address only, because anyone who reaches it reads every change. Agents and webhooks reach it on the intake port, 7801, which takes changes and serves nothing that reads.
@@ -77,7 +86,7 @@ kubectl -n tidemark create secret generic tidemark-postgres \
   --from-literal=url="postgres://tidemark:$PASSWORD@db.example.com:5432/tidemark?sslmode=verify-full"
 helm install tidemark deploy/helm/tidemark -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark" \
-  --set ingestToken.existingSecret=tidemark-ingest \
+  --set-file senders=senders.yaml \
   --set postgres.existingSecret=tidemark-postgres
 ```
 
@@ -114,7 +123,7 @@ eksctl create iamserviceaccount --cluster prod-eu-1 --namespace tidemark --name 
 ```bash
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark-agent" \
-  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
+  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark.svc:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
   --set auditLogGroup=/aws/eks/prod-eu-1/cluster \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
@@ -208,26 +217,34 @@ spec:
 
 `internal` keeps both on your network. GitLab.com can't reach an internal load balancer; if you use it, put the intake on a separate Ingress with `scheme: internet-facing`, and leave the UI internal. The intake only takes changes with the ingest token or the webhook secret, and serves nothing that reads. Point DNS for both hostnames at the load balancer.
 
+The intake listener itself speaks plain HTTP, so anything that reaches it from outside the cluster must come through TLS, here the Ingress's certificate. Don't expose the intake port with a `LoadBalancer` or `NodePort` Service: tokens and webhook secrets would cross the network in the clear. The agent enforces its side: it sends only to an `https://` URL, or over plain HTTP to its own pod or a Service in its cluster named `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`, and it never follows a redirect.
+
 Check it: browse to https://tidemark.example.com, sign in, and your name shows in the header. A user in a team limited to some namespaces sees only those on the Changes and Sources screens.
 
 ## 6. GitLab
 
-Create a secret token for webhooks and give it to the server:
+Give each group's webhook a secret of its own, bound in `senders.yaml` to the paths it may send for, so one group's maintainers can't send merges into another's projects:
 
 ```bash
-kubectl -n tidemark create secret generic tidemark-gitlab --from-literal=webhook-secret="$(openssl rand -hex 32)"
+secret=$(openssl rand -hex 32)
+cat >> senders.yaml <<EOF
+gitlab:
+  - name: payments
+    secret_sha256: $(printf %s "$secret" | shasum -a 256 | cut -d' ' -f1)
+    paths: [payments]
+EOF
 helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
-  --set gitlab.existingSecret=tidemark-gitlab
-kubectl -n tidemark get secret tidemark-gitlab -o jsonpath='{.data.webhook-secret}' | base64 -d
+  --set-file senders=senders.yaml
+echo "$secret"; unset secret
 ```
 
-In GitLab, add a webhook to each group or project you want, under **Settings → Webhooks**, with:
+In GitLab, add the webhook to the `payments` group under **Settings → Webhooks**, with:
 
 - URL `https://intake.tidemark.example.com/v1/webhooks/gitlab`;
-- the secret token from the last command;
+- the secret token the last command printed;
 - the triggers **Merge request events**, **Pipeline events** and **Deployment events**.
 
-Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
+Repeat for each other group, adding its entry under `gitlab:`. Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. A project outside the hook's paths answers 403. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
 GitHub works the same way. Create a webhook secret and give it to the server:
 
@@ -269,12 +286,20 @@ Check it: `helm upgrade` a release in one of those namespaces with `--set` on an
 
 ## 8. Terraform
 
-CI posts each plan it applies, right after the apply succeeds. Create a token for CI and give it to the server:
+CI posts each plan it applies, right after the apply succeeds. Give each team's CI a token of its own, bound in `senders.yaml` to the AWS accounts it applies to, so one team's job can't post an apply into another team's account:
 
 ```bash
-kubectl -n tidemark create secret generic tidemark-terraform --from-literal=token="$(openssl rand -hex 32)"
+token=$(openssl rand -hex 32)
+cat >> senders.yaml <<EOF
+terraform:
+  - name: payments-infra
+    token_sha256: $(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)
+    aws_accounts: ["111122223333"]
+    gitlab_paths: [payments/infra]
+EOF
 helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
-  --set terraform.existingSecret=tidemark-terraform
+  --set-file senders=senders.yaml
+echo "$token"; unset token
 ```
 
 Store the token as a masked CI variable, `TIDEMARK_TERRAFORM_TOKEN`, and add this after `terraform apply plan.tfplan` in GitLab CI:
@@ -409,12 +434,18 @@ Upgrade the server with the new teams file as in step 5. Then install `tm` where
 
 ## Another cluster
 
-Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:
+Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with a new ingest token and a new HMAC key, add the token's hash to `senders.yaml` under that cluster's name, and upgrade the server with the file. Then repeat step 3 with that cluster's name, log group and role, and the intake's address:
 
 ```bash
 kubectl create namespace tidemark
-kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token='<the same ingest token>'
+token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+printf '  - name: prod-us-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" >> senders.yaml
+unset token
+# Against the server's cluster:
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --reuse-values --set-file senders=senders.yaml
+# Back in the new cluster:
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark-agent" \
   --set cluster=prod-us-1,serverUrl=https://intake.tidemark.example.com \

@@ -23,6 +23,41 @@ pub fn without_values(ops: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
+/// The patch with every keyed hash taken out, for objects where only some
+/// values are hashed, such as a workload's env values. An op whose value is
+/// a hash says only that the path changed, and drops its `test` op. A hash
+/// inside a larger value, such as a whole env entry, reads `hidden`.
+pub fn without_hashes(ops: Vec<Value>) -> Vec<Value> {
+    ops.into_iter()
+        .filter_map(|mut op| {
+            if is_hash(&op["value"]) {
+                if op["op"] == "test" {
+                    return None;
+                }
+                op["value"] = json!("changed");
+            } else if let Some(value) = op.get_mut("value") {
+                hide_hashes(value);
+            }
+            Some(op)
+        })
+        .collect()
+}
+
+fn is_hash(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.starts_with(crate::configmap::HASH_PREFIX))
+}
+
+fn hide_hashes(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(hide_hashes),
+        Value::Object(map) => map.values_mut().for_each(hide_hashes),
+        hash if is_hash(hash) => *hash = json!("hidden"),
+        _ => {}
+    }
+}
+
 fn walk(path: &mut String, old: &Value, new: &Value, ops: &mut Vec<Value>) {
     if old == new {
         return;

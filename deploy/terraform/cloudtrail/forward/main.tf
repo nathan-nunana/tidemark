@@ -50,6 +50,8 @@ resource "aws_cloudwatch_event_rule" "write_calls" {
   name        = "${var.name}-forward"
   description = "Forwards CloudTrail write calls to Tidemark's home region"
   event_pattern = jsonencode({
+    # Only AWS sends an "aws." source; a custom event can copy the detail-type.
+    source        = [{ prefix = "aws." }]
     "detail-type" = ["AWS API Call via CloudTrail"]
     detail = {
       errorCode = [{ exists = false }]

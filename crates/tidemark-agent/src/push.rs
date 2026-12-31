@@ -195,15 +195,50 @@ impl std::fmt::Debug for Server {
     }
 }
 
+/// Whether the token may cross to `url` without TLS: to this pod, or to a
+/// Service in the same cluster, named `<service>.<namespace>.svc`.
+fn plain_http_allowed(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    // <service>.<namespace>.svc, with or without the default cluster domain. A
+    // custom cluster domain could be a public name, so it needs https://.
+    let labels: Vec<&str> = name.split('.').collect();
+    name == "localhost"
+        || matches!(
+            labels.as_slice(),
+            [service, namespace, "svc"] | [service, namespace, "svc", "cluster", "local"]
+                if !service.is_empty() && !namespace.is_empty()
+        )
+}
+
 impl Server {
     pub fn new(base_url: &str, token: &str) -> anyhow::Result<Self> {
+        let base_url = base_url.trim().trim_end_matches('/');
+        let url = reqwest::Url::parse(base_url)
+            .map_err(|err| anyhow::anyhow!("the server URL {base_url} is not a URL: {err}"))?;
+        match url.scheme() {
+            "https" => {}
+            // The token would cross the network in the clear.
+            "http" => anyhow::ensure!(
+                plain_http_allowed(&url),
+                "the server URL {base_url} sends the ingest token without TLS; use https://, \
+                 or a Service in this cluster such as http://tidemark.tidemark.svc:7801"
+            ),
+            _ => anyhow::bail!("the server URL must start with https://"),
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("tidemark-agent/", env!("CARGO_PKG_VERSION")))
+            // A redirect could send the token to another host, or over plain HTTP.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.to_owned(),
             token: token.into(),
         })
     }
@@ -378,6 +413,64 @@ mod tests {
             queue.items.back().unwrap().raw_ref,
             format!("k8s:test/{}", CAPACITY - 1)
         );
+    }
+
+    #[test]
+    fn plain_http_is_for_this_pod_and_cluster_services_only() {
+        for ok in [
+            "https://intake.tidemark.example.com",
+            "http://127.0.0.1:7801",
+            "http://[::1]:7801/",
+            "http://localhost:7801",
+            "http://tidemark.tidemark.svc:7801",
+            "http://tidemark.tidemark.svc.cluster.local:7801",
+        ] {
+            assert!(Server::new(ok, "t").is_ok(), "{ok}");
+        }
+        for refused in [
+            "http://10.0.0.5:7801",
+            "http://tidemark.tidemark:7801",
+            "http://intake.tidemark.example.com",
+            "http://svc.example.com",
+            "http://intake.svc.example.com",
+            "http://intake.prod.svc.example.com",
+            "http://a.b.c.svc.example.com",
+            "http://a.b.c.svc",
+            "http://.tidemark.svc",
+            "ftp://intake.tidemark.example.com",
+            "intake.tidemark.example.com",
+        ] {
+            assert!(Server::new(refused, "t").is_err(), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let elsewhere = {
+            let hits = Arc::clone(&hits);
+            axum::Router::new().fallback(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            })
+        };
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_url = format!("http://{}/v1/events", other.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(other, elsewhere).await });
+        let redirector = axum::Router::new().fallback(move || {
+            let to = other_url.clone();
+            async move { axum::response::Redirect::temporary(&to) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, redirector).await });
+
+        let server = Server::new(&url, "t").unwrap();
+        let outcome = server.send(vec![change(1)]).await;
+        assert!(matches!(outcome, Err(SendError::Retry(_))), "{outcome:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]

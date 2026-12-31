@@ -74,6 +74,17 @@ impl ApiError {
     }
 }
 
+/// `rows` from a read that fetches at most `max` and one more, refused when
+/// the window held more than `max` rather than answered in part.
+pub(crate) fn at_most<T>(rows: Vec<T>, max: usize, what: &str) -> Result<Vec<T>, ApiError> {
+    if rows.len() > max {
+        return Err(ApiError::bad_request(format!(
+            "the window holds more than {max} {what}; ask for a shorter one"
+        )));
+    }
+    Ok(rows)
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
         // A value the database refused is the sender's to drop, not a

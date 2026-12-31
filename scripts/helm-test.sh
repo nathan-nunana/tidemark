@@ -41,18 +41,23 @@ kubectl config use-context "kind-$name" >/dev/null
 kind load docker-image --name "$name" tidemark:helm-test tidemark-agent:helm-test
 
 kubectl create namespace "$ns"
-kubectl -n "$ns" create secret generic tidemark-ingest --from-literal=token="$(openssl rand -hex 32)"
+token=$(openssl rand -hex 32)
+kubectl -n "$ns" create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n "$ns" create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+# The server knows the agent's token only by its hash, bound to the cluster.
+senders=$(printf 'clusters:\n  - name: kind\n    token_sha256: %s\n' \
+  "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)")
+unset token
 
 helm install tidemark deploy/helm/tidemark --namespace "$ns" --wait --timeout 3m \
   --set image.repository=tidemark,image.tag=helm-test \
-  --set ingestToken.existingSecret=tidemark-ingest ||
+  --set-string senders="$senders" ||
   fail "the server chart did not become ready"
 echo "PASS: the server chart installed and is ready"
 
 helm install tidemark-agent deploy/helm/tidemark-agent --namespace "$ns" --wait --timeout 3m \
   --set image.repository=tidemark-agent,image.tag=helm-test \
-  --set cluster=kind,serverUrl="http://tidemark.$ns:7801" \
+  --set cluster=kind,serverUrl="http://tidemark.$ns.svc:7801" \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac ||
   fail "the agent chart did not become ready"
 echo "PASS: the agent chart installed and is ready"

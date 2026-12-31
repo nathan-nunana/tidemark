@@ -2,7 +2,7 @@
 //! `terraform show -json` prints it, with what CI knows in the query string.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
@@ -15,11 +15,16 @@ use axum::{
 use tidemark_core::Collector;
 use time::OffsetDateTime;
 
-use super::{ApiError, ingest::bearer_matches};
+use super::{
+    ApiError,
+    ingest::{bearer, bearer_matches},
+};
 use crate::{
     app::AppState,
+    senders::Bound,
     store::{IngestError, IngestOutcome},
-    terraform::{Apply, Context, Plan, Terraform},
+    teams::covers,
+    terraform::{Apply, Context, Plan, Terraform, pipeline_parts},
 };
 
 /// A plan carries every attribute before and after, so it can be large.
@@ -36,29 +41,42 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
+/// The CI job a token from the senders file belongs to, or `None` for the
+/// shared `--terraform-token`, which posts for any account.
+type Sender = Option<Bound>;
+
 async fn require_terraform_token(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let Some(expected) = &state.terraform_token else {
+    let senders = state.senders.as_ref().filter(|s| s.has_terraform());
+    if state.terraform_token.is_none() && senders.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Terraform applies are off; start the server with --terraform-token",
+            "Terraform applies are off; start the server with --senders-file or --terraform-token",
         ));
-    };
-    if bearer_matches(request.headers(), expected) {
-        Ok(next.run(request).await)
-    } else {
-        Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "missing or wrong Terraform token",
-        ))
     }
+    let bound = senders
+        .zip(bearer(request.headers()))
+        .and_then(|(s, t)| s.terraform(t));
+    let sender: Sender = match (bound, &state.terraform_token) {
+        (Some(bound), _) => Some(bound),
+        (None, Some(expected)) if bearer_matches(request.headers(), expected) => None,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong Terraform token",
+            ));
+        }
+    };
+    request.extensions_mut().insert(sender);
+    Ok(next.run(request).await)
 }
 
 async fn record(
     State(state): State<AppState>,
+    Extension(sender): Extension<Sender>,
     context: Result<Query<Context>, QueryRejection>,
     body: Result<Json<Plan>, JsonRejection>,
 ) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
@@ -71,6 +89,33 @@ async fn record(
         return Err(ApiError::bad_request(
             "aws_account must be a 12-digit AWS account ID",
         ));
+    }
+    // A CI job's token posts for its own accounts only, so it can't write an
+    // apply into another team's account.
+    if let Some(bound) = &sender {
+        let account = context.aws_account.as_deref().map(str::trim);
+        if !account.is_some_and(|a| bound.allowed.contains(a)) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{} posts for AWS accounts {} only; set aws_account to one of them",
+                    bound.name,
+                    bound.allowed.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+    }
+    let mut context = context;
+    // A GitLab pipeline joins the apply to that pipeline's change set, so a
+    // CI job's token keeps one only from a project under its gitlab_paths.
+    // The commit still joins it.
+    if let Some(bound) = &sender
+        && let Some(url) = &context.pipeline_url
+        && pipeline_parts(url).is_some_and(|(_, project, _)| {
+            !bound.pipelines.iter().any(|path| covers(path, project))
+        })
+    {
+        context.pipeline_url = None;
     }
     let now = OffsetDateTime::now_utc();
     let mut changes = Terraform.collect(Apply { plan, context }, now);
@@ -149,6 +194,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ci_jobs_token_posts_for_its_own_accounts_only() {
+        let mut state = AppState::new(memory_store().await, None);
+        let text = format!(
+            "terraform:\n  - name: payments-ci\n    token_sha256: {}\n    \
+             aws_accounts: ['111122223333']\n    gitlab_paths: [payments]\n",
+            crate::auth::token_hash("pay-ci-token")
+        );
+        state.senders = Some(std::sync::Arc::new(
+            crate::senders::Senders::parse(&text).unwrap(),
+        ));
+        let token = Some("pay-ci-token");
+        let ours = "?aws_account=111122223333&workspace=prod";
+        let (status, body) = send_intake(state.clone(), apply(ours, &plan_json(), token)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        for query in ["?aws_account=444455556666", ""] {
+            let (status, body) =
+                send_intake(state.clone(), apply(query, &plan_json(), token)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{query}");
+            assert_eq!(
+                body["error"],
+                "payments-ci posts for AWS accounts 111122223333 only; set aws_account to one \
+                 of them"
+            );
+        }
+        let (status, _) =
+            send_intake(state.clone(), apply(ours, &plan_json(), Some("tf-token"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Its pipeline joins only from a project under its gitlab_paths.
+        for (workspace, project, kept) in [
+            ("one", "payments/infra", true),
+            ("two", "search/infra", false),
+        ] {
+            let query = format!(
+                "?aws_account=111122223333&workspace={workspace}\
+                 &pipeline_url=https://gitlab.example.com/{project}/-/pipelines/77"
+            );
+            let (status, body) =
+                send_intake(state.clone(), apply(&query, &plan_json(), token)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let raw_ref = format!("terraform:111122223333/{workspace}/2026-12-30T11:58:02Z");
+            let stored = stored_by_ref(&state.store, &raw_ref).await;
+            let wanted = format!("gitlab-pipeline:gitlab.example.com/{project}/77");
+            assert_eq!(stored.revisions.contains(&wanted), kept, "{project}");
+            assert_eq!(stored.links.is_empty(), !kept, "{project}");
+        }
+    }
+
+    #[tokio::test]
     async fn refuses_an_account_that_is_not_one() {
         let (status, body) = send_intake(
             state().await,
@@ -200,7 +295,7 @@ mod tests {
         let terraform = stored_by_ref(&state.store, "terraform:/prod/2026-12-30T11:58:02Z").await;
         let pipeline = stored_by_ref(
             &state.store,
-            "gitlab:gitlab.example.com:8443/30/pipeline/9113/success",
+            "gitlab:gitlab.example.com:8443/shop/payments/pipeline/9113/success",
         )
         .await;
         let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;

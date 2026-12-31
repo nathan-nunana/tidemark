@@ -252,7 +252,7 @@ mod tests {
         };
         state
             .store
-            .alerts_between(day("00"), day("23"))
+            .alerts_between(day("00"), day("23"), &crate::teams::Scope::All)
             .await
             .unwrap()
             .into_iter()

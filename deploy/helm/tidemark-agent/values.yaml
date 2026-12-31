@@ -7,11 +7,14 @@ image:
 # The name this cluster is shown under, such as prod-eu-1. Required.
 cluster: ""
 
-# The server's intake address, such as http://tidemark.tidemark:7801. Required.
+# The server's intake address. Required. Use https://, such as
+# https://intake.tidemark.example.com, or plain HTTP only to a Service in this
+# cluster, such as http://tidemark.tidemark.svc:7801. The agent refuses any
+# other http:// address, because the token would cross the network in the clear.
 serverUrl: ""
 
-# Secret holding the server's ingest token. Required. The same token as the
-# server's ingestToken secret.
+# Secret holding this cluster's ingest token. Required. The server's
+# senders file lists its hash under the same cluster name.
 ingestToken:
   existingSecret: ""
   key: token

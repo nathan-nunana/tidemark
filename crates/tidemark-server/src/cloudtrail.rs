@@ -13,6 +13,10 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 /// The detail-type EventBridge gives a CloudTrail API call.
 const API_CALL: &str = "AWS API Call via CloudTrail";
 
+/// The start of every AWS service's event source. `PutEvents` refuses it, so
+/// an event with it came from AWS, not from someone who can put custom events.
+const AWS_SOURCE: &str = "aws.";
+
 /// Request keys that name what a call changed, in the order they are tried.
 const NAME_KEYS: &[&str] = &[
     "groupId",
@@ -72,6 +76,8 @@ const EC2_NETWORK_WORDS: &[&str] = &[
 pub struct Envelope {
     #[serde(rename = "detail-type")]
     detail_type: String,
+    #[serde(default)]
+    source: String,
     account: Option<String>,
     detail: Value,
 }
@@ -108,6 +114,8 @@ impl Envelope {
     pub fn api_call(record: Value) -> Self {
         Self {
             detail_type: API_CALL.to_owned(),
+            // CloudTrail's own API returned it, so it is AWS's record.
+            source: "aws.cloudtrail".to_owned(),
             account: None,
             detail: record,
         }
@@ -122,7 +130,9 @@ impl Collector for Cloudtrail {
     const SOURCE: Source = Source::Cloudtrail;
 
     fn collect(&mut self, envelope: Envelope, now: OffsetDateTime) -> Vec<IncomingChange> {
-        if envelope.detail_type != API_CALL {
+        // A custom event can copy the detail-type and write any caller, call
+        // and account into its detail; only AWS can send an `aws.` source.
+        if envelope.detail_type != API_CALL || !envelope.source.starts_with(AWS_SOURCE) {
             return Vec::new();
         }
         let Ok(record) = serde_json::from_value::<Record>(envelope.detail) else {
@@ -318,6 +328,18 @@ pub(crate) mod tests {
     fn collect(body: Value) -> Vec<IncomingChange> {
         let envelope: Envelope = serde_json::from_value(body).unwrap();
         Cloudtrail.collect(envelope, NOW)
+    }
+
+    #[test]
+    fn a_custom_event_dressed_as_cloudtrail_is_ignored() {
+        for source in ["custom", "myapp.aws.ec2", ""] {
+            let mut event = security_group_edit();
+            event["source"] = json!(source);
+            assert!(collect(event).is_empty(), "{source:?}");
+        }
+        let mut event = security_group_edit();
+        event.as_object_mut().unwrap().remove("source");
+        assert!(collect(event).is_empty());
     }
 
     #[test]

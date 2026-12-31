@@ -10,6 +10,7 @@ mod gitlab;
 mod notify;
 mod ranking;
 mod retention;
+mod senders;
 mod services;
 mod store;
 mod teams;
@@ -42,9 +43,18 @@ struct Args {
     )]
     database_url: String,
 
-    /// Bearer token agents must send to POST /v1/events. Ingest is off without it.
+    /// Bearer token every cluster's agent may send to POST /v1/events. It
+    /// writes for any cluster, so give each cluster its own token in
+    /// --senders-file instead. Ingest is off without one of them.
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
+
+    /// YAML file listing the SHA-256 of each cluster's agent token, each CI
+    /// job's Terraform token and each GitLab webhook's secret, with the
+    /// cluster, AWS accounts or GitLab paths each writes for. See
+    /// deploy/senders.example.yaml.
+    #[arg(long, env = "TIDEMARK_SENDERS_FILE")]
+    senders_file: Option<std::path::PathBuf>,
 
     /// Address for what agents, GitLab and GitHub send: POST /v1/events,
     /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab and github. Nothing there reads
@@ -88,7 +98,8 @@ struct Args {
     alert_token: Option<String>,
 
     /// Bearer token CI sends with Terraform applies to /v1/terraform/applies.
-    /// Terraform applies are off without it.
+    /// It writes for any AWS account, so give each CI job its own token in
+    /// --senders-file instead. Terraform applies are off without one of them.
     #[arg(long, env = "TIDEMARK_TERRAFORM_TOKEN", hide_env_values = true)]
     terraform_token: Option<String>,
 
@@ -282,6 +293,7 @@ impl fmt::Debug for Args {
             .field("listen", &self.listen)
             .field("database_url", &without_password(&self.database_url))
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
+            .field("senders_file", &self.senders_file)
             .field("intake_listen", &self.intake_listen)
             .field(
                 "gitlab_webhook_secret",
@@ -367,6 +379,46 @@ fn secret(value: Option<String>, flag: &str) -> anyhow::Result<Option<Arc<str>>>
         .transpose()
 }
 
+/// Reads the senders file, refusing one that lists no one.
+fn senders(path: Option<&std::path::Path>) -> anyhow::Result<Option<Arc<senders::Senders>>> {
+    let Some(path) = path else { return Ok(None) };
+    let senders = senders::Senders::load(path)?;
+    anyhow::ensure!(
+        !senders.is_empty(),
+        "the senders file {} lists no one",
+        path.display()
+    );
+    Ok(Some(Arc::new(senders)))
+}
+
+/// Warns about each shared token or secret still set, which writes for anyone.
+fn warn_about_shared(state: &app::AppState) {
+    for (set, flag, what) in [
+        (
+            state.ingest_token.is_some(),
+            "--ingest-token",
+            "changes for any cluster",
+        ),
+        (
+            state.terraform_token.is_some(),
+            "--terraform-token",
+            "applies for any AWS account",
+        ),
+        (
+            state.gitlab_secret.is_some(),
+            "--gitlab-webhook-secret",
+            "changes for any GitLab project",
+        ),
+    ] {
+        if set {
+            tracing::warn!(
+                "{flag} writes {what}; give each sender its own token in --senders-file and \
+                 drop the shared one"
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -406,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
+    state.senders = senders(args.senders_file.as_deref())?;
     state.retention = Arc::new(retention::Retention::new(
         args.retention_days,
         &args.source_retention,
@@ -428,6 +481,7 @@ async fn main() -> anyhow::Result<()> {
         args.pagerduty_webhook_secret.take(),
         "--pagerduty-webhook-secret",
     )?;
+    warn_about_shared(&state);
     let intake_listener = match args.intake_listen {
         Some(addr) => {
             let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| {
@@ -436,7 +490,7 @@ async fn main() -> anyhow::Result<()> {
                      TIDEMARK_INTAKE_LISTEN to a free address"
                 )
             })?;
-            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), github = state.github_secret.is_some(), "listening for agents and webhooks");
+            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some() || state.senders.as_ref().is_some_and(|s| s.has_gitlab()), github = state.github_secret.is_some(), "listening for agents and webhooks");
             Some(listener)
         }
         None => None,
@@ -444,7 +498,7 @@ async fn main() -> anyhow::Result<()> {
     if args.demo {
         load_demo(&store, &mut state, args.services_file.is_none()).await?;
     }
-    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
+    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some() || state.senders.as_ref().is_some_and(|s| s.has_clusters()), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
 
     state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 
@@ -575,8 +629,7 @@ async fn expire_old_changes(store: store::Store, retention: Arc<retention::Reten
         if let Err(err) = store.expire_pending_actors(day_ago).await {
             tracing::error!(error = format!("{err:#}"), "could not expire held actors");
         }
-        let now = time::OffsetDateTime::now_utc();
-        if let Err(err) = store.expire_sign_ins(now, now - auth::LOGIN_LIFETIME).await {
+        if let Err(err) = store.expire_sessions(time::OffsetDateTime::now_utc()).await {
             tracing::error!(error = format!("{err:#}"), "could not expire sessions");
         }
     }

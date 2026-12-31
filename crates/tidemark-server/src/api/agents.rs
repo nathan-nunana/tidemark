@@ -10,7 +10,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::{ApiError, changes::window, ingest::require_ingest_token};
+use super::{
+    ApiError,
+    changes::window,
+    ingest::{Ingester, require_ingest_token},
+};
 use crate::{
     app::AppState,
     auth::{self, Reader},
@@ -86,6 +90,7 @@ struct HeartbeatReply {
 
 async fn heartbeat(
     State(state): State<AppState>,
+    Extension(ingester): Extension<Ingester>,
     body: Result<Json<Heartbeat>, JsonRejection>,
 ) -> Result<Json<HeartbeatReply>, ApiError> {
     let Json(Heartbeat {
@@ -98,6 +103,7 @@ async fn heartbeat(
             "cluster must be 1 to {MAX_CLUSTER_BYTES} bytes"
         )));
     }
+    ingester.check_cluster(Some(&cluster), "the heartbeat")?;
     if extra_permissions.as_ref().is_some_and(|extra| {
         extra.len() > MAX_EXTRA_PERMISSIONS
             || extra
@@ -187,6 +193,20 @@ mod tests {
 
         let (_, body) = send(state, beat("prod", Some("dev"))).await;
         assert!(body["previous"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_token_beats_for_its_own_cluster_only() {
+        let state = crate::api::ingest::tests::bound_state().await;
+        let (status, _) = send(state.clone(), beat("dev", Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(state, beat("prod-eu-1", Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "the heartbeat is for cluster prod-eu-1, but this token writes for dev only"
+        );
     }
 
     #[tokio::test]

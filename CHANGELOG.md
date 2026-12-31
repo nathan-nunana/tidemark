@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- A senders file: `--senders-file` (and `senders` in the server's chart) lists the SHA-256 of each cluster's agent token, each CI job's Terraform token and each GitLab webhook's secret. A Terraform token posts only for its `aws_accounts`, and a GitLab secret sends only for projects under its `paths`. `--terraform-token` and `--gitlab-webhook-secret` still work for anything, and the server warns while they are set. Each cluster's agent token writes changes, actors, heartbeats and health reports only for its own cluster, and only Kubernetes, Argo CD, Flux and Helm changes that name no AWS resource and no other cluster's sync, so a token taken from one cluster can't write for another or pose as GitLab, GitHub, Terraform or CloudTrail. `--ingest-token` still works, writes for any cluster, and the server warns while it is set. See `deploy/senders.example.yaml`.
 - `GET /v1/workloads/changes`: the change sets before a workload last went affected or failing, ranked as an alert's causes are, with its current health. For clients such as KubeNx, signed in with an agent token.
 - Helm values diffs, off by default: with the agent chart's `helm.namespaces`, the agent reads Helm's release Secrets in those namespaces and sends each finished install, upgrade or rollback with the chart and the values paths that changed, never a value. Rollouts Helm wrote during it join it.
 - GitHub webhooks: pushes, merged pull requests, finished workflow runs and finished deployments, signed with `--github-webhook-secret`, each joined to the rollout of its commit. Teams grant repositories with `github:`.
@@ -30,10 +31,20 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
+- A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
+- Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
+- Each `GET /auth/login`, signed in or not, wrote a row to the database. A sign-in waiting for the identity provider now lives in the browser's login cookie, and migration 0015 drops the `logins` table. Sign-ins started before the upgrade must start again.
+- One read could ask for years of alerts or health reports and make the server load them all. Every route that takes `since` and `until` now answers 400 for a window over 31 days, and alerts and health spans answer 400 when a window holds more than 5,000 alerts or 20,000 health reports that the reader may see.
+- A custom EventBridge event with CloudTrail's detail-type was stored as a real AWS change, with whatever caller and account it named. The CloudTrail rules in `deploy/terraform/cloudtrail` now match only an `aws.` source, and the server ignores events without one. Apply the module again to update the rules.
+- A changed env value in a Deployment, StatefulSet or DaemonSet was stored in plain text, old and new, because the diff named it only by position. The agent now hashes env values, and container arguments that carry a credential, before comparing, and the diff says only that they changed. The server also masks any env value a diff addresses by position, PEM private keys, Stripe keys and settings whose names end in `_KEY`. Changes already stored keep what they hold; delete them or let retention expire them.
 - Long health reasons no longer make nodes on the Replay map overlap.
 
 ### Changed
 
+- The agent refuses an `http://` server URL unless it is its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and no longer follows redirects, so its token can't cross the network in the clear or be sent to another host. An agent set to `http://tidemark.tidemark:7801` must change to `http://tidemark.tidemark.svc:7801` before upgrading.
+- GitLab changes are keyed by project path instead of project ID, and pipeline links read `gitlab-pipeline:<host>/<project path>/<id>` on both GitLab and Terraform changes, so a hook or CI job can't borrow another project's keys or pipelines. A GitLab change keeps a link only when it points to one of its project's own pages. A redelivered hook from before the upgrade is stored once more, and changes stored before it don't join pipelines that arrive after it.
+- The server's chart takes `senders` or `ingestToken.existingSecret`, and needs one of them; the install guide now gives each cluster its own token.
 - Replay tells the cause story: an alert opens its most likely cause and draws the path to the service that alerted, ranked causes show source, time, actor and points and stay after the alert resolves, the panel lists upstream changes, and the banner says when and how an incident resolved. Failing and affected cards and lanes carry words, timeline markers name their source and rank, a legend explains them, and links that cross no longer hide a failure path.
 - Replay fits the panel it is in and works on a phone, with the screens in a bar at the bottom. The address keeps the screen, and "Copy link to this moment" opens the same minute and service.
 - Sources lists Terraform, Argo CD, Flux and Helm once they have sent a change, and a cluster with no agent heartbeat says changes may be missing. Changes marks a change made outside CI in neutral text, since it isn't a failure.

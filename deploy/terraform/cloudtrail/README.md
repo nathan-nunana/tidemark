@@ -3,7 +3,7 @@
 Sets up what the Tidemark server needs to read AWS write calls in one account:
 
 - an SQS queue, encrypted with SSE-SQS, with a dead-letter queue after 5 failed tries;
-- an EventBridge rule that sends write calls (failed calls left out) to the queue;
+- an EventBridge rule that sends write calls (failed calls left out) to the queue, matching only events with an `aws.` source so custom events can't pose as API calls;
 - for every other region you choose, a rule that forwards that region's write calls to the queue's region.
 
 EventBridge only sees API calls while a CloudTrail trail is logging, so the account needs a trail. IAM, STS and CloudFront calls arrive in us-east-1. Make us-east-1 the home region, or forward it.

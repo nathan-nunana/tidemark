@@ -95,7 +95,7 @@ Slice 1 is built. It names dependencies only; mapping moved to slice 3, where ra
 - GitHub and Flux collectors, and Helm values diffs (off by default).
 - Recent-changes panel for KubeNx through the API.
 
-**Gate:** an external security review has passed.
+**Gate:** an external security review has passed. Our own review, with the threat model and the findings to fix first, is in [security-review.md](security-review.md).
 
 | Slice | What it delivers | Done when |
 | --- | --- | --- |

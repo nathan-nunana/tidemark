@@ -4,7 +4,14 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# Secret holding the bearer token agents send. Required. Create it with:
+# The senders file: the SHA-256 of each cluster's agent token, each CI job's
+# Terraform token and each GitLab webhook's secret, with the cluster, AWS
+# accounts or GitLab paths each may write for. See deploy/senders.example.yaml.
+# It holds no tokens. Set this or ingestToken; this one is safer.
+senders: ""
+
+# Secret holding one bearer token that every agent sends. A leaked copy writes
+# changes for any cluster and source, so prefer senders. Create it with:
 #   kubectl create secret generic tidemark-ingest --from-literal=token=$(openssl rand -hex 32)
 ingestToken:
   existingSecret: ""
@@ -55,7 +62,8 @@ services: ""
 # Empty means the defaults.
 ranking: ""
 
-# GitLab webhooks. Secret holding the webhook's secret token.
+# GitLab webhooks. Secret holding one secret token that every hook sends,
+# which writes for any project; prefer a secret per hook in senders.
 gitlab:
   existingSecret: ""
   key: webhook-secret
@@ -72,8 +80,9 @@ alerts:
   existingSecret: ""
   key: token
 
-# Terraform applies from CI. Secret holding the bearer token CI sends to
-# /v1/terraform/applies.
+# Terraform applies from CI. Secret holding one bearer token CI sends to
+# /v1/terraform/applies, which posts for any AWS account; prefer a token per
+# CI job in senders.
 terraform:
   existingSecret: ""
   key: token

@@ -13,7 +13,7 @@ use k8s_openapi::{
 };
 use kube::Resource;
 use serde_json::Value;
-use tidemark_core::{Kind, commit_sha};
+use tidemark_core::{Kind, Redactor, commit_sha};
 
 use crate::{configmap::Hasher, diff, health::Readiness};
 
@@ -51,6 +51,53 @@ fn spec<T: k8s_openapi::serde::Serialize>(spec: Option<&T>) -> Value {
     spec.map_or(Value::Null, |spec| {
         serde_json::to_value(spec).unwrap_or(Value::Null)
     })
+}
+
+/// A workload's spec with the values that can hold credentials replaced by
+/// keyed hashes: every env value, and each container argument that names a
+/// credential with its value, or follows one that does, as in `--password`
+/// `hunter2`. A change still
+/// shows, and `without_hashes` keeps the hashes out of the stored diff.
+fn workload_spec<T: k8s_openapi::serde::Serialize>(spec: Option<&T>, hasher: &Hasher) -> Value {
+    static NAMES: std::sync::LazyLock<Redactor> = std::sync::LazyLock::new(Redactor::builtin);
+    let mut value = self::spec(spec);
+    let Some(pod) = value.pointer_mut("/template/spec") else {
+        return value;
+    };
+    for list in ["containers", "initContainers", "ephemeralContainers"] {
+        let containers = pod.get_mut(list).and_then(Value::as_array_mut);
+        for container in containers.into_iter().flatten() {
+            let name = container["name"].as_str().unwrap_or_default().to_owned();
+            let env = container.get_mut("env").and_then(Value::as_array_mut);
+            for var in env.into_iter().flatten() {
+                let key = format!("env/{name}/{}", var["name"].as_str().unwrap_or_default());
+                if let Some(value) = var.get_mut("value")
+                    && let Some(text) = value.as_str()
+                {
+                    *value = Value::String(hasher.hash(&key, text.as_bytes()));
+                }
+            }
+            for field in ["command", "args"] {
+                let items = container.get_mut(field).and_then(Value::as_array_mut);
+                let mut after_credential = false;
+                for (index, item) in items.into_iter().flatten().enumerate() {
+                    let Some(text) = item.as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let names = NAMES.names_credential(&text);
+                    // `--password=hunter2` holds its own value; `--password`
+                    // `hunter2` puts it in the next item.
+                    let holds_value = names && text.contains('=');
+                    if holds_value || (after_credential && !text.starts_with('-')) {
+                        let key = format!("{field}/{name}/{index}");
+                        *item = Value::String(hasher.hash(&key, text.as_bytes()));
+                    }
+                    after_credential = names && !holds_value;
+                }
+            }
+        }
+    }
+    value
 }
 
 /// `deploy`, unless the replica count is all that changed. A new workload
@@ -121,8 +168,11 @@ fn digest(template: Option<&PodTemplateSpec>) -> Option<String> {
 }
 
 impl Watched for Deployment {
-    fn compared(&self, _: &Hasher) -> Value {
-        spec(self.spec.as_ref())
+    fn compared(&self, hasher: &Hasher) -> Value {
+        workload_spec(self.spec.as_ref(), hasher)
+    }
+    fn stored_diff(patch: Vec<Value>) -> Vec<Value> {
+        diff::without_hashes(patch)
     }
     fn change_kind(patch: &[Value]) -> Kind {
         workload_kind(patch)
@@ -148,8 +198,11 @@ impl Watched for Deployment {
 }
 
 impl Watched for StatefulSet {
-    fn compared(&self, _: &Hasher) -> Value {
-        spec(self.spec.as_ref())
+    fn compared(&self, hasher: &Hasher) -> Value {
+        workload_spec(self.spec.as_ref(), hasher)
+    }
+    fn stored_diff(patch: Vec<Value>) -> Vec<Value> {
+        diff::without_hashes(patch)
     }
     fn change_kind(patch: &[Value]) -> Kind {
         workload_kind(patch)
@@ -175,8 +228,11 @@ impl Watched for StatefulSet {
 }
 
 impl Watched for DaemonSet {
-    fn compared(&self, _: &Hasher) -> Value {
-        spec(self.spec.as_ref())
+    fn compared(&self, hasher: &Hasher) -> Value {
+        workload_spec(self.spec.as_ref(), hasher)
+    }
+    fn stored_diff(patch: Vec<Value>) -> Vec<Value> {
+        diff::without_hashes(patch)
     }
     fn change_kind(_: &[Value]) -> Kind {
         Kind::Deploy
@@ -306,6 +362,97 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::configmap::tests::{configmap, hasher};
+
+    /// The stored diff and summary for a Deployment whose only container
+    /// goes from `old` to `new`, as the watcher builds them.
+    fn stored(old: Container, new: Container) -> (Vec<Value>, String) {
+        let with = |container: Container| {
+            let mut d = deployment("payments:1", 3);
+            d.spec
+                .as_mut()
+                .unwrap()
+                .template
+                .spec
+                .as_mut()
+                .unwrap()
+                .containers = vec![container];
+            d.compared(&hasher())
+        };
+        let diff = Deployment::stored_diff(diff::patch(&with(old), &with(new)));
+        let summary = summarise(&diff);
+        (diff, summary)
+    }
+
+    fn app(env: &[(&str, &str)], args: &[&str]) -> Container {
+        Container {
+            name: "app".into(),
+            image: Some("payments:1".into()),
+            env: Some(
+                env.iter()
+                    .map(|(name, value)| k8s_openapi::api::core::v1::EnvVar {
+                        name: (*name).into(),
+                        value: Some((*value).into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            args: Some(args.iter().map(|&a| a.into()).collect()),
+            ..Container::default()
+        }
+    }
+
+    #[test]
+    fn a_changed_env_value_shows_as_changed_and_never_leaves() {
+        let (diff, summary) = stored(
+            app(&[("LOG_LEVEL", "info"), ("DB_PASSWORD", "old-marker")], &[]),
+            app(&[("LOG_LEVEL", "info"), ("DB_PASSWORD", "new-marker")], &[]),
+        );
+        let text = serde_json::to_string(&diff).unwrap();
+        assert!(!text.contains("marker") && !text.contains(HASH), "{text}");
+        assert_eq!(
+            diff,
+            [
+                json!({"op": "replace", "path": "/template/spec/containers/0/env/1/value", "value": "changed"})
+            ]
+        );
+        assert_eq!(summary, "containers.0.env.1.value changed");
+    }
+
+    #[test]
+    fn an_added_env_entry_and_credential_args_show_no_value() {
+        let (diff, summary) = stored(
+            app(
+                &[],
+                &[
+                    "--port",
+                    "8080",
+                    "--password",
+                    "old-arg-marker",
+                    "--token=old-marker",
+                ],
+            ),
+            app(
+                &[("STRIPE_KEY", "sk-marker")],
+                &[
+                    "--port",
+                    "9090",
+                    "--password",
+                    "new-arg-marker",
+                    "--token=new-marker",
+                ],
+            ),
+        );
+        let text = serde_json::to_string(&diff).unwrap() + &summary;
+        assert!(!text.contains("marker") && !text.contains(HASH), "{text}");
+        // What isn't a credential still shows.
+        assert!(summary.contains("8080 → 9090"), "{summary}");
+        assert!(
+            text.contains("STRIPE_KEY") && text.contains("hidden"),
+            "{text}"
+        );
+    }
+
+    const HASH: &str = crate::configmap::HASH_PREFIX;
 
     pub(crate) fn deployment(image: &str, replicas: i32) -> Deployment {
         Deployment {

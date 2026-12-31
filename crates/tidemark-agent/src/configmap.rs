@@ -11,6 +11,9 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 
+/// What every keyed hash starts with.
+pub const HASH_PREFIX: &str = "hmac-sha256:";
+
 /// Shortest key accepted, in bytes: the SHA-256 output size, as RFC 2104 advises.
 pub const MIN_KEY_BYTES: usize = 32;
 
@@ -40,12 +43,12 @@ impl Hasher {
 
     /// The hash of one value under its key, as `hmac-sha256:<hex>`. The key
     /// name is part of the input, so equal values under different keys differ.
-    fn hash(&self, key: &str, value: &[u8]) -> String {
+    pub(crate) fn hash(&self, key: &str, value: &[u8]) -> String {
         let mut mac = self.mac.clone();
         mac.update(key.as_bytes());
         mac.update(&[0]);
         mac.update(value);
-        let mut out = String::from("hmac-sha256:");
+        let mut out = String::from(HASH_PREFIX);
         for byte in mac.finalize().into_bytes() {
             let _ = write!(out, "{byte:02x}");
         }

@@ -170,14 +170,20 @@ fn clean(text: Option<String>) -> Option<String> {
     text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
-/// `gitlab-pipeline:<host>/<id>` from a GitLab pipeline's web address, as
-/// the GitLab collector names the same pipeline.
+/// `gitlab-pipeline:<host>/<project path>/<id>` from a GitLab pipeline's web
+/// address, as the GitLab collector names the same pipeline.
 fn gitlab_pipeline(url: &str) -> Option<String> {
+    let (host, project, id) = pipeline_parts(url)?;
+    Some(crate::gitlab::pipeline_ref(host, project, id))
+}
+
+/// The host, project path and pipeline ID in a pipeline's web address.
+pub fn pipeline_parts(url: &str) -> Option<(&str, &str, &str)> {
     let rest = url.trim().split_once("://")?.1;
     let (host, path) = rest.split_once('/')?;
-    let id = path.trim_end_matches('/').rsplit_once("/-/pipelines/")?.1;
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| format!("gitlab-pipeline:{}/{id}", host.to_ascii_lowercase()))
+    let (project, id) = path.trim_end_matches('/').rsplit_once("/-/pipelines/")?;
+    (!project.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((host, project, id))
 }
 
 #[cfg(test)]
@@ -250,7 +256,7 @@ pub(crate) mod tests {
             change.revisions,
             [
                 SHA.to_owned(),
-                "gitlab-pipeline:gitlab.example.com:8443/9113".to_owned()
+                "gitlab-pipeline:gitlab.example.com:8443/infra/live/9113".to_owned()
             ]
         );
         assert_eq!(
@@ -300,7 +306,7 @@ pub(crate) mod tests {
     fn only_gitlab_pipeline_addresses_name_a_pipeline() {
         assert_eq!(
             gitlab_pipeline("https://gitlab.example.com/a/b/-/pipelines/12/"),
-            Some("gitlab-pipeline:gitlab.example.com/12".into())
+            Some("gitlab-pipeline:gitlab.example.com/a/b/12".into())
         );
         for not in [
             "https://github.com/a/b/actions/runs/12",

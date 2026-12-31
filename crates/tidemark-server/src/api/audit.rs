@@ -380,6 +380,25 @@ agents:
         }
     }
 
+    #[tokio::test]
+    async fn a_read_that_cant_be_audited_is_not_answered() {
+        let state = signed_in_state().await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let (status, body) = send(state.clone(), get(ALL, Some(&cookie))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        state.store.break_read_audit().await;
+        for request in [get(ALL, Some(&cookie)), as_agent(ALL, "agent-token")] {
+            let (status, body) = send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.get("changes").is_none(), "{body}");
+            assert!(
+                body.to_string().contains("could not record this read"),
+                "{body}"
+            );
+        }
+    }
+
     fn as_agent(path: &str, token: &str) -> Request<Body> {
         Request::get(path)
             .header(header::HOST, "tm.example.com")
