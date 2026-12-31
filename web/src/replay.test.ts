@@ -174,8 +174,8 @@ describe('replayFromChanges', () => {
 
   it('draws one node per service, or per target without one', () => {
     expect(replay.services.map((s) => [s.id, s.column, s.row, s.healthy])).toEqual([
-      ['payments', 1, 0, '2 changes'],
-      ['search-config', 2, 0, '1 change'],
+      ['payments', 2, 0, '2 changes'],
+      ['search-config', 1, 0, '1 change'],
       ['orders-db', 0, 0, '1 change'],
     ]);
     const searchChange = change({ id: 'e', target: { name: 'search-config' } });
@@ -401,8 +401,9 @@ describe('layOut', () => {
       db: [1, 0],
       orders: [2, 0],
       checkout: [3, 0],
-      // Unlinked nodes fill in below, across the columns inside.
-      web: [1, 1],
+      // Unlinked nodes fill in below, across the columns inside, from the
+      // highest, which the map draws on the left.
+      web: [3, 1],
     });
   });
 

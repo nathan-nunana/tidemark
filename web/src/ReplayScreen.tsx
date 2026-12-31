@@ -71,61 +71,37 @@ interface Geometry {
 }
 
 /**
- * A link's path, in right angles, and where it starts. A link to the next
- * column leaves the right side and turns once, halfway across the gap. One
- * that skips columns runs along the gap between rows, so it never passes
- * behind a card it doesn't join. A link within a column runs down the
- * gap on the right, leaving and entering off-centre so it doesn't meet
- * the links that leave from the middle. A link back to an earlier column
- * runs round the left side.
+ * A link's path, drawn the way the map is read: card side to card side
+ * along a row, straight down within a column, and otherwise down (or up)
+ * from the card's middle, turning once with a rounded corner into the
+ * side of the card it reaches.
  */
 function linkPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
-  const turn = GAP / 2;
-  if (b.column === a.column) {
-    const down = b.row > a.row;
-    const x1 = x(a) + cardW;
-    const y1 = y(a) + CARD_H * (down ? 0.72 : 0.28);
-    const y2 = y(b) + CARD_H * (down ? 0.28 : 0.72);
-    const side = x1 + turn / 2;
-    return { x1, y1, d: `M ${n(x1)} ${n(y1)} H ${n(side)} V ${n(y2)} H ${n(x(b) + cardW + 2)}` };
+  const r = 12;
+  const ax = x(a) + cardW / 2;
+  const bx = x(b) + cardW / 2;
+  const ay = y(a) + CARD_H / 2;
+  const by = y(b) + CARD_H / 2;
+  const right = bx >= ax;
+  if (ay === by) {
+    const x1 = right ? x(a) + cardW : x(a);
+    const x2 = right ? x(b) - 3 : x(b) + cardW + 3;
+    return { d: `M ${n(x1)} ${n(ay)} L ${n(x2)} ${n(by)}` };
   }
-  const y1 = y(a) + CARD_H / 2;
-  const y2 = y(b) + CARD_H / 2;
-  const x2 = x(b) - 2;
-  if (b.column < a.column) {
-    const x1 = x(a);
-    const side = Math.min(x1, x2) - turn / 2;
-    return { x1, y1, d: `M ${n(x1)} ${n(y1)} H ${n(side)} V ${n(y2)} H ${n(x2)}` };
-  }
-  const x1 = x(a) + cardW;
-  if (b.column === a.column + 1) {
-    return { x1, y1, d: `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(y2)} H ${n(x2)}` };
-  }
-  const gap = (ROW_H - CARD_H) / 2;
-  const lane = y2 >= y1 ? y(a) + CARD_H + gap : y(a) - gap;
-  return {
-    x1,
-    y1,
-    d: `M ${n(x1)} ${n(y1)} H ${n(x1 + turn)} V ${n(lane)} H ${n(x2 - turn)} V ${n(y2)} H ${n(x2)}`,
-  };
-}
-
-/**
- * A link between two apps' boxes: a curve straight from one card to the
- * other, leaving the side that faces it and arriving at the other's. It
- * may cross a box on the way, which reads better than a detour round it.
- */
-function crossPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
-  const down = y(b) > y(a);
-  const x1 = x(a) + cardW / 2;
+  const down = by > ay;
   const y1 = down ? y(a) + CARD_H : y(a);
-  const x2 = x(b) + cardW / 2;
-  const y2 = down ? y(b) - 2 : y(b) + CARD_H + 2;
-  const bend = Math.max(40, Math.abs(y2 - y1) / 2) * (down ? 1 : -1);
+  if (ax === bx) {
+    const y2 = down ? y(b) - 3 : y(b) + CARD_H + 3;
+    return { d: `M ${n(ax)} ${n(y1)} L ${n(bx)} ${n(y2)}` };
+  }
+  // It arrives a little off the middle, so it doesn't run into a link
+  // leaving the same side along the row.
+  const ey = by + (down ? 8 : -8);
+  const turnY = ey - (down ? r : -r);
+  const cornerX = ax + (right ? r : -r);
+  const x2 = right ? x(b) - 3 : x(b) + cardW + 3;
   return {
-    x1,
-    y1,
-    d: `M ${n(x1)} ${n(y1)} C ${n(x1)} ${n(y1 + bend)} ${n(x2)} ${n(y2 - bend)} ${n(x2)} ${n(y2)}`,
+    d: `M ${n(ax)} ${n(y1)} L ${n(ax)} ${n(turnY)} Q ${n(ax)} ${n(ey)} ${n(cornerX)} ${n(ey)} L ${n(x2)} ${n(ey)}`,
   };
 }
 
@@ -712,23 +688,21 @@ function ServiceMap({
   const columnW = cardW + GAP;
   const geometry: Geometry = {
     cardW,
-    x: (s) => PAD + (s.column - first) * columnW,
+    // Columns are laid out upstream first; the map reads the other way, as
+    // the mock does: what calls on the left, what it calls on the right,
+    // and things outside the cluster last.
+    x: (s) => PAD + (last - s.column) * columnW,
     y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
   };
   const { x, y } = geometry;
   const width = PAD * 2 + (columns - 1) * columnW + cardW;
-  const across = (from: string, to: string) => {
-    const a = bandOf.get(from);
-    const b = bandOf.get(to);
-    return grouped && a !== undefined && b !== undefined && a !== b;
-  };
   const height = next - (grouped ? GROUP_GAP : 0) + PAD;
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
     alerted === undefined ? new Set<string>() : chainBetween(replay.links, selected, alerted);
   // The cluster is a dashed box round the columns inside it.
-  const clusterX = PAD + (1 - first) * columnW - 14;
-  const clusterW = PAD + (last - first) * columnW + cardW + 14 - clusterX;
+  const clusterX = PAD - 14;
+  const clusterW = (last - 1) * columnW + cardW + 28;
 
   const links = replay.links.flatMap(([from, to]) => {
     const a = byId.get(from);
@@ -743,7 +717,8 @@ function ServiceMap({
         ? 'selected'
         : 'edge';
     const onChain = chain.has(`${from}>${to}`);
-    const path = across(from, to) ? crossPath(a, b, geometry) : linkPath(a, b, geometry);
+    // Drawn from the caller to what it calls, the way the services file names it.
+    const path = linkPath(b, a, geometry);
     // A healthy link from a card that just changed carries the change on.
     const rolling = states.every((s) => s === 'healthy') && recent(a) !== undefined;
     return [
@@ -826,7 +801,7 @@ function ServiceMap({
               {first === 0 && (
                 <div
                   className="text-secondary text-t3 absolute top-4 font-semibold"
-                  style={{ left: `${String(PAD)}px` }}
+                  style={{ left: `${String(PAD + last * columnW)}px` }}
                 >
                   Outside the cluster
                 </div>
@@ -926,7 +901,6 @@ function ServiceMap({
                   ))}
                 </defs>
                 {links.map((link) => {
-                  const unhealthy = link.tone === 'failing' || link.tone === 'affected';
                   return (
                     <g
                       key={`${link.from}-${link.to}`}
@@ -942,19 +916,28 @@ function ServiceMap({
                         d={link.d}
                         fill="none"
                         stroke={TONE_COLOR[link.tone]}
-                        strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.5 : 2}
+                        strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.6 : 2}
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeDasharray={unhealthy ? '6 6' : undefined}
+                        strokeDasharray={link.rolling ? '6 5' : undefined}
                         className={
-                          unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
+                          link.rolling
+                            ? 'motion-safe:animate-[flow_0.7s_linear_infinite_reverse]'
+                            : undefined
                         }
                         markerEnd={arrow(link.tone)}
                       />
-                      <circle cx={link.x1} cy={link.y1} r={2.5} fill={TONE_COLOR[link.tone]} />
                       {link.rolling && !still && (
                         <circle r={3.5} fill={TONE_COLOR.selected}>
-                          <animateMotion dur="1.6s" repeatCount="indefinite" path={link.d} />
+                          {/* The change travels from what was changed to what calls it. */}
+                          <animateMotion
+                            dur="1.6s"
+                            repeatCount="indefinite"
+                            path={link.d}
+                            keyPoints="1;0"
+                            keyTimes="0;1"
+                            calcMode="linear"
+                          />
                         </circle>
                       )}
                     </g>

@@ -98,10 +98,10 @@ body {
   background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 0.16) 0 2px, transparent 2px 7px);
 }
 
-/* A link between two unhealthy services runs toward the one downstream. */
+/* A link carrying a change marches toward the card downstream. */
 @keyframes flow {
   to {
-    stroke-dashoffset: -12;
+    stroke-dashoffset: -11;
   }
 }
 

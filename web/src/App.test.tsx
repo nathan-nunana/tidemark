@@ -377,7 +377,7 @@ describe('Replay screen', () => {
     expect(app).toHaveTextContent('Failing');
   });
 
-  it('draws a link between apps as a direct curve', async () => {
+  it('draws links like the map is read: along a row, or down and round one corner', async () => {
     stubReplay(
       Response.json({
         ...testReplay,
@@ -390,11 +390,15 @@ describe('Replay screen', () => {
     render(<App />);
     await screen.findByRole('region', { name: 'App store' });
     const map = screen.getByRole('region', { name: 'Service map' });
-    const curves = Array.from(map.querySelectorAll('path[marker-end]')).filter((path) =>
-      (path.getAttribute('d') ?? '').includes(' C '),
+    const shapes = Array.from(map.querySelectorAll('path[marker-end]')).map(
+      (path) => path.getAttribute('d') ?? '',
     );
-    // orders-db (data) to checkout (store) is the one link between apps.
-    expect(curves).toHaveLength(1);
+    expect(shapes.length).toBeGreaterThan(0);
+    // Every link is a straight line or an elbow with one rounded corner.
+    for (const d of shapes)
+      expect(d).toMatch(/^M [\d.-]+ [\d.-]+ L [\d.-]+ [\d.-]+( Q [\d .-]+ L [\d.-]+ [\d.-]+)?$/);
+    // orders-db (data) to checkout (store) crosses apps, so it turns a corner.
+    expect(shapes.filter((d) => d.includes(' Q '))).not.toHaveLength(0);
   });
 
   it('lists what needs attention and picks a card from the list', async () => {

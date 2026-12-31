@@ -491,7 +491,8 @@ export function layOut(
   for (const id of ids) {
     if (place.has(id)) continue;
     if (outside.has(id)) put(id, 0);
-    else put(id, 1 + (next++ % columns));
+    // Highest first, which the map draws on the left.
+    else put(id, columns - (next++ % columns));
   }
   return place;
 }
@@ -507,11 +508,19 @@ function layOutByProject(
   project: ReadonlyMap<string, string>,
 ): Map<string, { column: number; row: number }> {
   if (project.size === 0) return layOut(ids, outside, flow);
-  const place = new Map<string, { column: number; row: number }>();
-  for (const group of new Set(project.values())) {
+  const groups = [...new Set(project.values())].map((group) => {
     const members = ids.filter((id) => project.get(id) === group);
     const inside = flow.filter(([a, b]) => project.get(a) === group && project.get(b) === group);
-    for (const [id, p] of layOut(members, outside, inside)) place.set(id, p);
+    return layOut(members, outside, inside);
+  });
+  // The map reads the columns from the highest down, so every app's callers
+  // line up on the left: each app's inside columns move up to the widest app's.
+  const widest = Math.max(1, ...groups.flatMap((g) => [...g.values()].map((p) => p.column)));
+  const place = new Map<string, { column: number; row: number }>();
+  for (const group of groups) {
+    const top = Math.max(1, ...[...group.values()].map((p) => p.column));
+    for (const [id, p] of group)
+      place.set(id, p.column === 0 ? p : { column: p.column + widest - top, row: p.row });
   }
   return place;
 }
