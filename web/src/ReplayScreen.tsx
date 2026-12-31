@@ -14,11 +14,15 @@ import {
   type CausesState,
   type HealthStatus,
   type MapService,
+  type ReplayEvent,
+  type EventKind,
   type Replay,
   SHARED,
   alertAt,
   chainBetween,
   diffLines,
+  eventsOf,
+  fitWindow,
   incidentAt,
   ms,
   nodeFor,
@@ -210,12 +214,16 @@ function Replayer({
   health: boolean;
   start: ReplayStart | undefined;
 }) {
-  const begin = ms(replay.start);
-  const end = ms(replay.end);
+  const events = useMemo(() => eventsOf(replay, changes), [replay, changes]);
+  const fit = useMemo(() => fitWindow(replay, events), [replay, events]);
+  /** The timeline shows the incident, or the whole window. */
+  const [wide, setWide] = useState(false);
+  const begin = wide ? ms(replay.start) : fit.from;
+  const end = wide ? ms(replay.end) : fit.to;
   const within = (at: number) => Math.min(end, Math.max(begin, at));
   const startNode = start?.change ? nodeFor(replay, start.change) : undefined;
   const latestAlert = replay.alerts
-    .filter((a) => ms(a.fired_at) <= end)
+    .filter((a) => ms(a.fired_at) <= ms(replay.end))
     .reduce<Alert | undefined>(
       (latest, a) => (latest && ms(latest.fired_at) > ms(a.fired_at) ? latest : a),
       undefined,
@@ -322,9 +330,19 @@ function Replayer({
     const at = dir > 0 ? marks.find((m) => m > t) : marks.findLast((m) => m < t);
     if (at !== undefined) jump(at);
   };
+  const togglePlay = () => {
+    if (running) {
+      setPlaying(false);
+      return;
+    }
+    if (t >= end || untouched) setT(begin);
+    setUntouched(false);
+    setPlaying(true);
+  };
 
   return (
     <div ref={frame} className="flex h-full min-h-0 flex-col max-md:h-auto">
+      <Shortcuts onPlay={togglePlay} onStep={stepTo} />
       <Banner
         replay={replay}
         t={t}
@@ -373,13 +391,21 @@ function Replayer({
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
+        events={events}
         height={panelH}
+        from={begin}
+        to={end}
+        wide={wide}
+        canFit={fit.from !== ms(replay.start) || fit.to !== ms(replay.end)}
+        onWide={(w) => {
+          setWide(w);
+          if (!w) setT((at) => Math.min(fit.to, Math.max(fit.from, at)));
+        }}
         replay={replay}
         changes={changes}
         gaps={gaps}
         t={t}
         ranked={ranked}
-        firing={firing !== undefined}
         focus={focus}
         running={running}
         fromStart={untouched && !running}
@@ -388,15 +414,7 @@ function Replayer({
         onSpeed={setSpeed}
         onStopAtEvents={setStopAtEvents}
         onStep={stepTo}
-        onPlay={() => {
-          if (running) {
-            setPlaying(false);
-            return;
-          }
-          if (t >= end || untouched) setT(begin);
-          setUntouched(false);
-          setPlaying(true);
-        }}
+        onPlay={togglePlay}
         onJump={jump}
       />
     </div>
@@ -1221,13 +1239,18 @@ const MARKER_ROW = 30;
 const MARKER_ROWS = 4;
 
 function TimeSlider({
+  events,
   height,
+  from: begin,
+  to: end,
+  wide,
+  canFit,
+  onWide,
   replay,
   changes,
   gaps,
   t,
   ranked,
-  firing,
   focus,
   running,
   fromStart,
@@ -1239,16 +1262,24 @@ function TimeSlider({
   onPlay,
   onJump,
 }: {
+  /** Everything that happened, oldest first. */
+  events: ReplayEvent[];
   /** The height dragged to, in pixels; without one it fits its content. */
   height: number | undefined;
+  /** The stretch of the window the track shows. */
+  from: number;
+  to: number;
+  /** Showing the whole window rather than the part with events in it. */
+  wide: boolean;
+  /** Whether the events sit in a smaller part of the window. */
+  canFit: boolean;
+  onWide: (wide: boolean) => void;
   replay: Replay;
   changes: Change[];
   gaps: Gap[];
   t: number;
   /** The likely causes of the latest alert, best first. */
   ranked: Cause[];
-  /** Whether an alert is firing at `t`. */
-  firing: boolean;
   focus: string | undefined;
   running: boolean;
   /** Play starts from the beginning rather than from `t`. */
@@ -1264,15 +1295,11 @@ function TimeSlider({
   onJump: (at: number, node?: string, change?: string) => void;
 }) {
   const [measure, track] = useWidth();
-  const begin = ms(replay.start);
-  const end = ms(replay.end);
+  const inView = (at: number) => at >= begin && at <= end;
   const share = (at: number) => (at - begin) / (end - begin);
   const pct = (at: number) => `${String(share(at) * 100)}%`;
-  const sets = groupChangeSets(changes);
-  const latest = sets.find((s) => ms(s.startedAt) <= t);
-  // While an alert fires, the newest change is often not the cause, so the
-  // line by the clock names the most likely one instead.
-  const topCause = firing ? ranked[0]?.changes.at(-1) : undefined;
+  const sets = groupChangeSets(changes).filter((set) => inView(ms(set.startedAt)));
+  const latest = events.findLast((e) => e.at <= t);
   const lanes = replay.services.filter((s) => replay.health.some((h) => h.service === s.id));
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
@@ -1334,13 +1361,21 @@ function TimeSlider({
         <div className="text-heading min-w-12 leading-none font-semibold tabular-nums">
           {clock(t)}
         </div>
-        <div className="text-t2 min-w-0 flex-[1_1_200px] truncate">
-          {topCause
-            ? `Top cause: ${topCause.summary}, at ${formatClock(topCause.occurred_at)}`
-            : latest
-              ? `Latest change: ${latest.title}`
-              : 'No changes yet.'}
-        </div>
+        <p
+          aria-live="polite"
+          className="text-t2 flex min-w-0 flex-[1_1_200px] items-center gap-2"
+          title={latest ? describeEvent(latest) : undefined}
+        >
+          {latest ? (
+            <>
+              <EventGlyph kind={latest.kind} />
+              <span className="text-t3 tabular-nums">{clock(latest.at)}</span>
+              <span className="truncate">{describeEvent(latest)}</span>
+            </>
+          ) : (
+            <span className="text-t3">Nothing has happened yet in this window.</span>
+          )}
+        </p>
         <div role="group" aria-label="Replay speed" className="bg-tile flex rounded-lg p-0.5">
           {[1, 2, 5].map((v) => (
             <button
@@ -1367,6 +1402,28 @@ function TimeSlider({
           />
           Pause at each event
         </label>
+        {canFit && (
+          <div role="group" aria-label="Timeline shows" className="bg-tile flex rounded-lg p-0.5">
+            {(
+              [
+                [false, 'Incident'],
+                [true, 'Whole window'],
+              ] as const
+            ).map(([w, label]) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={w === wide}
+                onClick={() => {
+                  onWide(w);
+                }}
+                className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
@@ -1402,6 +1459,19 @@ function TimeSlider({
           {lanes.map((s) => (
             <Lane key={s.id} replay={replay} service={s} pct={pct} />
           ))}
+          {replay.alerts.map((alert) => {
+            const from = Math.max(begin, ms(alert.fired_at));
+            const to = Math.min(end, alert.resolved_at ? ms(alert.resolved_at) : end);
+            if (to <= from) return null;
+            return (
+              <div
+                key={`band${alert.fired_at}${alert.service}`}
+                aria-hidden="true"
+                style={{ left: pct(from), width: pct(begin + to - from) }}
+                className="bg-failing-bg border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
+              />
+            );
+          })}
           {gaps.map((gap) => {
             const from = Math.max(begin, ms(gap.from));
             const to = Math.min(end, gap.to === undefined ? end : ms(gap.to));
@@ -1452,25 +1522,27 @@ function TimeSlider({
               </button>
             );
           })}
-          {replay.alerts.map((alert) => {
-            const at = ms(alert.fired_at);
-            const label = `${clock(at)} Alert: ${alert.title}`;
-            return (
-              <button
-                key={alert.fired_at + alert.service}
-                type="button"
-                aria-label={label}
-                title={label}
-                onClick={() => {
-                  onJump(at, alert.service);
-                }}
-                style={{ left: pct(at) }}
-                className="bg-failing-bg text-failing text-secondary absolute top-[26px] flex h-6 -translate-x-1/2 items-center rounded-full px-2 leading-none font-semibold whitespace-nowrap"
-              >
-                Alert
-              </button>
-            );
-          })}
+          {replay.alerts
+            .filter((alert) => inView(ms(alert.fired_at)))
+            .map((alert) => {
+              const at = ms(alert.fired_at);
+              const label = `${clock(at)} Alert: ${alert.title}`;
+              return (
+                <button
+                  key={alert.fired_at + alert.service}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  onClick={() => {
+                    onJump(at, alert.service);
+                  }}
+                  style={{ left: pct(at) }}
+                  className="bg-failing-bg text-failing text-secondary absolute top-[26px] flex h-6 -translate-x-1/2 items-center rounded-full px-2 leading-none font-semibold whitespace-nowrap"
+                >
+                  Alert
+                </button>
+              );
+            })}
           <div
             className="bg-accent pointer-events-none absolute top-3.5 bottom-5 -ml-px w-0.5"
             style={{ left: pct(t) }}
@@ -1485,6 +1557,78 @@ function TimeSlider({
         </div>
       </div>
     </section>
+  );
+}
+
+/**
+ * Space plays or pauses, and the left and right arrows step to the previous
+ * or next event, unless the key is meant for a control or a text field.
+ */
+function Shortcuts({ onPlay, onStep }: { onPlay: () => void; onStep: (dir: 1 | -1) => void }) {
+  const latest = useRef({ onPlay, onStep });
+  useEffect(() => {
+    latest.current = { onPlay, onStep };
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented) return;
+      const el = e.target instanceof Element ? e.target : null;
+      if (el?.closest('input, textarea, select, button, a, [role="separator"], [contenteditable]'))
+        return;
+      if (e.key === ' ') latest.current.onPlay();
+      else if (e.key === 'ArrowRight') latest.current.onStep(1);
+      else if (e.key === 'ArrowLeft') latest.current.onStep(-1);
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+  return null;
+}
+
+/** An event in words, with who made it when it was a change. */
+function describeEvent(event: ReplayEvent): string {
+  switch (event.kind) {
+    case 'alert':
+      return `Alert fired: ${event.text}`;
+    case 'resolved':
+      return `Alert resolved: ${event.text}`;
+    case 'change':
+      return `${event.text}, ${
+        event.who === undefined || event.who === 'unknown'
+          ? 'who is unknown'
+          : `by ${shortActor(event.who)}`
+      }`;
+    default:
+      return event.text;
+  }
+}
+
+const EVENT_GLYPH: Record<EventKind, { d: string; tone: string }> = {
+  change: { d: 'M8 5.6a2.4 2.4 0 1 1 0 4.8a2.4 2.4 0 1 1 0-4.8', tone: 'bg-tint stroke-accent' },
+  failing: { d: BADGE.failing, tone: 'bg-lane-failing stroke-white' },
+  affected: { d: BADGE.affected, tone: 'bg-lane-affected stroke-black' },
+  alert: { d: 'M8 4.6v3.8M8 11v.4', tone: 'bg-lane-failing stroke-white' },
+  resolved: { d: 'M4.8 8.3l2.2 2.2 4.4-4.8', tone: 'bg-tile stroke-t1' },
+  recovered: { d: 'M4.8 8.3l2.2 2.2 4.4-4.8', tone: 'bg-tile stroke-t1' },
+};
+
+/** A small round mark for the kind of an event; the words beside it say the same. */
+function EventGlyph({ kind }: { kind: EventKind }) {
+  const { d, tone } = EVENT_GLYPH[kind];
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      className={`size-4 shrink-0 rounded-full fill-none stroke-2 ${tone}`}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={d} />
+    </svg>
   );
 }
 
@@ -1631,7 +1775,7 @@ function Lane({
     .map((h) => `${h.status}, ${h.text}, from ${formatClock(h.from)} to ${formatClock(h.to)}`)
     .join('; ')}`;
   return (
-    <div role="img" aria-label={label} title={label} className="relative h-6">
+    <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
       <div className={`absolute top-[11px] right-0 left-0 h-0.5 rounded-sm ${laneColor.healthy}`} />
       {spans.map((h) => (
         <div

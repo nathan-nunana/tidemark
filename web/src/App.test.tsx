@@ -419,6 +419,21 @@ describe('Replay screen', () => {
     expect(Number(slider.value)).toBeLessThan(before);
   });
 
+  it('plays with Space and steps with the arrow keys', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole<HTMLInputElement>('slider', {
+      name: 'Time in the incident',
+    });
+    const before = Number(slider.value);
+    fireEvent.keyDown(document.body, { key: 'ArrowLeft' });
+    expect(Number(slider.value)).toBeLessThan(before);
+    fireEvent.keyDown(document.body, { key: ' ' });
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: ' ' });
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
+  });
+
   it('shows failing services and the alert when the slider moves into the outage', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);
@@ -523,7 +538,7 @@ describe('Replay screen', () => {
       'Most likely: ConfigMap orders-config: pool 20 → 2',
     );
     expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
-      'Top cause: ConfigMap orders-config: pool 20 → 2',
+      'Alert fired: Orders is failing its health check',
     );
   });
 

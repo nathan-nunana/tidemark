@@ -3,6 +3,8 @@ import {
   alertAt,
   chainBetween,
   diffLines,
+  eventsOf,
+  fitWindow,
   groupedByProject,
   incidentAt,
   layOut,
@@ -17,6 +19,45 @@ import { testReplay } from './test-replay.ts';
 
 const sg = testReplay.services[0];
 if (!sg) throw new Error('the test replay has a security group');
+
+describe('eventsOf', () => {
+  it('lists changes with who made them, alerts and health changes, oldest first', () => {
+    const events = eventsOf(testReplay, [
+      change({
+        id: 'a',
+        source: 'cloudtrail',
+        target: { name: 'orders-db-sg' },
+        actor: 'platform-admin',
+        summary: 'RevokeSecurityGroupIngress',
+        occurred_at: '2026-12-30T02:10:00Z',
+      }),
+    ]);
+    expect(events.slice(0, 2).map((e) => [e.kind, e.text, e.who, e.node])).toEqual([
+      ['change', 'RevokeSecurityGroupIngress', 'platform-admin', 'orders-db-sg'],
+      ['failing', 'orders-db-sg: Port 5432 closed', undefined, 'orders-db-sg'],
+    ]);
+    const kinds = events.map((e) => e.kind);
+    expect(kinds).toContain('alert');
+    expect(kinds).toContain('resolved');
+    expect(events.find((e) => e.kind === 'recovered')?.text).toBe('orders-db-sg recovered');
+    // checkout's spans run back to back, so it recovers once, at the end of the last.
+    expect(events.filter((e) => e.kind === 'recovered' && e.node === 'checkout')).toHaveLength(1);
+  });
+});
+
+describe('fitWindow', () => {
+  it('narrows a long window to its events, with room either side', () => {
+    const long = { ...testReplay, start: '2026-12-30T00:30:00Z' };
+    const { from, to } = fitWindow(long, eventsOf(long, []));
+    expect(new Date(from).toISOString()).toBe('2026-12-30T02:07:00.000Z');
+    expect(new Date(to).toISOString()).toBe('2026-12-30T02:30:00.000Z');
+  });
+
+  it('keeps the whole window when the events fill most of it', () => {
+    const { from, to } = fitWindow(testReplay, eventsOf(testReplay, []));
+    expect([from, to]).toEqual([ms(testReplay.start), ms(testReplay.end)]);
+  });
+});
 
 describe('statusAt', () => {
   it('includes a span from its start and excludes its end', () => {

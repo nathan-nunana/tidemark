@@ -7,6 +7,7 @@ import {
   changeListSchema,
   changeSchema,
   fetchGaps,
+  groupChangeSets,
   sourceLabels,
 } from './changes.ts';
 
@@ -134,6 +135,98 @@ export function statusAt(
   return span
     ? { status: span.status, text: span.text }
     : { status: 'healthy', text: service.healthy };
+}
+
+/** What happened at a moment of the replay, for the caption and the attention panel. */
+export type EventKind = 'change' | 'alert' | 'resolved' | 'failing' | 'affected' | 'recovered';
+
+export interface ReplayEvent {
+  at: number;
+  kind: EventKind;
+  text: string;
+  /** Who made a change, as its source names them. */
+  who?: string;
+  /** The node it happened to, when it lands on one. */
+  node?: string;
+  /** The first change of a change set. */
+  change?: string;
+}
+
+/**
+ * Everything that happened in the window, oldest first: each change set,
+ * each alert firing and resolving, and each time a node went failing or
+ * affected or recovered.
+ */
+export function eventsOf(replay: Replay, changes: readonly Change[]): ReplayEvent[] {
+  const begin = ms(replay.start);
+  const end = ms(replay.end);
+  const names = new Map(replay.services.map((s) => [s.id, s.name]));
+  const events: ReplayEvent[] = [];
+  for (const set of groupChangeSets(changes)) {
+    const first = set.events[0];
+    const node = first ? nodeFor(replay, first)?.id : undefined;
+    events.push({
+      at: ms(set.startedAt),
+      kind: 'change',
+      text: set.title,
+      who: set.actor,
+      ...(node === undefined ? {} : { node }),
+      ...(first ? { change: first.id } : {}),
+    });
+  }
+  for (const alert of replay.alerts) {
+    events.push({ at: ms(alert.fired_at), kind: 'alert', text: alert.title, node: alert.service });
+    if (alert.resolved_at !== undefined)
+      events.push({
+        at: ms(alert.resolved_at),
+        kind: 'resolved',
+        text: alert.title,
+        node: alert.service,
+      });
+  }
+  for (const span of replay.health) {
+    const name = names.get(span.service) ?? span.service;
+    events.push({
+      at: ms(span.from),
+      kind: span.status,
+      text: `${name}: ${span.text}`,
+      node: span.service,
+    });
+    const to = ms(span.to);
+    const next = replay.health.some((h) => h.service === span.service && ms(h.from) === to);
+    if (to < end && !next)
+      events.push({ at: to, kind: 'recovered', text: `${name} recovered`, node: span.service });
+  }
+  return events.filter((e) => e.at >= begin && e.at <= end).sort((a, b) => a.at - b.at);
+}
+
+/** The narrowest stretch the timeline shows, so a short incident isn't a sliver. */
+const MIN_FIT_MS = 10 * 60 * 1000;
+
+/**
+ * The part of the window that holds its events, with room either side, or
+ * the whole window when the events fill most of it anyway.
+ */
+export function fitWindow(
+  replay: Replay,
+  events: readonly ReplayEvent[],
+): { from: number; to: number } {
+  const begin = ms(replay.start);
+  const end = ms(replay.end);
+  const whole = { from: begin, to: end };
+  if (events.length === 0) return whole;
+  const lo = Math.min(...events.map((e) => e.at));
+  const hi = Math.max(...events.map((e) => e.at));
+  const pad = Math.max(2 * 60 * 1000, (hi - lo) / 4);
+  let from = Math.max(begin, lo - pad);
+  let to = Math.min(end, hi + pad);
+  const short = MIN_FIT_MS - (to - from);
+  if (short > 0) {
+    from = Math.max(begin, from - short / 2);
+    to = Math.min(end, from + MIN_FIT_MS);
+    from = Math.max(begin, to - MIN_FIT_MS);
+  }
+  return to - from > 0.6 * (end - begin) ? whole : { from, to };
 }
 
 /** The alert firing at `t` that fired last, if any. */
