@@ -331,6 +331,8 @@ Fix: Refuse events older than about 5 minutes and remember event ids.
 
 Verify: A replay older than the window expects 400.
 
+Status: fixed on the `fix/audit-reader-names` branch, with a wider window and a 202 instead of a 400. PagerDuty retries a delivery for up to 48 hours, drops an event that gets a 4xx, and turns the subscription off after three dropped in a row, so a 5-minute window refusing with 400 would lose real alerts after any outage and could switch the feed off. An event that occurred more than 49 hours ago is now accepted and ignored. Inside that window a replay changes nothing: alerts are unique per source, incident and start, and a stored alert only ever gains an end, so a replayed trigger can't reopen a resolved one. That makes a list of seen event ids redundant, and PagerDuty doesn't promise an event's id stays the same across retries anyway. `an_event_older_than_pagerdutys_retries_is_ignored` covers both.
+
 ### [LOW] L10: A NUL in `target.arn` can make Postgres refuse a batch (unconfirmed)
 
 Location: `crates/tidemark-server/src/store.rs:1337`.
@@ -401,7 +403,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L6 Argo CD actor and Events | Documented; operators keep patch on Applications and create on Events narrow | Operators | Check the claim against the audit log if teams ask |
 | L7 Helm namespaces and agent memory | Fixed | Maintainers | Done |
 | L8 unpinned actions | Fixed | Maintainers | Done |
-| L9 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L9 PagerDuty replays | Fixed | Maintainers | Done |
+| L10, L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 

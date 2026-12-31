@@ -5,6 +5,11 @@
 //! that triggers, resolves or reopens becomes an alert; every other event is
 //! accepted and ignored, because PagerDuty turns a subscription off after
 //! three refused deliveries in a row.
+//!
+//! A signed body can be captured and sent again. An event older than
+//! PagerDuty's retry span is ignored, and a replay inside it changes nothing,
+//! because an alert is kept once per incident and start and only ever gains
+//! an end.
 
 use std::fmt::Write as _;
 
@@ -19,7 +24,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::{
     ApiError,
@@ -31,6 +36,9 @@ const SIGNATURE_HEADER: &str = "x-pagerduty-signature";
 /// PagerDuty never sends more.
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_ID_BYTES: usize = 64;
+/// PagerDuty retries a delivery for up to 48 hours; the extra hour covers
+/// clock skew and the last attempt.
+const REPLAY_WINDOW: Duration = Duration::hours(49);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -99,6 +107,12 @@ async fn receive(
     }
     let Webhook { event } = serde_json::from_slice(&body)
         .map_err(|err| ApiError::bad_request(format!("not a PagerDuty webhook: {err}")))?;
+    // Accepted rather than refused: a refusal counts towards PagerDuty
+    // turning the subscription off.
+    if event.occurred_at < OffsetDateTime::now_utc() - REPLAY_WINDOW {
+        tracing::warn!(occurred_at = %event.occurred_at, "ignored a PagerDuty event older than its retries");
+        return Ok((StatusCode::ACCEPTED, Json(Recorded { stored: 0 })));
+    }
     let Some(alert) = alert(&state, event)? else {
         return Ok((StatusCode::ACCEPTED, Json(Recorded { stored: 0 })));
     };
@@ -207,6 +221,19 @@ mod tests {
         format!("v1={}", hex(&mac.finalize().into_bytes()))
     }
 
+    /// Three hours ago, on the hour: events must fall inside the replay window.
+    fn base() -> OffsetDateTime {
+        let now = OffsetDateTime::now_utc();
+        now.replace_time(time::Time::from_hms(now.hour(), 0, 0).unwrap()) - Duration::hours(3)
+    }
+
+    /// `minutes` after [`base`], as PagerDuty writes times.
+    fn at(minutes: i64) -> String {
+        (base() + Duration::minutes(minutes))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    }
+
     fn event(kind: &str, at: &str, reopened_at: Option<&str>) -> Value {
         json!({"event": {
             "id": "01ABC",
@@ -221,7 +248,7 @@ mod tests {
                 "html_url": "https://acme.pagerduty.com/incidents/PGR0VU2",
                 "number": 2,
                 "status": "triggered",
-                "created_at": "2026-12-30T10:00:00Z",
+                "created_at": self::at(0),
                 "reopened_at": reopened_at,
                 "title": "Orders is down",
                 "service": {"id": "PF9KMXH", "summary": "orders", "type": "service_reference"},
@@ -243,16 +270,13 @@ mod tests {
     }
 
     async fn stored(state: &AppState) -> Vec<Alert> {
-        let day = |hour| {
-            OffsetDateTime::parse(
-                &format!("2026-12-30T{hour}:00:00Z"),
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap()
-        };
         state
             .store
-            .alerts_between(day("00"), day("23"), &crate::teams::Scope::All)
+            .alerts_between(
+                base() - Duration::hours(1),
+                base() + Duration::hours(4),
+                &crate::teams::Scope::All,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -263,11 +287,11 @@ mod tests {
     #[tokio::test]
     async fn an_incident_triggers_resolves_and_reopens() {
         let state = state().await;
-        let triggered = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        let triggered = event("incident.triggered", &at(0), None);
         let (status, body) = send(state.clone(), signed_post(&triggered)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["stored"], 1);
-        let resolved = event("incident.resolved", "2026-12-30T10:30:00Z", None);
+        let resolved = event("incident.resolved", &at(30), None);
         send(state.clone(), signed_post(&resolved)).await;
 
         let alerts = stored(&state).await;
@@ -277,42 +301,36 @@ mod tests {
         assert_eq!(alerts[0].service.as_deref(), Some("orders"));
         assert_eq!(alerts[0].severity.as_deref(), Some("high"));
         assert_eq!(alerts[0].cluster, None);
-        assert_eq!(alerts[0].ended_at.unwrap().hour(), 10);
+        assert_eq!(alerts[0].ended_at, Some(base() + Duration::minutes(30)));
 
-        let reopened = event(
-            "incident.reopened",
-            "2026-12-30T11:00:00Z",
-            Some("2026-12-30T11:00:00Z"),
-        );
+        let reopened = event("incident.reopened", &at(60), Some(&at(60)));
         send(state.clone(), signed_post(&reopened)).await;
-        let again = event(
-            "incident.resolved",
-            "2026-12-30T11:15:00Z",
-            Some("2026-12-30T11:00:00Z"),
-        );
+        let again = event("incident.resolved", &at(75), Some(&at(60)));
         send(state.clone(), signed_post(&again)).await;
         let ends: Vec<_> = stored(&state)
             .await
             .iter()
-            .map(|alert| {
-                (
-                    alert.started_at.hour(),
-                    alert.ended_at.map(|t| (t.hour(), t.minute())),
-                )
-            })
+            .map(|alert| (alert.started_at, alert.ended_at))
             .collect();
-        assert_eq!(ends, [(10, Some((10, 30))), (11, Some((11, 15)))]);
+        let minutes = |m| base() + Duration::minutes(m);
+        assert_eq!(
+            ends,
+            [
+                (minutes(0), Some(minutes(30))),
+                (minutes(60), Some(minutes(75)))
+            ]
+        );
     }
 
     #[tokio::test]
     async fn other_events_are_accepted_and_ignored() {
         let state = state().await;
-        let acknowledged = event("incident.acknowledged", "2026-12-30T10:05:00Z", None);
+        let acknowledged = event("incident.acknowledged", &at(5), None);
         let (status, body) = send(state.clone(), signed_post(&acknowledged)).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["stored"], 0);
         let service = json!({"event": {"event_type": "service.updated",
-            "occurred_at": "2026-12-30T10:05:00Z", "data": {"id": "PF9KMXH"}}});
+            "occurred_at": at(5), "data": {"id": "PF9KMXH"}}});
         let (status, _) = send(state.clone(), signed_post(&service)).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(stored(&state).await.is_empty());
@@ -320,7 +338,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_signature_is_checked() {
-        let body = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        let body = event("incident.triggered", &at(0), None);
         let off = AppState::new(memory_store().await, Some("dev".into()));
         assert_eq!(
             send(off, signed_post(&body)).await.0,
@@ -358,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn titles_and_links_are_masked() {
         let state = state().await;
-        let mut body = event("incident.triggered", "2026-12-30T10:00:01Z", None);
+        let mut body = event("incident.triggered", &at(0), None);
         body["event"]["data"]["title"] = json!("Leak of glpat-abcdefghijklmnopqrst");
         body["event"]["data"]["html_url"] = json!("javascript:alert(1)");
         let (status, _) = send(state.clone(), signed_post(&body)).await;
@@ -371,5 +389,31 @@ mod tests {
         );
         assert!(!alert.name.contains("glpat-abcdefghij"), "{}", alert.name);
         assert_eq!(alert.url, None);
+    }
+
+    #[tokio::test]
+    async fn an_event_older_than_pagerdutys_retries_is_ignored() {
+        let state = state().await;
+        let mut old = event("incident.triggered", &at(0), None);
+        let two_days = (base() - Duration::hours(47))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        old["event"]["occurred_at"] = json!(two_days);
+        old["event"]["data"]["created_at"] = json!(two_days);
+        // Accepted, so PagerDuty never counts it as a failed delivery.
+        let (status, body) = send(state.clone(), signed_post(&old)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["stored"], 0);
+
+        // Inside the window a replay is kept once, and cannot reopen an
+        // alert that has ended.
+        let triggered = event("incident.triggered", &at(0), None);
+        let resolved = event("incident.resolved", &at(30), None);
+        for body in [&triggered, &resolved, &triggered, &resolved, &triggered] {
+            send(state.clone(), signed_post(body)).await;
+        }
+        let alerts = stored(&state).await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].ended_at, Some(base() + Duration::minutes(30)));
     }
 }
