@@ -166,12 +166,10 @@ pub async fn check(state: &AppState, now: OffsetDateTime) -> anyhow::Result<()> 
         if pending.is_empty() {
             continue;
         }
-        let (from, until) = state.ranking.window(alert);
-        let before = state
-            .store
-            .changes_between(from, until, &Scope::All)
+        let mut causes = state
+            .ranking
+            .rank_stored(&state.store, alert, &Scope::All, &state.services)
             .await?;
-        let mut causes = state.ranking.rank(alert, before, &state.services);
         causes.truncate(TOP);
         for (channel, past) in pending {
             let ids: Vec<String> = causes.iter().map(|c| c.change_set_id.to_string()).collect();

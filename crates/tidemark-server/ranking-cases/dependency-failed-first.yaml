@@ -1,0 +1,142 @@
+# From a local simulation of a shop on two kind clusters. A merge points
+# payments at a database host that only staging has. Payments goes unhealthy
+# seconds after the rollout, then checkout, which alerts, and web. Plenty of
+# other changes land in the same minutes, several closer to checkout, and
+# only the health reports say which service broke first.
+name: Payments config breaks checkout through a dependency
+origin: sample
+alert:
+  name: CheckoutDown
+  service: checkout
+  cluster: prod
+  namespace: shop
+  started_at: 2026-12-31T19:30:31Z
+services:
+  web: {depends_on: [checkout, search]}
+  checkout: {depends_on: [payments, mailer]}
+  payments: {depends_on: [orders-db]}
+  search: {depends_on: [orders-db]}
+  orders-db: {depends_on: [orders-db-sg]}
+  orders-db-sg: {resources: [sg-0f3a9c21d4e5b6a78]}
+  mailer: {depends_on: [audit-bucket]}
+  audit-bucket: {resources: [shop-audit-logs]}
+cause: payments-rollout
+changes:
+  - id: mailer-service
+    occurred_at: 2026-12-31T19:24:20Z
+    source: kubernetes
+    kind: network
+    action: create
+    actor: system:serviceaccount:flux-system:kustomize-controller
+    target: {cluster: prod, namespace: shop, resource_type: Service, name: mailer}
+    service: mailer
+    summary: "Service shop/mailer: created"
+    revisions: [91d99dc1a8b08eaea093a36a1a04adcfb8ad8240]
+  - id: mailer-flux
+    occurred_at: 2026-12-31T19:24:20Z
+    source: flux
+    kind: deploy
+    actor: flux
+    target: {cluster: prod, namespace: shop, resource_type: Kustomization, name: mailer}
+    summary: Applied mailer at main@sha1:91d99dc1
+    revisions: [91d99dc1a8b08eaea093a36a1a04adcfb8ad8240]
+  - id: timeout-merge
+    occurred_at: 2026-12-31T19:26:11Z
+    source: gitlab
+    kind: deploy
+    action: merge
+    actor: bob
+    target: {resource_type: merge_request, name: shop/storefront!1}
+    summary: "Merged !1 into main: Give checkout 3s to reach payments"
+    revisions: [96111042c1d0a3b5e8f7a6b5c4d3e2f1a0b9c8d7]
+  - id: timeout-rollout
+    occurred_at: 2026-12-31T19:26:20Z
+    source: kubernetes
+    kind: deploy
+    actor: system:serviceaccount:shop:gitlab-deployer
+    target: {cluster: prod, namespace: shop, resource_type: Deployment, name: checkout}
+    service: checkout
+    summary: "Deployment shop/checkout: revision 9639310f → 96111042"
+    revisions: [96111042c1d0a3b5e8f7a6b5c4d3e2f1a0b9c8d7]
+  - id: timeout-config
+    occurred_at: 2026-12-31T19:26:20Z
+    source: kubernetes
+    kind: config
+    target: {cluster: prod, namespace: shop, resource_type: ConfigMap, name: checkout-config}
+    service: checkout
+    summary: "ConfigMap shop/checkout-config: data.PAYMENTS_TIMEOUT_MS changed"
+  - id: search-sync
+    occurred_at: 2026-12-31T19:26:33Z
+    source: argocd
+    kind: deploy
+    actor: argocd
+    target: {cluster: prod, namespace: shop, resource_type: Application, name: search}
+    service: search
+    summary: Synced search to e1f4559d
+    revisions: [e1f4559d42f913016704475f61c817915bbb9062]
+  - id: sg-rule
+    occurred_at: 2026-12-31T19:26:36Z
+    received_at: 2026-12-31T19:26:40Z
+    source: cloudtrail
+    kind: network
+    actor: arn:aws:sts::111122223333:assumed-role/gitlab-terraform/shop-infra-apply
+    target: {aws_account: "111122223333", region: eu-west-1, resource_type: ec2, name: sg-0f3a9c21d4e5b6a78}
+    summary: AuthorizeSecurityGroupIngress on sg-0f3a9c21d4e5b6a78
+  - id: bucket-policy
+    occurred_at: 2026-12-31T19:26:49Z
+    source: cloudtrail
+    kind: iam
+    actor: arn:aws:sts::111122223333:assumed-role/PlatformAdmin/dan@shop.example
+    target: {aws_account: "111122223333", region: eu-west-1, resource_type: s3, name: shop-audit-logs}
+    summary: PutBucketPolicy on shop-audit-logs
+  - id: payments-merge
+    occurred_at: 2026-12-31T19:28:45Z
+    source: gitlab
+    kind: deploy
+    action: merge
+    actor: bob
+    target: {resource_type: merge_request, name: shop/payments!1}
+    summary: "Merged !1 into main: Point payments at orders-db-primary"
+    revisions: [9e517823e0e21a8d0bb63769c26557bded72638d]
+  - id: payments-rollout
+    occurred_at: 2026-12-31T19:28:50Z
+    source: kubernetes
+    kind: deploy
+    actor: system:serviceaccount:shop:gitlab-deployer
+    target: {cluster: prod, namespace: shop, resource_type: Deployment, name: payments}
+    service: payments
+    summary: "Deployment shop/payments: revision fd3ab4c2 → 9e517823"
+    revisions: [9e517823e0e21a8d0bb63769c26557bded72638d]
+  - id: payments-config
+    occurred_at: 2026-12-31T19:28:50Z
+    source: kubernetes
+    kind: config
+    target: {cluster: prod, namespace: shop, resource_type: ConfigMap, name: payments-config}
+    service: payments
+    summary: "ConfigMap shop/payments-config: data.depends changed"
+  - id: payments-config-staging
+    occurred_at: 2026-12-31T19:28:48Z
+    source: kubernetes
+    kind: config
+    target: {cluster: staging, namespace: shop, resource_type: ConfigMap, name: payments-config}
+    service: payments
+    summary: "ConfigMap shop/payments-config: data.depends changed"
+  - id: payments-deploy-failed
+    occurred_at: 2026-12-31T19:30:05Z
+    source: gitlab
+    kind: deploy
+    action: failed
+    actor: bob
+    target: {resource_type: deployment, name: shop/payments production}
+    summary: Deployment of 9e517823 to production failed
+    revisions: [9e517823e0e21a8d0bb63769c26557bded72638d]
+health:
+  - {workload: mailer, status: failing, at: 2026-12-31T19:24:20Z}
+  - {workload: mailer, status: healthy, at: 2026-12-31T19:24:30Z}
+  - {workload: payments, status: healthy, at: 2026-12-31T19:24:40Z}
+  - {workload: payments, status: affected, at: 2026-12-31T19:28:55Z}
+  - {workload: payments, status: failing, at: 2026-12-31T19:30:15Z}
+  - {workload: checkout, status: healthy, at: 2026-12-31T19:24:45Z}
+  - {workload: checkout, status: failing, at: 2026-12-31T19:30:18Z}
+  - {workload: web, status: healthy, at: 2026-12-31T19:24:45Z}
+  - {workload: web, status: failing, at: 2026-12-31T19:30:20Z}

@@ -309,8 +309,10 @@ async fn causes(
         .filter(|stored| visible(scope, &stored.alert))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no alert with that id"))?;
     let (since, until) = state.ranking.window(&stored.alert);
-    let changes = state.store.changes_between(since, until, scope).await?;
-    let causes = state.ranking.rank(&stored.alert, changes, &state.services);
+    let causes = state
+        .ranking
+        .rank_stored(&state.store, &stored.alert, scope, &state.services)
+        .await?;
     Ok(Json(Ranked {
         alert: listed(stored),
         since,

@@ -229,12 +229,15 @@ Other labels and annotations are dropped. An alert is stored once per source, fi
 | Same service as the alert | Large boost (50) |
 | A service or resource the alerting service depends on, directly or through others | Large boost (40) |
 | Same namespace, cluster or AWS account, the closest one only | Small boost (10) |
+| The last change to the service that went unhealthy first, of the alerting service and what it depends on | Large boost (40) |
 | Closer in time to the alert start | Boost that halves every 15 minutes (20 at the start) |
 | High-risk kind: iam, network, config or infra | Medium boost (15) |
 | Made by a person outside CI | Medium boost (15) |
 | Routine noise (HPA scaling, Node churn) | Lowered (−30) |
 
 Weights live in a config file, `--ranking-file`, so teams can tune them, along with the window per alert name and the actors that count as automation. Every result shows which rules fired. An actor is a person unless it matches an automation pattern, such as `system:*` or `*pipeline*`; `unknown` is never a person. A scale is routine only when the autoscaler's service account made it, because a scale by an unknown actor may be a person's.
+
+The failed-first rule reads the agents' health reports. Of the alerting service and everything it depends on, it takes the one whose current unhealthy run began first and was still going a minute after the alert started, in the alert's cluster when the alert names one. The change set holding the last change to that service before the run began gets the points, and so does any change set with a change to it in the minute before that one, since one apply writes a Deployment and its ConfigMap as separate changes. When the alert names a cluster, a change in another cluster doesn't count, so staging's copy of the same change gets nothing. A failure that recovered before the alert doesn't count, so a pod slow to start on day zero doesn't point at its deploy. Without it, a change closer to the alert on the alerting service outranks the dependency change that broke first.
 
 **Notifications (built)**
 
@@ -244,7 +247,7 @@ With `--slack-webhook-url`, `--pagerduty-api-token` or both, the server checks e
 
 All four interfaces sit on the same REST API, so nothing is UI-only.
 
-**The time slider is the main screen.** It shows a map of services and the AWS resources they depend on. Drag it to any recorded minute, or press play to watch a change land and the failure spread. Clicking a service opens its details over the corner of the map: its state then, and now when that differs, every change to it in the window, and changes upstream of it, with the path between; clicking it again closes them. When an alert fires, the replay names its most likely cause, tags its card and draws the path from it to the service that alerted. The Alerts screen lists each alert with its likely cause: the answer first with its score out of 100, then how it spread, a map cut down to the apps involved with a small player, and the top 3 causes, each with a bar of the points its reasons scored and a chip per reason. A link opens the replay at the same minute and service.
+**The time slider is the main screen.** It shows a map of services and the AWS resources they depend on. Drag it to any recorded minute, or press play to watch a change land and the failure spread. Clicking a service opens its details over the corner of the map: its state then, and now when that differs, every change to it in the window, and changes upstream of it, with the path between; clicking it again closes them. When an alert fires, the replay names its most likely cause, tags its card and draws the path from it to the service that alerted. The Alerts screen lists each alert with its likely cause: the answer first with its score in points, then how it spread, a map cut down to the apps involved with a small player, and the top 3 causes, each with a bar of the points its reasons scored and a chip per reason. A link opens the replay at the same minute and service.
 
 | Interface | Main use | Example |
 | --- | --- | --- |

@@ -659,13 +659,16 @@ mod tests {
             .unwrap();
         let mut top = Vec::new();
         for stored in alerts {
-            let (since, until) = state.ranking.window(&stored.alert);
-            let changes = state
-                .store
-                .changes_between(since, until, &crate::teams::Scope::All)
+            let causes = state
+                .ranking
+                .rank_stored(
+                    &state.store,
+                    &stored.alert,
+                    &crate::teams::Scope::All,
+                    &state.services,
+                )
                 .await
                 .unwrap();
-            let causes = state.ranking.rank(&stored.alert, changes, &state.services);
             top.push((stored.alert.name, causes[0].changes[0].summary.clone()));
         }
         top.sort();

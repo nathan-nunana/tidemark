@@ -22,6 +22,7 @@ Tidemark ranks change sets, not single events, so a merge, its pipeline and its 
 | It changed the service that alerted | 50 | Changed checkout, the service that alerted |
 | Else, it changed something the alerting service depends on, as the [services file](../alerts/service-links.md) says | 40 | checkout depends on orders-db through orders |
 | It is in the alert's namespace, else its cluster, else its AWS account | 10 | In shop on prod-eu-1, as the alert is |
+| It was the last change to whichever of the alerting service and its dependencies went unhealthy first | 40 | payments was the first to go unhealthy, 10 seconds after this change |
 | How close it came before the alert: 20 right before, halving every 15 minutes | up to 20 | 5 minutes before the alert |
 | An IAM, network, config or infrastructure change | 15 | A network change |
 | A person made it, not automation | 15 | Made by dev@example.com, not by automation |
@@ -31,9 +32,11 @@ Only changes in the hour before the alert are ranked, up to the alert's start. A
 
 Points add up, and ties go to the later change. Read the reasons rather than the score: 86 against 68 means the first met more rules, not that it is a little more likely. A change that can't be tied to a service scores only on place, time, kind and person, so a change made 2 minutes before the alert can outrank the real cause if the real cause's workload has no service label. Label workloads with `app.kubernetes.io/name`, or list them under their service's `resources` in the services file.
 
+The agents' health reports settle most of these. When checkout alerts because payments broke, payments went unhealthy first, and the last change to payments before it did gets 40 points, however many changes landed on checkout in the minutes since. Only a service still unhealthy when the alert started counts, so a deploy whose pods were briefly slow to start isn't blamed. An alert from PagerDuty names no cluster, so health reports from every cluster count for it.
+
 ## Actors and automation
 
-The person rule never counts `unknown`, because nothing says it was a person. It also skips actors that look like automation: `system:` accounts, `argocd`, and names containing `gitlab-ci`, `pipeline` or `horizontal-pod-autoscaler`. Add your CI roles to that list in the [ranking file](../alerts/ranking.md), or every change your pipeline's IAM role makes gets 15 points as if a person made it.
+The person rule never counts `unknown`, because nothing says it was a person. It also skips actors that look like automation: `system:` accounts, `argocd`, `flux`, and names containing `gitlab-ci`, `pipeline` or `horizontal-pod-autoscaler`. Add your CI roles to that list in the [ranking file](../alerts/ranking.md), or every change your pipeline's IAM role makes gets 15 points as if a person made it.
 
 ## Late changes
 

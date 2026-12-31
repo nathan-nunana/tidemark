@@ -38,6 +38,9 @@ changes:
     service: orders-db           # leave out when no label or tag named it
     summary: ModifyDBInstance on orders-primary
     revisions: []                # commit SHAs, image digests or pipelines it shares with others
+health:                          # optional; what the agents reported, by workload, oldest first
+  - {workload: orders, status: healthy, at: 2026-11-04T09:00:00Z}
+  - {workload: orders, status: failing, at: 2026-11-04T09:14:00Z}   # cluster and namespace default to the alert's
 ```
 
 Include the changes that weren't the cause too: a case is only as good as its noise. Then run `just ranking-cases`. If the cause misses the top 3, keep the case anyway: it is what the gate measures, and the weights in [`deploy/ranking.example.yaml`](../deploy/ranking.example.yaml) are what to tune.

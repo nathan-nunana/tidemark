@@ -10,12 +10,22 @@ use tidemark_core::{ChangeEvent, Kind};
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
-use crate::{services::Services, store::Alert};
+use crate::{
+    services::Services,
+    store::{Alert, HealthReport, MAX_HEALTH_REPORTS, Store},
+    teams::Scope,
+};
 
 /// How many causes a ranking returns.
 pub const TOP: usize = 10;
 const MAX_WINDOW_MINUTES: u32 = 24 * 60;
 const MAX_POINTS: i32 = 100;
+/// How long after an alert starts a health report still says how things
+/// stood when it did, since agents report a moment after pods change.
+const HEALTH_GRACE: Duration = Duration::minutes(1);
+/// Changes this close before the last change to the service that failed
+/// first count with it, as one apply writes several objects.
+const SAME_APPLY: Duration = Duration::minutes(1);
 
 /// The rules' settings, from `--ranking-file`. Anything left out keeps its
 /// default.
@@ -39,6 +49,7 @@ struct Weights {
     same_service: i32,
     depends_on: i32,
     same_scope: i32,
+    failed_first: i32,
     recency: i32,
     high_risk: i32,
     person: i32,
@@ -55,6 +66,7 @@ impl Default for Rules {
             automation_actors: [
                 "system:*",
                 "argocd",
+                "flux",
                 "*gitlab-ci*",
                 "*pipeline*",
                 "*horizontal-pod-autoscaler*",
@@ -71,6 +83,7 @@ impl Default for Weights {
             same_service: 50,
             depends_on: 40,
             same_scope: 10,
+            failed_first: 40,
             recency: 20,
             high_risk: 15,
             person: 15,
@@ -125,6 +138,7 @@ impl Rules {
             w.same_service,
             w.depends_on,
             w.same_scope,
+            w.failed_first,
             w.recency,
             w.high_risk,
             w.person,
@@ -152,13 +166,37 @@ impl Rules {
         )
     }
 
+    /// Ranks the change sets before `alert` that `scope` may see, reading
+    /// the agents' health reports for which service failed first.
+    pub async fn rank_stored(
+        &self,
+        store: &Store,
+        alert: &Alert,
+        scope: &Scope,
+        services: &Services,
+    ) -> anyhow::Result<Vec<Cause>> {
+        let (since, until) = self.window(alert);
+        let changes = store.changes_between(since, until, scope).await?;
+        let mut health = store
+            .health_history(since, until + HEALTH_GRACE, scope)
+            .await?;
+        // Cut short, the reports could name the wrong service as the first
+        // to fail, so the rule sits out instead.
+        if health.len() > MAX_HEALTH_REPORTS {
+            health.clear();
+        }
+        Ok(self.rank(alert, changes, services, &health))
+    }
+
     /// The change sets in `changes` that fall in the alert's window, best
-    /// first, at most [`TOP`].
+    /// first, at most [`TOP`]. `health` is the agents' reports over the
+    /// window, by workload and then time.
     pub fn rank(
         &self,
         alert: &Alert,
         changes: Vec<ChangeEvent>,
         services: &Services,
+        health: &[HealthReport],
     ) -> Vec<Cause> {
         let (since, until) = self.window(alert);
         let mut sets = BTreeMap::<Ulid, Vec<ChangeEvent>>::new();
@@ -167,11 +205,16 @@ impl Rules {
                 sets.entry(change.change_set_id).or_default().push(change);
             }
         }
+        let first = failed_first(alert, health, services)
+            .and_then(|(service, since)| last_changes_to(&service, since, alert, &sets, services));
         let mut causes: Vec<Cause> = sets
             .into_iter()
             .map(|(change_set_id, mut changes)| {
                 changes.sort_by_key(|change| change.occurred_at);
-                let reasons = self.reasons(alert, &changes, services);
+                let first = first
+                    .as_ref()
+                    .and_then(|(ids, text)| ids.contains(&change_set_id).then_some(text.as_str()));
+                let reasons = self.reasons(alert, &changes, services, first);
                 Cause {
                     change_set_id,
                     score: reasons.iter().map(|reason| reason.points).sum(),
@@ -194,7 +237,13 @@ impl Rules {
 
     /// The rules a change set meets. It meets a rule when any of its changes
     /// does, except the routine rule, which needs every change to be routine.
-    fn reasons(&self, alert: &Alert, changes: &[ChangeEvent], services: &Services) -> Vec<Reason> {
+    fn reasons(
+        &self,
+        alert: &Alert,
+        changes: &[ChangeEvent],
+        services: &Services,
+        failed_first: Option<&str>,
+    ) -> Vec<Reason> {
         let w = &self.weights;
         let mut reasons = Vec::new();
         let mut give = |rule, points, text: String| {
@@ -224,6 +273,9 @@ impl Rules {
         }
         if let Some(text) = same_scope(alert, changes) {
             give("same_scope", w.same_scope, text);
+        }
+        if let Some(text) = failed_first {
+            give("failed_first", w.failed_first, text.to_owned());
         }
         if let Some(last) = changes.last() {
             let minutes = (alert.started_at - last.occurred_at).as_seconds_f64() / 60.0;
@@ -263,6 +315,99 @@ impl Rules {
                 .automation_actors
                 .iter()
                 .any(|pattern| matches_glob(pattern, actor))
+    }
+}
+
+/// Of the alerting service and everything it depends on, the one that was
+/// first to go unhealthy and still was when the alert started, with when.
+/// Only reports from the alert's cluster count, when it names one.
+fn failed_first(
+    alert: &Alert,
+    health: &[HealthReport],
+    services: &Services,
+) -> Option<(String, OffsetDateTime)> {
+    let alerting = alert.service.as_deref()?;
+    let cutoff = alert.started_at + HEALTH_GRACE;
+    let unhealthy = |r: &HealthReport| matches!(r.status.as_str(), "affected" | "failing");
+    let mut first: Option<(String, OffsetDateTime)> = None;
+    for reports in health
+        .iter()
+        .filter(|r| r.at <= cutoff)
+        .filter(|r| alert.cluster.as_ref().is_none_or(|c| *c == r.cluster))
+        .collect::<Vec<_>>()
+        .chunk_by(|a, b| {
+            (&a.cluster, &a.namespace, &a.workload_kind, &a.workload)
+                == (&b.cluster, &b.namespace, &b.workload_kind, &b.workload)
+        })
+    {
+        let service = reports[0].service.as_str();
+        if service != alerting && services.dependency_path(alerting, service).is_none() {
+            continue;
+        }
+        if !reports.last().is_some_and(|r| unhealthy(r)) {
+            continue;
+        }
+        // The last report is unhealthy, so one follows any healthy report.
+        let start = reports
+            .iter()
+            .rposition(|r| !unhealthy(r))
+            .map_or(reports[0].at, |healthy| reports[healthy + 1].at);
+        if first.as_ref().is_none_or(|(_, at)| start < *at) {
+            first = Some((service.to_owned(), start));
+        }
+    }
+    first
+}
+
+/// The change sets holding the last change to `service` before it went
+/// unhealthy at `since`, with what to say of them. A change in another
+/// cluster than the alert's doesn't count; one with no cluster does.
+fn last_changes_to(
+    service: &str,
+    since: OffsetDateTime,
+    alert: &Alert,
+    sets: &BTreeMap<Ulid, Vec<ChangeEvent>>,
+    services: &Services,
+) -> Option<(Vec<Ulid>, String)> {
+    let changed = |change: &ChangeEvent| {
+        change.occurred_at <= since
+            && alert
+                .cluster
+                .as_ref()
+                .is_none_or(|cluster| change.target.cluster.as_ref().is_none_or(|c| c == cluster))
+            && (services.service_of(change) == Some(service)
+                || change.target.name.as_deref() == Some(service))
+    };
+    let last = sets
+        .values()
+        .flatten()
+        .filter(|c| changed(c))
+        .map(|c| c.occurred_at)
+        .max()?;
+    let ids = sets
+        .iter()
+        .filter(|(_, changes)| {
+            changes
+                .iter()
+                .any(|c| changed(c) && c.occurred_at >= last - SAME_APPLY)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let text = format!(
+        "{service} was the first to go unhealthy, {} after this change",
+        after_text(since - last)
+    );
+    Some((ids, text))
+}
+
+fn after_text(gap: Duration) -> String {
+    let seconds = gap.whole_seconds().max(0);
+    match seconds {
+        0 => "right".to_owned(),
+        1 => "1 second".to_owned(),
+        2..60 => format!("{seconds} seconds"),
+        60..120 => "1 minute".to_owned(),
+        _ => format!("{} minutes", seconds / 60),
     }
 }
 
@@ -446,6 +591,65 @@ mod tests {
         assert!(example.alert_windows.is_empty());
     }
 
+    #[test]
+    fn the_first_to_fail_is_still_unhealthy_and_in_the_alerts_cluster() {
+        let services = Services::parse(
+            "services:\n  checkout: {depends_on: [payments, mailer]}\n  payments: {depends_on: [orders-db]}\n",
+        )
+        .unwrap();
+        let report = |cluster: &str, workload: &str, status: &str, minute: u8| HealthReport {
+            cluster: cluster.to_owned(),
+            namespace: "shop".to_owned(),
+            workload_kind: "Deployment".to_owned(),
+            workload: workload.to_owned(),
+            service: workload.to_owned(),
+            project: None,
+            status: status.to_owned(),
+            text: String::new(),
+            at: datetime!(2026-12-31 19:00 UTC) + Duration::minutes(minute.into()),
+        };
+        let alert = Alert {
+            source: "alertmanager".to_owned(),
+            fingerprint: "x".to_owned(),
+            name: "CheckoutDown".to_owned(),
+            summary: String::new(),
+            severity: None,
+            cluster: Some("prod".to_owned()),
+            namespace: Some("shop".to_owned()),
+            service: Some("checkout".to_owned()),
+            aws_account: None,
+            url: None,
+            started_at: datetime!(2026-12-31 19:30 UTC),
+            ended_at: None,
+        };
+        // Sorted by workload, then time, as the store returns them.
+        let health = [
+            report("prod", "checkout", "failing", 29),
+            report("prod", "mailer", "failing", 5),
+            report("prod", "mailer", "healthy", 6),
+            report("prod", "payments", "healthy", 1),
+            report("prod", "payments", "affected", 27),
+            report("prod", "payments", "failing", 28),
+            report("staging", "orders-db", "failing", 20),
+        ];
+        assert_eq!(
+            failed_first(&alert, &health, &services),
+            Some(("payments".to_owned(), datetime!(2026-12-31 19:27 UTC))),
+            "mailer recovered and staging is another cluster"
+        );
+        let anywhere = Alert {
+            cluster: None,
+            ..alert
+        };
+        assert_eq!(
+            failed_first(&anywhere, &health, &services).map(|(service, _)| service),
+            Some("orders-db".to_owned()),
+            "an alert without a cluster reads every cluster"
+        );
+        assert_eq!(after_text(Duration::seconds(5)), "5 seconds");
+        assert_eq!(after_text(Duration::seconds(150)), "2 minutes");
+    }
+
     /// The demo incident, ranked as the server ranks it.
     async fn demo_causes() -> Vec<Cause> {
         let now = datetime!(2027-01-05 14:00 UTC);
@@ -456,13 +660,10 @@ mod tests {
         let replay = demo::replay(now).unwrap();
         let alert = demo::alert(&replay).unwrap();
         let services = demo::services(&replay);
-        let rules = Rules::default();
-        let (since, until) = rules.window(&alert);
-        let changes = store
-            .changes_between(since, until, &Scope::All)
+        Rules::default()
+            .rank_stored(&store, &alert, &Scope::All, &services)
             .await
-            .unwrap();
-        rules.rank(&alert, changes, &services)
+            .unwrap()
     }
 
     #[tokio::test]

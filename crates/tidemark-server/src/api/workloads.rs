@@ -122,8 +122,10 @@ async fn changes(
         ended_at: None,
     };
     let (since, until) = state.ranking.window(&alert);
-    let changes = state.store.changes_between(since, until, scope).await?;
-    let causes = state.ranking.rank(&alert, changes, &state.services);
+    let causes = state
+        .ranking
+        .rank_stored(&state.store, &alert, scope, &state.services)
+        .await?;
     Ok(Json(Answer {
         health: history.last().map(|r| Health {
             status: r.status.clone(),

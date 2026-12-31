@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 use super::Rules;
 use crate::{
     services::Services,
-    store::{Alert, tests::memory_store},
+    store::{Alert, HealthReport, tests::memory_store},
     teams::Scope,
 };
 
@@ -36,6 +36,22 @@ struct Case {
     /// The id of the change that caused the incident.
     cause: String,
     changes: Vec<CaseChange>,
+    /// What the agents reported of workloads' health, if the case kept it.
+    #[serde(default)]
+    health: Vec<CaseHealth>,
+}
+
+/// A health report as an agent sends it, in the alert's cluster and
+/// namespace unless it says.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseHealth {
+    workload: String,
+    status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    cluster: Option<String>,
+    namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -159,6 +175,28 @@ async fn score(file: String, case: Case, rules: &Rules) -> Scored {
         redactor.redact(&mut incoming).unwrap();
         store.ingest(vec![incoming], received).await.unwrap();
     }
+    let reports: Vec<HealthReport> = case
+        .health
+        .into_iter()
+        .map(|h| HealthReport {
+            cluster: h
+                .cluster
+                .or_else(|| case.alert.cluster.clone())
+                .unwrap_or_default(),
+            namespace: h
+                .namespace
+                .or_else(|| case.alert.namespace.clone())
+                .unwrap_or_default(),
+            workload_kind: "Deployment".to_owned(),
+            service: h.workload.clone(),
+            workload: h.workload,
+            project: None,
+            status: h.status,
+            text: String::new(),
+            at: h.at,
+        })
+        .collect();
+    store.record_health(&reports).await.unwrap();
     let alert = Alert {
         source: "case".to_owned(),
         fingerprint: file.clone(),
@@ -173,12 +211,10 @@ async fn score(file: String, case: Case, rules: &Rules) -> Scored {
         started_at: case.alert.started_at,
         ended_at: None,
     };
-    let (since, until) = rules.window(&alert);
-    let stored = store
-        .changes_between(since, until, &Scope::All)
+    let causes = rules
+        .rank_stored(&store, &alert, &Scope::All, &services)
         .await
         .unwrap();
-    let causes = rules.rank(&alert, stored, &services);
     let rank = causes
         .iter()
         .position(|cause| {

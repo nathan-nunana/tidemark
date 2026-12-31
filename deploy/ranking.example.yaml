@@ -22,6 +22,10 @@ weights:
   depends_on: 40
   # The same namespace, else cluster, else AWS account as the alert.
   same_scope: 10
+  # The last change to whichever of the alerting service and its
+  # dependencies went unhealthy first, by the agents' health reports, and
+  # changes within a minute before it.
+  failed_first: 40
   # Full points for a change right before the alert, then halving.
   recency: 20
   # An IAM, network, config or infrastructure change.
@@ -36,6 +40,7 @@ weights:
 automation_actors:
   - "system:*"
   - argocd
+  - flux
   - "*gitlab-ci*"
   - "*pipeline*"
   - "*horizontal-pod-autoscaler*"

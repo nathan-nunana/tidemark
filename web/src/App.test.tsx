@@ -616,8 +616,9 @@ describe('Replay screen', () => {
     // The Alerts screen answers first, then ranks the causes with their points.
     fireEvent.click(screen.getByRole('button', { name: /^Alerts/ }));
     const answer = await screen.findByRole('region', { name: 'Most likely cause' });
+    // The region shows a loading line until the causes arrive.
+    expect(await within(answer).findByLabelText('71 points')).toBeInTheDocument();
     expect(answer).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
-    expect(within(answer).getByLabelText('71 points out of 100')).toBeInTheDocument();
     const ranked = screen.getByRole('list', { name: 'Likely causes, ranked' });
     const first = within(ranked).getByRole('button', { name: /orders-config/ });
     expect(first).toHaveAttribute('aria-pressed', 'true');

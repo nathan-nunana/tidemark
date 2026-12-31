@@ -254,7 +254,7 @@ function AlertDetail({
   );
 }
 
-/** The most likely cause, in one card, with its score out of 100. */
+/** The most likely cause, in one card, with its score in points. */
 function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefined }) {
   let body: ReactNode;
   if (alert.id === undefined) {
@@ -294,12 +294,12 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
           </span>
           <span
             className="flex shrink-0 flex-col items-end"
-            aria-label={`${String(top.score)} points out of 100`}
+            aria-label={`${String(top.score)} points`}
           >
             <b className="text-accent text-[28px] leading-none font-semibold tabular-nums">
               {top.score}
             </b>
-            <span className="text-t3">of 100</span>
+            <span className="text-t3">points</span>
           </span>
         </div>
       );
@@ -611,6 +611,11 @@ function CauseRow({
   const elsewhere =
     node?.project !== undefined && node.project !== alerted?.project ? `, in ${node.project}` : '';
   const positive = cause.reasons.filter((r) => r.points > 0);
+  // The bar is 100 points wide, or as wide as the reasons when they add up to more.
+  const scale = Math.max(
+    100,
+    positive.reduce((sum, r) => sum + r.points, 0),
+  );
   const before = minutes(ms(change.occurred_at), fired);
   return (
     <button
@@ -624,16 +629,16 @@ function CauseRow({
         <Icon d={changeIcon(change)} />
         <b className="min-w-0 flex-1 truncate font-semibold">{change.summary}</b>
       </span>
-      <span
-        className="flex items-center gap-3"
-        aria-label={`${String(cause.score)} points out of 100`}
-      >
+      <span className="flex items-center gap-3" aria-label={`${String(cause.score)} points`}>
         <span aria-hidden="true" className="bg-tile flex h-2 flex-1 overflow-hidden rounded-full">
           {positive.map((r, i) => (
             <i
               key={r.rule}
               className="bg-accent block h-full"
-              style={{ width: `${String(r.points)}%`, opacity: Math.max(0.35, 1 - i * 0.2) }}
+              style={{
+                width: `${String((r.points / scale) * 100)}%`,
+                opacity: Math.max(0.35, 1 - i * 0.2),
+              }}
             />
           ))}
         </span>

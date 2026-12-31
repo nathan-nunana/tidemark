@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- A ranking rule for the change that broke first: of the alerting service and what it depends on, the one the agents' health reports show going unhealthy first, and still unhealthy when the alert started, gives 40 points to the last change to it. A dependency's change no longer loses to harmless changes closer to the alert on the alerting service. Ranking cases can list health reports, and a sample case from a simulated payments outage guards the rule.
 - User docs in `docs/guide`, built with mdBook by `just docs`: a quickstart that runs the demo in Docker and then watches a kind cluster, the EKS install, a page for each source and for explaining alerts, upgrading and troubleshooting, and a guide to each screen: how to read Replay, change sets and their labels, why an actor is `unknown`, the points and reasons of a likely cause, Sources and Ask an agent. They replace `docs/install.md`, which now points to them. CI builds them and checks every link.
 - An operations page: backing up and restoring SQLite, what retention deletes, rotating each token, key and certificate, what to watch, and serving Tidemark behind a proxy. Each procedure was tried on a kind cluster.
 - A reference section in the docs: every server and agent flag, both charts' values, the four YAML files, every API endpoint and `tm`'s options. The README links to it instead of keeping its own tables, which had fallen behind: they lacked the CloudTrail flags, `--helm-namespaces` and eight endpoints.
@@ -16,6 +17,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `flux` counts as automation in ranking by default, as `argocd` does, so a Flux reconcile no longer gets the person rule's 15 points.
 - `--demo` holds more than the checkout outage: the two hours around it, a second cluster watched with Flux and Helm, GitHub merges, pushes, CI runs and deployments, alerts from Alertmanager, Grafana and PagerDuty each with a clear cause, twelve minutes when one cluster's agent was away and a change found late after it, a Slack webhook in a commit message masked before storage, and six reads two people's agents made through `tm mcp`, answered by the server's own API.
 - Replay opens where the latest alert fired, with its most likely cause selected, and the banner names that cause: what changed, when and who. Likely causes is a compact list that always shows all three, with the open cause's reasons below it, and the line by the clock names the latest event: a change with who made it, an alert, or a service going failing, affected or recovered. **Play from start** replays from the beginning.
 - `--demo` may listen on any address, so `docker run -p 127.0.0.1:7800:7800 … --demo --listen 0.0.0.0:7800` works. It now refuses `--intake-listen`, `--ingest-token`, `--senders-file`, `--terraform-token` and `--alert-token`, so nothing can write to it, and stays on loopback when given `--services-file` or `--ranking-file`.
