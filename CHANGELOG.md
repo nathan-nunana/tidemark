@@ -30,6 +30,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- A changed env value in a Deployment, StatefulSet or DaemonSet was stored in plain text, old and new, because the diff named it only by position. The agent now hashes env values, and container arguments that carry a credential, before comparing, and the diff says only that they changed. The server also masks any env value a diff addresses by position, PEM private keys, Stripe keys and settings whose names end in `_KEY`. Changes already stored keep what they hold; delete them or let retention expire them.
 - Long health reasons no longer make nodes on the Replay map overlap.
 
 ### Changed

@@ -16,10 +16,12 @@ pub const REDACTED: &str = "[redacted]";
 /// Words that mark a key or setting as holding a credential. Both the key
 /// check and the `NAME=value` pattern are built from this one list.
 ///
+/// `_KEY` at the end of a name (`STRIPE_KEY`, `signing-key`) counts too.
+///
 /// `auth` only counts as a word of its own (`AUTH`, `BASIC_AUTH`, `AUTH_KEY`,
 /// `x-auth`) or a camelCase part (`basicAuth`), so `author` and `oauth2Proxy`
 /// are left alone.
-const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|credential|private[_-]?key|authorization|cookie|(?:^|[^a-z0-9])auth(?:\b|_)|(?-i:[a-z]Auth)(?:\b|_|[A-Z])";
+const SENSITIVE_WORDS: &str = r"password|passwd|passphrase|pwd|secret|token|api[_-]?key|[a-z0-9][_-]key\b|credential|private[_-]?key|authorization|cookie|(?:^|[^a-z0-9])auth(?:\b|_)|(?-i:[a-z]Auth)(?:\b|_|[A-Z])";
 
 /// Keys that, next to a `value` key, name what that value is, as in a
 /// Kubernetes env entry `{"name": "API_KEY", "value": "..."}`.
@@ -50,6 +52,9 @@ pub struct Redactor {
     /// For fields that name things: target fields, service, `raw_ref`, revisions.
     identifier_rules: Vec<(Regex, &'static str)>,
     sensitive_name: Regex,
+    /// A diff op's path to a Kubernetes env value, such as
+    /// `/template/spec/containers/0/env/3/value`, whose name the path lacks.
+    env_value: Regex,
 }
 
 impl Redactor {
@@ -89,6 +94,13 @@ impl Redactor {
                 (r"\bgh[pousr]_[A-Za-z0-9]{36,}".to_owned(), REDACTED),
                 (r"\bgithub_pat_[A-Za-z0-9_]{20,}".to_owned(), REDACTED),
                 (r"\bxox[abprs]-[0-9A-Za-z-]{10,}".to_owned(), REDACTED),
+                (r"\bsk_(?:live|test)_[0-9A-Za-z]{10,}".to_owned(), REDACTED),
+                // A PEM private key, whole, or to the end if it never closes.
+                (
+                    r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"
+                        .to_owned(),
+                    REDACTED,
+                ),
                 (
                     r"\beyJ[0-9A-Za-z_-]+\.eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+".to_owned(),
                     REDACTED,
@@ -122,6 +134,7 @@ impl Redactor {
             identifier_rules: compile(identifier_setting),
             sensitive_name: Regex::new(&format!("(?i)({SENSITIVE_WORDS})"))
                 .expect("sensitive name pattern is valid"),
+            env_value: Regex::new(r"/env/\d+/value$").expect("env value pattern is valid"),
         }
     }
 
@@ -129,6 +142,13 @@ impl Redactor {
     #[must_use]
     pub fn redact_str<'a>(&self, s: &'a str) -> Cow<'a, str> {
         apply(&self.rules, s)
+    }
+
+    /// Whether a key or setting name, such as `DB_PASSWORD` or `--token`,
+    /// says its value is a credential.
+    #[must_use]
+    pub fn names_credential(&self, name: &str) -> bool {
+        self.sensitive_name.is_match(name)
     }
 
     /// Masks credentials in a name, such as a change's target, with rules
@@ -203,7 +223,10 @@ impl Redactor {
                     map.get(*k)
                         .and_then(Value::as_str)
                         .is_some_and(|name| self.sensitive_name.is_match(name))
-                });
+                }) || map
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| self.env_value.is_match(path));
                 for (key, v) in map.iter_mut() {
                     if self.sensitive_name.is_match(key)
                         || (value_is_named_sensitive && key == "value")
@@ -514,6 +537,47 @@ mod tests {
                 json!({"headers": {"Authorization": "[redacted]"}, "env": [{"name": "AUTH", "value": "[redacted]"}]})
             )
         );
+    }
+
+    #[test]
+    fn redacts_env_values_a_diff_addresses_by_index() {
+        let path = "/template/spec/containers/0/env/3/value";
+        let mut change = change_with(
+            &json!([
+                {"op": "test", "path": path, "value": "old-marker"},
+                {"op": "replace", "path": path, "value": "new-marker"},
+                {"op": "replace", "path": "/template/spec/containers/0/image", "value": "payments:2"},
+                {"op": "add", "path": "/template/spec/containers/0/env/4", "value": {"name": "STRIPE_KEY", "value": "x"}}
+            ]),
+            &[],
+        );
+        Redactor::builtin().redact(&mut change).unwrap();
+        let diff = change.diff.unwrap();
+        assert_eq!(diff[0]["value"], REDACTED);
+        assert_eq!(diff[1]["value"], REDACTED);
+        assert_eq!(diff[2]["value"], "payments:2");
+        assert_eq!(diff[3]["value"]["value"], REDACTED);
+    }
+
+    #[test]
+    fn redacts_private_keys_and_stripe_keys_in_text() {
+        let redactor = Redactor::builtin();
+        let pem =
+            "cert: -----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY----- done";
+        assert_eq!(redactor.redact_str(pem), "cert: [redacted] done");
+        let open = "-----BEGIN PRIVATE KEY-----\nMIIEow and the rest";
+        assert_eq!(redactor.redact_str(open), REDACTED);
+        let stripe = format!("key sk_live_{}", "a1".repeat(12));
+        assert_eq!(redactor.redact_str(&stripe), "key [redacted]");
+        assert_eq!(
+            redactor.redact_str("SIGNING_KEY=abc def"),
+            "SIGNING_KEY=[redacted] def"
+        );
+        // A public certificate is not a credential.
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB";
+        assert_eq!(redactor.redact_str(cert), cert);
+        assert!(redactor.names_credential("--password"));
+        assert!(!redactor.names_credential("--port"));
     }
 
     #[test]

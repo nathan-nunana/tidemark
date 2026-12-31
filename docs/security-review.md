@@ -81,7 +81,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | # | Element or flow | STRIDE | Threat | Existing control | Gap? |
 | --- | --- | --- | --- | --- | --- |
 | T1 | TB4 agent to intake | S, T | A token from one cluster writes changes, actors, heartbeats and health for another cluster, under any source | Constant-time token check | Yes: H2 |
-| T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Redactor masks `value` beside a sensitive name | Yes: H1 |
+| T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Agent hashes env values and credential args; redactor masks env value ops | Fixed: H1 |
 | T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide | Partly: M1 |
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN | Yes: M2 |
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Constant-time secret check | Yes: M3 |
@@ -106,6 +106,8 @@ Nothing elevates to writes on watched systems: the agent's chart grants no write
 ## 6. Findings
 
 ### [HIGH] H1: Workload env values are stored in plain text
+
+Status: fixed on the `docs/security-review` branch. The agent hashes env values and credential arguments before diffing and keeps the hashes out of the stored diff (`object.rs` `workload_spec`, `diff.rs` `without_hashes`), and the redactor masks env value ops, PEM private keys, Stripe keys and `_KEY` names. Both verify tests below are in place. Changes stored before the fix keep their values until retention removes them.
 
 Location: `crates/tidemark-agent/src/object.rs:123` (workloads diff their whole spec), `crates/tidemark-agent/src/diff.rs:26` (ops are addressed by list index, and `test` ops carry the old value), `crates/tidemark-core/src/redact.rs:197`. Route: `POST /v1/events`.
 
@@ -350,7 +352,7 @@ Verify: A test that URLs in the message are inside backticks.
 
 | Risk | Decision | Owner | Revisit |
 | --- | --- | --- | --- |
-| H1 env values stored | Fix before the external review | Maintainers | Before review |
+| H1 env values stored | Fixed | Maintainers | Done |
 | H2 shared ingest token | Decide: per-cluster tokens, or document one trust domain per install | Maintainers | Before review |
 | M1 plain-HTTP tokens | Fix in the agent; server check or documented requirement | Maintainers | Before review |
 | M2 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
