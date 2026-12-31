@@ -207,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
     let beat = Beat {
         cluster: args.cluster.clone(),
         audit: audit_readers(&args, intake.is_some()),
-        extra_permissions: permissions::check(&client).await,
+        extra_permissions: permissions::check(&client, &args.helm_namespaces).await,
     };
     // Wait for the server before watching: its answer says which changes
     // this agent may have missed.
