@@ -11,6 +11,7 @@ It has three parts:
 ## Where to start
 
 - To see what Tidemark does, follow the [Quickstart](quickstart.md). It runs the demo incident in Docker, then watches a throwaway kind cluster.
+- To learn the screens, start with [Replay](use/replay.md) and [Likely causes](use/causes.md).
 - To run it for your team, [install it on EKS](install/eks.md), then connect the sources you use.
 - If something doesn't work, see [Troubleshooting](troubleshooting.md).
 

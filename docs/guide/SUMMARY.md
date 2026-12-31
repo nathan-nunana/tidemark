@@ -4,6 +4,14 @@
 
 - [Quickstart](quickstart.md)
 
+# Use Tidemark
+
+- [Replay](use/replay.md)
+- [Changes](use/changes.md)
+- [Likely causes](use/causes.md)
+- [Sources](use/sources.md)
+- [Ask an agent](use/ask-an-agent.md)
+
 # Install
 
 - [Install on EKS](install/eks.md)
