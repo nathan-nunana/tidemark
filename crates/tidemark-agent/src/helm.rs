@@ -53,6 +53,8 @@ const MAX_RELEASE_BYTES: u64 = 32 << 20;
 /// tree can't fill the agent's memory or the diff.
 const MAX_NODES: usize = 10_000;
 const MAX_PATH_BYTES: usize = 1 << 20;
+/// Largest diff sent as it is; a larger one says only that values changed.
+const MAX_DIFF_BYTES: usize = 256 << 10;
 
 /// What a decoded release says that this reads. Everything else in it, the
 /// chart's templates and default values and the rendered manifest included,
@@ -244,7 +246,15 @@ impl Tracker {
             } else {
                 format!("{done} {name} to revision {version}{chart}")
             },
-            diff: values_diff(previous, revision, version).map(Value::Array),
+            diff: values_diff(previous, revision, version).map(|ops| {
+                let ops = Value::Array(ops);
+                // So the deploy is always reported, however its paths grew.
+                if ops.to_string().len() > MAX_DIFF_BYTES {
+                    json!([{"op": "replace", "path": "/values", "value": "changed"}])
+                } else {
+                    ops
+                }
+            }),
             risk: Kind::Deploy.risk(),
             links: Vec::new(),
             raw_ref: format!(
@@ -408,9 +418,10 @@ fn small_enough(value: &Value) -> bool {
             return false;
         }
         match value {
-            // A segment is `/` and the key, escaped at most twice as long.
+            // A segment is `/` and the key, which JSON can write six times
+            // as long (`\u0001` for each control byte).
             Value::Object(map) => {
-                stack.extend(map.iter().map(|(k, v)| (v, path + 1 + 2 * k.len())));
+                stack.extend(map.iter().map(|(k, v)| (v, path + 1 + 6 * k.len())));
             }
             Value::Array(items) => stack.extend(
                 items
@@ -696,6 +707,9 @@ pub(crate) mod tests {
             deep = json!({ long.clone(): deep });
         }
         assert!(!small_enough(&deep));
+        // Control characters count at their escaped size.
+        let control = "\u{1}".repeat(1 << 16);
+        assert!(!small_enough(&json!({ control.clone(): { control: 1 } })));
         let mut tracker = listed(&Syncs::default());
         let change = tracker
             .collect(
