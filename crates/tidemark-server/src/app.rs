@@ -22,6 +22,8 @@ pub struct AppState {
     pub terraform_token: Option<Arc<str>>,
     /// Secret GitLab sends in `X-Gitlab-Token`. GitLab webhooks are off without one.
     pub gitlab_secret: Option<Arc<str>>,
+    /// Secret GitHub signs its webhooks with. They are off without one.
+    pub github_secret: Option<Arc<str>>,
     /// Secret PagerDuty signs its webhooks with. They are off without one.
     pub pagerduty_secret: Option<Arc<str>>,
     /// The built-in demo incident's replay, when the server runs `--demo`.
@@ -52,6 +54,7 @@ impl AppState {
             alert_token: None,
             terraform_token: None,
             gitlab_secret: None,
+            github_secret: None,
             pagerduty_secret: None,
             demo: None,
             oidc: None,

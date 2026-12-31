@@ -92,6 +92,13 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.gitlab.key }}
             {{- end }}
+            {{- with (.Values.github).existingSecret }}
+            - name: TIDEMARK_GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.github).key | default "webhook-secret" }}
+            {{- end }}
             {{- with .Values.alerts.existingSecret }}
             - name: TIDEMARK_ALERT_TOKEN
               valueFrom:

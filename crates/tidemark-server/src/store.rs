@@ -1509,12 +1509,21 @@ fn push_grants(sql: &mut Sql, grants: &Grants) {
         sql.push(" OR aws_account IN ");
         sql.bind_list(grants.aws_accounts.iter().cloned());
     }
-    for path in &grants.gitlab {
+    let paths = [Source::Gitlab, Source::Github]
+        .into_iter()
+        .flat_map(|source| {
+            grants
+                .paths(source)
+                .into_iter()
+                .flatten()
+                .map(move |path| (source, path))
+        });
+    for (source, path) in paths {
         // A path covers itself and what is under it, as `teams::covers` says.
         // Postgres has no substr for a BIGINT length, hence the cast.
         let under = format!("{path}/");
         sql.push(" OR (source = ");
-        sql.bind(wire_name(&Source::Gitlab));
+        sql.bind(wire_name(&source));
         sql.push(" AND (name = ");
         sql.bind(path.clone());
         sql.push(" OR substr(name, 1, CAST(");

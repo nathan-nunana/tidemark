@@ -75,6 +75,7 @@ async fn list(
     let configured = Configured {
         cloudtrail: state.cloudtrail && scope.may_see(Source::Cloudtrail),
         gitlab: state.gitlab_secret.is_some() && scope.may_see(Source::Gitlab),
+        github: state.github_secret.is_some() && scope.may_see(Source::Github),
     };
     let mut sources = rows(&activity, &agents, configured, OffsetDateTime::now_utc());
     for row in &mut sources {
@@ -88,6 +89,7 @@ async fn list(
 struct Configured {
     cloudtrail: bool,
     gitlab: bool,
+    github: bool,
 }
 
 fn rows(
@@ -167,14 +169,29 @@ fn rows(
         rows.push(cloudtrail(Some(account), Some(last_event)));
     }
 
-    let gitlab_last = newest(&|a| a.source == Source::Gitlab);
-    if gitlab_last.is_some() || configured.gitlab {
+    let webhooks = [
+        (
+            Source::Gitlab,
+            configured.gitlab,
+            "The GitLab user in each webhook",
+        ),
+        (
+            Source::Github,
+            configured.github,
+            "The GitHub user in each webhook",
+        ),
+    ];
+    for (source, set_up, how) in webhooks {
+        let last_event = newest(&|a| a.source == source);
+        if last_event.is_none() && !set_up {
+            continue;
+        }
         rows.push(SourceRow {
-            source: Source::Gitlab,
+            source,
             name: None,
             names_who: Some(true),
-            how: "The GitLab user in each webhook",
-            last_event: gitlab_last,
+            how,
+            last_event,
             last_heard: None,
             offline: false,
             extra_permissions: None,
@@ -317,6 +334,7 @@ mod tests {
         let set_up = Configured {
             cloudtrail: true,
             gitlab: true,
+            github: true,
         };
         let listed = rows(&[], &[], set_up, NOW);
         let empty: Vec<_> = listed
@@ -327,7 +345,8 @@ mod tests {
             empty,
             [
                 (Source::Cloudtrail, None, None),
-                (Source::Gitlab, None, None)
+                (Source::Gitlab, None, None),
+                (Source::Github, None, None)
             ]
         );
     }

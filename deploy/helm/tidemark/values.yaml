@@ -43,7 +43,7 @@ oidc:
   publicUrl: ""
   scopes: "openid,email,profile"
   # The teams file: which OIDC groups read which clusters, namespaces, AWS
-  # accounts and GitLab paths. See deploy/teams.example.yaml.
+  # accounts and GitLab and GitHub paths. See deploy/teams.example.yaml.
   teams: ""
 
 # The services file: what each service depends on, drawn as links on the
@@ -57,6 +57,12 @@ ranking: ""
 
 # GitLab webhooks. Secret holding the webhook's secret token.
 gitlab:
+  existingSecret: ""
+  key: webhook-secret
+
+# GitHub webhooks. Secret holding the webhook's secret, which GitHub signs
+# each delivery with.
+github:
   existingSecret: ""
   key: webhook-secret
 
@@ -106,7 +112,7 @@ service:
   type: ClusterIP
   # UI and read API; only in the Service when OIDC is on.
   port: 7800
-  # Agents, GitLab and PagerDuty webhooks, alerts and Terraform applies.
+  # Agents, GitLab, GitHub and PagerDuty webhooks, alerts and Terraform applies.
   intakePort: 7801
 
 resources: {}

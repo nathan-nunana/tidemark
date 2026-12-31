@@ -5,6 +5,7 @@ mod cloudtrail;
 mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
+mod github;
 mod gitlab;
 mod notify;
 mod ranking;
@@ -45,8 +46,8 @@ struct Args {
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
 
-    /// Address for what agents and GitLab send: POST /v1/events,
-    /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab. Nothing there reads
+    /// Address for what agents, GitLab and GitHub send: POST /v1/events,
+    /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab and github. Nothing there reads
     /// changes, so unlike --listen it may be reachable from other machines.
     #[arg(long, env = "TIDEMARK_INTAKE_LISTEN")]
     intake_listen: Option<SocketAddr>,
@@ -60,6 +61,16 @@ struct Args {
         requires = "intake_listen"
     )]
     gitlab_webhook_secret: Option<String>,
+
+    /// Secret of the GitHub webhook, which GitHub signs each delivery with.
+    /// GitHub webhooks are off without it.
+    #[arg(
+        long,
+        env = "TIDEMARK_GITHUB_WEBHOOK_SECRET",
+        hide_env_values = true,
+        requires = "intake_listen"
+    )]
+    github_webhook_secret: Option<String>,
 
     /// Secret of the PagerDuty webhook subscription, which PagerDuty signs
     /// each delivery with. PagerDuty webhooks are off without it.
@@ -277,6 +288,10 @@ impl fmt::Debug for Args {
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
             )
             .field(
+                "github_webhook_secret",
+                &self.github_webhook_secret.as_ref().map(|_| "***"),
+            )
+            .field(
                 "pagerduty_webhook_secret",
                 &self.pagerduty_webhook_secret.as_ref().map(|_| "***"),
             )
@@ -408,6 +423,7 @@ async fn main() -> anyhow::Result<()> {
     state.alert_token = secret(args.alert_token.take(), "--alert-token")?;
     state.terraform_token = secret(args.terraform_token.take(), "--terraform-token")?;
     state.gitlab_secret = secret(args.gitlab_webhook_secret.take(), "--gitlab-webhook-secret")?;
+    state.github_secret = secret(args.github_webhook_secret.take(), "--github-webhook-secret")?;
     state.pagerduty_secret = secret(
         args.pagerduty_webhook_secret.take(),
         "--pagerduty-webhook-secret",
@@ -420,7 +436,7 @@ async fn main() -> anyhow::Result<()> {
                      TIDEMARK_INTAKE_LISTEN to a free address"
                 )
             })?;
-            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), "listening for agents and webhooks");
+            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), github = state.github_secret.is_some(), "listening for agents and webhooks");
             Some(listener)
         }
         None => None,
@@ -682,6 +698,19 @@ mod tests {
             "s3cret-value",
         ]);
         assert!(!format!("{args:?}").contains("s3cret-value"), "{args:?}");
+    }
+
+    #[test]
+    fn github_secret_needs_the_intake_listener_and_is_hidden() {
+        assert!(Args::try_parse_from(["tidemark", "--github-webhook-secret", "s3"]).is_err());
+        let args = Args::parse_from([
+            "tidemark",
+            "--intake-listen",
+            "0.0.0.0:7801",
+            "--github-webhook-secret",
+            "gh-s3cret-value",
+        ]);
+        assert!(!format!("{args:?}").contains("gh-s3cret-value"), "{args:?}");
     }
 
     #[test]

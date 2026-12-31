@@ -3,6 +3,7 @@ mod audit;
 mod audit_source;
 mod configmap;
 mod diff;
+mod flux;
 mod health;
 mod object;
 mod permissions;
@@ -238,8 +239,9 @@ fn spawn_health(
     health
 }
 
-/// Watches Argo CD's Applications, when the cluster serves them. Returns the
-/// syncs the workload watchers join their changes to.
+/// Watches Argo CD's Applications and Flux's Kustomizations, when the cluster
+/// serves them. Returns the syncs and reconciles the workload watchers join
+/// their changes to.
 async fn spawn_argocd(
     tasks: &mut JoinSet<()>,
     client: &kube::Client,
@@ -258,6 +260,17 @@ async fn spawn_argocd(
         ));
     } else {
         tracing::info!("Argo CD's Applications aren't served here; not watching syncs");
+    }
+    if flux::installed(client).await {
+        tasks.spawn(flux::run(
+            client.clone(),
+            cluster.clone(),
+            offline_since,
+            syncs.clone(),
+            buffer.clone(),
+        ));
+    } else {
+        tracing::info!("Flux's Kustomizations aren't served here; not watching reconciles");
     }
     syncs
 }

@@ -48,6 +48,10 @@ struct Team {
     /// GitLab group or project paths. A group covers the projects under it.
     #[serde(default)]
     gitlab: Vec<String>,
+    /// GitHub owners or repositories, such as `acme` or `acme/payments`. An
+    /// owner covers its repositories.
+    #[serde(default)]
+    github: Vec<String>,
 }
 
 /// What one user may read.
@@ -72,6 +76,7 @@ pub struct Grants {
     pub clusters: BTreeMap<String, Option<BTreeSet<String>>>,
     pub aws_accounts: BTreeSet<String>,
     pub gitlab: BTreeSet<String>,
+    pub github: BTreeSet<String>,
 }
 
 impl Teams {
@@ -194,8 +199,11 @@ impl Team {
             "has a blank group"
         );
         ensure!(
-            !self.clusters.is_empty() || !self.aws_accounts.is_empty() || !self.gitlab.is_empty(),
-            "grants nothing: give it clusters, aws_accounts or gitlab"
+            !self.clusters.is_empty()
+                || !self.aws_accounts.is_empty()
+                || !self.gitlab.is_empty()
+                || !self.github.is_empty(),
+            "grants nothing: give it clusters, aws_accounts, gitlab or github"
         );
         for (cluster, namespaces) in &self.clusters {
             ensure!(!cluster.trim().is_empty(), "has a blank cluster name");
@@ -223,6 +231,15 @@ impl Team {
                 "GitLab path {path:?} must be a group or project path such as payments/api"
             );
         }
+        for path in &self.github {
+            ensure!(
+                !path.trim().is_empty()
+                    && !path.starts_with('/')
+                    && !path.ends_with('/')
+                    && path.matches('/').count() <= 1,
+                "GitHub path {path:?} must be an owner or repository such as acme/payments"
+            );
+        }
         Ok(())
     }
 
@@ -243,6 +260,7 @@ impl Team {
             .aws_accounts
             .extend(self.aws_accounts.iter().cloned());
         grants.gitlab.extend(self.gitlab.iter().cloned());
+        grants.github.extend(self.github.iter().cloned());
     }
 }
 
@@ -267,12 +285,13 @@ impl Scope {
             .aws_account
             .as_ref()
             .is_some_and(|account| grants.aws_accounts.contains(account));
-        let gitlab_ok = change.source == Source::Gitlab
-            && target
+        let repository_ok = grants.paths(change.source).is_some_and(|paths| {
+            target
                 .name
                 .as_ref()
-                .is_some_and(|name| grants.gitlab.iter().any(|path| covers(path, name)));
-        cluster_ok || account_ok || gitlab_ok
+                .is_some_and(|name| paths.iter().any(|path| covers(path, name)))
+        });
+        cluster_ok || account_ok || repository_ok
     }
 
     /// Whether the scope can cover anything from a source at all.
@@ -280,10 +299,12 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Limited(grants) => match source {
-                Source::Kubernetes | Source::Argocd => !grants.clusters.is_empty(),
+                Source::Kubernetes | Source::Argocd | Source::Flux => !grants.clusters.is_empty(),
                 Source::Cloudtrail | Source::Terraform => !grants.aws_accounts.is_empty(),
-                Source::Gitlab => !grants.gitlab.is_empty(),
-                _ => false,
+                Source::Gitlab | Source::Github => {
+                    grants.paths(source).is_some_and(|paths| !paths.is_empty())
+                }
+                Source::Helm => false,
             },
         }
     }
@@ -297,7 +318,8 @@ impl Scope {
             Self::Limited(grants) => {
                 !(grants.clusters.is_empty()
                     && grants.aws_accounts.is_empty()
-                    && grants.gitlab.is_empty())
+                    && grants.gitlab.is_empty()
+                    && grants.github.is_empty())
             }
         }
     }
@@ -337,7 +359,18 @@ impl Scope {
     }
 }
 
-/// A GitLab path covers itself and every path under it.
+impl Grants {
+    /// The repository paths granted for a source that names changes by them.
+    pub fn paths(&self, source: Source) -> Option<&BTreeSet<String>> {
+        match source {
+            Source::Gitlab => Some(&self.gitlab),
+            Source::Github => Some(&self.github),
+            _ => None,
+        }
+    }
+}
+
+/// A GitLab or GitHub path covers itself and every path under it.
 pub fn covers(path: &str, name: &str) -> bool {
     name == path
         || name
@@ -436,6 +469,39 @@ teams:
         assert!(access.scope.allows(&k8s("staging", None)));
         assert!(access.scope.allows(&k8s("staging", Some("search"))));
         assert!(!access.scope.allows(&k8s("dev", Some("payments"))));
+    }
+
+    #[test]
+    fn github_owners_cover_their_repositories() {
+        let teams = Teams::parse(
+            "teams:\n  - {name: payments, groups: [payments-eng], github: [acme/payments, tools]}\n",
+        )
+        .unwrap();
+        let access = teams.access(&groups(&["payments-eng"]));
+        let github = |name: &str| {
+            change(
+                Source::Github,
+                Target {
+                    name: Some(name.into()),
+                    ..Target::default()
+                },
+            )
+        };
+        assert!(access.scope.allows(&github("acme/payments")));
+        assert!(access.scope.allows(&github("tools/deploy")));
+        assert!(!access.scope.allows(&github("acme/search")));
+        assert!(!access.scope.allows(&change(
+            Source::Gitlab,
+            Target {
+                name: Some("acme/payments".into()),
+                ..Target::default()
+            },
+        )));
+        assert!(access.scope.may_see(Source::Github));
+        assert!(!access.scope.may_see(Source::Gitlab));
+        let err =
+            Teams::parse("teams:\n  - {name: a, groups: [g], github: [a/b/c]}\n").unwrap_err();
+        assert!(format!("{err:#}").contains("GitHub path"), "{err:#}");
     }
 
     #[test]

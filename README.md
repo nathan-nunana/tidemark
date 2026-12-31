@@ -2,7 +2,7 @@
 
 # Tidemark
 
-Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab and Terraform changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
+Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD and Flux changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
 
 Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and [docs/install.md](docs/install.md) installs it on EKS.
 
@@ -61,8 +61,9 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
-| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
+| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents, GitLab and GitHub send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `/v1/webhooks/github`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
+| `--github-webhook-secret` | `TIDEMARK_GITHUB_WEBHOOK_SECRET` | None. The secret GitHub signs each webhook with. Needs `--intake-listen`; without it, GitHub webhooks answer 503 |
 | `--alert-token` | `TIDEMARK_ALERT_TOKEN` | None. The bearer token Alertmanager and Grafana send to `POST /v1/alerts`. Without it, alerts answer 503 |
 | `--slack-webhook-url` | `TIDEMARK_SLACK_WEBHOOK_URL` | None. A Slack incoming webhook. Each firing alert's top 3 causes are posted there within 15 seconds, and again 5 and 15 minutes after it started when they change. Every alert goes there, whatever the teams |
 | `--pagerduty-api-token` | `TIDEMARK_PAGERDUTY_API_TOKEN` | None. A PagerDuty REST API key. PagerDuty incidents get a note with their top 3 causes, posted again as for Slack. Needs `--pagerduty-from` |
@@ -80,7 +81,7 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 
 ## Sources screen
 
-The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, and GitLab. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in amber. Signed-in users only see the rows their teams cover.
+The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, GitLab and GitHub. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in amber. Signed-in users only see the rows their teams cover.
 
 ## Sign-in and teams
 
@@ -92,7 +93,7 @@ Without sign-in, anyone who can reach the server reads every change, so it only 
 | `--oidc-client-id` | `TIDEMARK_OIDC_CLIENT_ID` | The client ID |
 | `--oidc-client-secret` | `TIDEMARK_OIDC_CLIENT_SECRET` | The client secret |
 | `--public-url` | `TIDEMARK_PUBLIC_URL` | Where users reach Tidemark, ending in `/`, such as `https://tidemark.example.com/`. HTTPS unless it's a loopback address |
-| `--teams-file` | `TIDEMARK_TEAMS_FILE` | Which groups read which clusters, namespaces, AWS accounts and GitLab paths. See `deploy/teams.example.yaml` |
+| `--teams-file` | `TIDEMARK_TEAMS_FILE` | Which groups read which clusters, namespaces, AWS accounts, GitLab paths and GitHub repositories. See `deploy/teams.example.yaml` |
 | `--oidc-scopes` | `TIDEMARK_OIDC_SCOPES` | `openid,email,profile`. Okta and Dex only send groups when you add `groups` |
 
 Then `--listen` may be any address, and every page and read needs a sign-in. Sessions last 12 hours. Each user sees the changes their teams cover, and someone in no team sees nothing. Groups come from the ID token's `groups` claim, or from userinfo when the token has none. The teams file is read at startup, so restart the server after changing it.

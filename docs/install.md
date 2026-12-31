@@ -1,12 +1,12 @@
 # Install Tidemark on EKS
 
-This guide installs the Tidemark server and an agent on one EKS cluster, then connects CloudTrail, GitLab and sign-in. A last section adds a second cluster. Each step ends with a way to check it worked, so stop at the first one that doesn't.
+This guide installs the Tidemark server and an agent on one EKS cluster, then connects CloudTrail, GitLab, GitHub and sign-in. A last section adds a second cluster. Each step ends with a way to check it worked, so stop at the first one that doesn't.
 
 By the end you have:
 
 - the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume, or in your own Postgres;
 - an agent that watches the cluster and names who made each change from the EKS audit log;
-- AWS write calls from CloudTrail, and GitLab merges, pipelines and deployments;
+- AWS write calls from CloudTrail, GitLab merges, pipelines and deployments, and GitHub pushes, merges, runs and deployments;
 - sign-in through your OIDC provider, with each team seeing only its own clusters, namespaces, accounts and projects.
 
 The examples use the cluster `prod-eu-1` in account `111122223333`, region `eu-west-1`, and the hostnames `tidemark.example.com` and `intake.tidemark.example.com`. Replace them with your own.
@@ -229,11 +229,30 @@ In GitLab, add a webhook to each group or project you want, under **Settings →
 
 Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
-## 7. Argo CD
+GitHub works the same way. Create a webhook secret and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-github --from-literal=webhook-secret="$(openssl rand -hex 32)"
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set github.existingSecret=tidemark-github
+kubectl -n tidemark get secret tidemark-github -o jsonpath='{.data.webhook-secret}' | base64 -d
+```
+
+In GitHub, add a webhook to each organization or repository you want, under **Settings → Webhooks**, with:
+
+- payload URL `https://intake.tidemark.example.com/v1/webhooks/github` and content type `application/json`;
+- the secret from the last command;
+- the events **Pushes**, **Pull requests**, **Workflow runs** and **Deployment statuses**.
+
+Check it: GitHub's ping on saving the hook shows a green tick under **Recent Deliveries**, and the Sources screen lists GitHub. Give teams their repositories with `github:` in the teams file, as `gitlab:` does for GitLab.
+
+## 7. Argo CD and Flux
 
 The agent watches Argo CD's Applications on its own when the cluster serves them, and logs `Argo CD's Applications aren't served here` when it doesn't. A finished sync shows as a change in the namespace the app deploys to. Argo CD's tracking label or annotation on each resource it manages, which it adds by default, names the app, so a rollout that Argo CD wrote while a sync ran joins that sync. An agent started before Argo CD was installed finds it at its next restart.
 
 Check it: sync an app, and the Changes screen shows `Synced <app> to <commit>` with the rollout it caused in the same change.
+
+Flux works the same way: the agent watches Kustomizations when the cluster serves them, and logs `Flux's Kustomizations aren't served here` when it doesn't. A Kustomization that applies a new revision shows as `Applied <name> at <revision>` in its target namespace, with the rollouts it wrote and the GitHub or GitLab push of that commit in the same change. Flux labels what it applies, so nothing needs setting up.
 
 ## 8. Terraform
 

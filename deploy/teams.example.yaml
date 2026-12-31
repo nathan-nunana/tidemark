@@ -16,6 +16,8 @@ teams:
     aws_accounts: ["111122223333"]
     # GitLab group or project paths. A group covers every project under it.
     gitlab: [payments]
+    # GitHub owners or repositories. An owner covers every repository it has.
+    github: [acme/payments]
 
   - name: search
     groups: [search-eng]
