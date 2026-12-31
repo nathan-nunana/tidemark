@@ -30,12 +30,38 @@ const SIGNATURE_HEADER: &str = "x-hub-signature-256";
 const EVENT_HEADER: &str = "x-github-event";
 const DELIVERY_HEADER: &str = "x-github-delivery";
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+/// GitHub sends webhook bodies of up to 25 MB.
+const MAX_GITHUB_BODY_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
-        .route("/v1/webhooks/github", post(github))
-        .merge(gitlab_routes(state))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(gitlab_routes(state).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
+        .merge(
+            Router::new()
+                .route("/v1/webhooks/github", post(github))
+                .route_layer(middleware::from_fn(require_github_signature))
+                .layer(DefaultBodyLimit::max(MAX_GITHUB_BODY_BYTES)),
+        )
+}
+
+/// Refuses a GitHub request without a well-formed signature before the body
+/// is read, so only a sender that looks like GitHub can make the server
+/// buffer a large one. The handler checks the signature itself.
+async fn require_github_signature(request: Request, next: Next) -> Result<Response, ApiError> {
+    let well_formed = request
+        .headers()
+        .get(SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("sha256="))
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if well_formed {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong X-Hub-Signature-256",
+        ))
+    }
 }
 
 fn gitlab_routes(state: &AppState) -> Router<AppState> {
@@ -388,13 +414,47 @@ mod tests {
             .unwrap();
         let push = stored_by_ref(
             &state.store,
-            &format!(
-                "github:github.com/1296269/push/refs/heads/main/{SHA}/72d3162e-cc78-11e3-81ab-4c9367dc0958"
-            ),
+            &format!("github:github.com/1296269/push/{SHA}/72d3162e-cc78-11e3-81ab-4c9367dc0958"),
         )
         .await;
         let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;
         assert_eq!(push.change_set_id, rollout.change_set_id);
         assert_eq!(push.actor, "ama");
+    }
+
+    #[tokio::test]
+    async fn github_push_to_any_branch_name_is_stored() {
+        let state = github_state().await;
+        let mut push = push_hook();
+        push["ref"] = json!("refs/heads/token=hunter2hunter2");
+        let (status, body) = deliver(&state, github("push", &push, Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["accepted"], 1);
+    }
+
+    #[tokio::test]
+    async fn github_unsigned_body_is_never_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let stream = futures_util::stream::poll_fn(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
+        });
+        let request = Request::post("/v1/webhooks/github")
+            .header("X-GitHub-Event", "push")
+            .header("X-Hub-Signature-256", "sha256=nope")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let (status, _) = deliver(&github_state().await, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "body was read before the signature was checked"
+        );
     }
 }

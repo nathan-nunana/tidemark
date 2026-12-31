@@ -262,7 +262,9 @@ fn pushed(hook: PushHook, now: OffsetDateTime) -> Option<IncomingChange> {
             link: hook.compare,
             raw_ref: hook
                 .repository
-                .raw_ref(&format!("push/{}/{sha}/{}", hook.git_ref, hook.delivery)),
+                // The ref is the pusher's text, so it stays out of the key;
+                // the commit and delivery ID already name the push.
+                .raw_ref(&format!("push/{sha}/{}", hook.delivery)),
             revisions: vec![sha],
             risk: PUSH_RISK,
         },
@@ -484,7 +486,7 @@ pub(crate) mod tests {
         assert_eq!(change.target.resource_type.as_deref(), Some("branch"));
         assert_eq!(
             change.raw_ref,
-            format!("github:github.com/1296269/push/refs/heads/main/{SHA}/delivery-1")
+            format!("github:github.com/1296269/push/{SHA}/delivery-1")
         );
         assert_eq!(change.revisions, [SHA]);
         assert_eq!(change.links.len(), 1);
