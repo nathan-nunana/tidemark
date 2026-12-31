@@ -85,7 +85,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide; the agent refuses plain HTTP off its cluster and follows no redirects | Fixed in the agent: M1. The intake relies on the Ingress |
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN; `aws.` source required by the rule and the server | Fixed: M2 |
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Secrets bound to paths and accounts in the senders file | Fixed: M3, unless the shared secrets are still set; actors within a sender's own part are as claimed |
-| T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | `limit` on changes only | Yes: M4 |
+| T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | 31-day window on every read, row limits on alerts and health, no query for a reader in no team | Fixed: M4 |
 | T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Rows expire after 10 minutes | Yes: M5 |
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | Error logged | Yes: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read | Yes: M7 |
@@ -168,6 +168,8 @@ Fix: For Terraform, verify the CI job's OIDC ID token and take the user and proj
 Verify: A token bound to account X posting `aws_account=Y` expects 403.
 
 ### [MEDIUM] M4: Alert and health reads have no row limit and no window cap
+
+Status: fixed on the `docs/security-review` branch. Every route that takes `since` and `until` refuses a window over 31 days, or one that ends before it starts, with 400 (`changes.rs` `window`). The alert and health queries fetch at most 5,000 alerts or 20,000 reports and one more, and the routes answer 400 asking for a shorter window when that extra row comes back, rather than answer in part (`store.rs`, `api.rs` `at_most`). A reader whose teams cover nothing gets an empty answer without a query. Both verify tests are in place. The health query's per-row lookup of each workload's state before the window remains, bounded by retention and the workload index.
 
 Location: `crates/tidemark-server/src/store.rs:758` (`alerts_between`), `store.rs:784` (`health_history`, a correlated subquery per row), `api/changes.rs:87` (`window`). Routes: `GET /v1/alerts`, `GET /v1/health-spans`.
 
@@ -365,7 +367,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M1 plain-HTTP tokens | Fixed in the agent; TLS in front of the intake is a documented requirement | Maintainers | If the server serves TLS itself |
 | M2 forged CloudTrail events | Fixed | Maintainers | Done |
 | M3 shared GitLab and Terraform secrets | Fixed with the senders file; claimed actors within a sender's own part remain | Maintainers | CI OIDC tokens if teams ask |
-| M4 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M4 unbounded reads | Fixed | Maintainers | Done |
+| M5 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 

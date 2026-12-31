@@ -22,6 +22,9 @@ use crate::{
 };
 
 const DEFAULT_SINCE: &str = "2h";
+/// The longest window a read may ask for, so one request can't make the
+/// server load months of rows.
+const MAX_WINDOW_DAYS: i64 = 31;
 const DEFAULT_LIMIT: u32 = 200;
 const MAX_LIMIT: u32 = 1000;
 
@@ -83,7 +86,7 @@ async fn one(
 }
 
 /// The `since` and `until` query parameters, defaulting to the last two
-/// hours.
+/// hours, at most `MAX_WINDOW_DAYS` apart.
 pub(super) fn window(
     since: Option<&str>,
     until: Option<&str>,
@@ -97,6 +100,14 @@ pub(super) fn window(
         Some(until) => OffsetDateTime::parse(until, &Rfc3339)
             .map_err(|_| ApiError::bad_request("until must be an RFC 3339 time"))?,
     };
+    if until < since {
+        return Err(ApiError::bad_request("until must not be before since"));
+    }
+    if until - since > time::Duration::days(MAX_WINDOW_DAYS) {
+        return Err(ApiError::bad_request(format!(
+            "a window is at most {MAX_WINDOW_DAYS} days; ask for a shorter one"
+        )));
+    }
     Ok((since, until))
 }
 

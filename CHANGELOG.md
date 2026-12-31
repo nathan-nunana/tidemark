@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- One read could ask for years of alerts or health reports and make the server load them all. Every route that takes `since` and `until` now answers 400 for a window over 31 days, and alerts and health spans answer 400 when a window holds more than 5,000 alerts or 20,000 health reports.
 - A custom EventBridge event with CloudTrail's detail-type was stored as a real AWS change, with whatever caller and account it named. The CloudTrail rules in `deploy/terraform/cloudtrail` now match only an `aws.` source, and the server ignores events without one. Apply the module again to update the rules.
 - A changed env value in a Deployment, StatefulSet or DaemonSet was stored in plain text, old and new, because the diff named it only by position. The agent now hashes env values, and container arguments that carry a credential, before comparing, and the diff says only that they changed. The server also masks any env value a diff addresses by position, PEM private keys, Stripe keys and settings whose names end in `_KEY`. Changes already stored keep what they hold; delete them or let retention expire them.
 - Long health reasons no longer make nodes on the Replay map overlap.

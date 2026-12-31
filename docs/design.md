@@ -302,6 +302,7 @@ Tidemark sees who changed what across prod, so it must be safer to run than to s
   - Sign-in is OIDC with PKCE. Sessions last 12 hours, and only a hash of each session token is stored. Without OIDC settings the server serves loopback only.
   - A teams file maps OIDC groups to clusters (whole, or some namespaces), AWS accounts and GitLab paths. A user sees a change when one of their teams covers it. Someone in no team sees nothing, and admin groups see everything. A team limited to namespaces doesn’t see cluster-wide objects such as Nodes.
   - Every signed-in API request is recorded with who, what and the answer, and admins can read that log.
+- **Reads are bounded.** A read's window is at most 31 days, changes are listed at most 1,000 at a time, and a window holding more than 5,000 alerts or 20,000 health reports is refused rather than loaded, so one request can't exhaust the server.
 - **Data stays in your infrastructure.** Usage telemetry is off by default.
 
 ## Landscape and differentiation

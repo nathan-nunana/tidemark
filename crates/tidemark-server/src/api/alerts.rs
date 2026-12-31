@@ -270,10 +270,11 @@ async fn list(
         OffsetDateTime::now_utc(),
     )?;
     let scope = reader.scope();
-    let alerts = state
-        .store
-        .alerts_between(since, until)
-        .await?
+    if !scope.sees_anything() {
+        return Ok(Json(AlertList { alerts: Vec::new() }));
+    }
+    let stored = state.store.alerts_between(since, until).await?;
+    let alerts = super::at_most(stored, crate::store::MAX_ALERTS, "alerts")?
         .into_iter()
         .filter(|stored| visible(scope, &stored.alert))
         .map(listed)
@@ -402,6 +403,31 @@ mod tests {
         let (status, body) = send(state, request.body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["alerts"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_window_longer_than_a_month_is_refused() {
+        for (query, error) in [
+            (
+                "since=100000d",
+                "a window is at most 31 days; ask for a shorter one",
+            ),
+            (
+                "since=32d",
+                "a window is at most 31 days; ask for a shorter one",
+            ),
+            (
+                "since=2026-12-31T00:00:00Z&until=2026-12-30T00:00:00Z",
+                "until must not be before since",
+            ),
+        ] {
+            let request = get(&format!("/v1/alerts?{query}"), None);
+            let (status, body) = send(state().await, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body["error"], error, "{query}");
+        }
+        let (status, _) = send(state().await, get("/v1/alerts?since=31d", None)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

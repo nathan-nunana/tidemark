@@ -221,13 +221,15 @@ async fn spans(
     let now = OffsetDateTime::now_utc();
     let (since, until) = window(params.since.as_deref(), params.until.as_deref(), now)?;
     let scope = reader.scope();
-    let history: Vec<HealthReport> = state
-        .store
-        .health_history(since, until)
-        .await?
-        .into_iter()
-        .filter(|report| scope.sees_namespace(&report.cluster, &report.namespace))
-        .collect();
+    if !scope.sees_anything() {
+        return Ok(Json(list(&[], since)));
+    }
+    let history = state.store.health_history(since, until).await?;
+    let history: Vec<HealthReport> =
+        super::at_most(history, crate::store::MAX_HEALTH_REPORTS, "health reports")?
+            .into_iter()
+            .filter(|report| scope.sees_namespace(&report.cluster, &report.namespace))
+            .collect();
     Ok(Json(list(&history, since)))
 }
 

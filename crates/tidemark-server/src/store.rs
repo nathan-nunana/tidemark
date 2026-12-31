@@ -192,6 +192,12 @@ pub struct Notification {
 }
 
 /// A fixed query for alerts: the columns [`stored_alert`] reads, then `$rest`.
+/// The most alerts one read returns. A read fetches one more, so its caller
+/// can tell the window held more and ask for a shorter one.
+pub const MAX_ALERTS: usize = 5_000;
+/// The most health reports one read returns, the same way.
+pub const MAX_HEALTH_REPORTS: usize = 20_000;
+
 macro_rules! select_alerts {
     ($rest:literal) => {
         concat!(
@@ -754,17 +760,20 @@ impl Store {
         Ok(())
     }
 
-    /// Alerts firing at any time from `since` to `until`, oldest first.
+    /// Alerts firing at any time from `since` to `until`, oldest first, at
+    /// most `MAX_ALERTS` and one more.
     pub async fn alerts_between(
         &self,
         since: OffsetDateTime,
         until: OffsetDateTime,
     ) -> anyhow::Result<Vec<StoredAlert>> {
         let rows = sqlx::query(select_alerts!(
-            "WHERE started_at <= $1 AND (ended_at IS NULL OR ended_at >= $2) ORDER BY started_at, id"
+            "WHERE started_at <= $1 AND (ended_at IS NULL OR ended_at >= $2) \
+             ORDER BY started_at, id LIMIT $3"
         ))
         .bind(unix_millis(until))
         .bind(unix_millis(since))
+        .bind(row_limit(MAX_ALERTS))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(stored_alert).collect()
@@ -780,7 +789,7 @@ impl Store {
 
     /// Health reports from `since` to `until`, plus each workload's last
     /// report before `since`, which says how it was when the window opened.
-    /// Ordered by workload, then time.
+    /// Ordered by workload, then time, at most `MAX_HEALTH_REPORTS` and one more.
     pub async fn health_history(
         &self,
         since: OffsetDateTime,
@@ -796,10 +805,11 @@ impl Store {
                   AND before.workload_kind = health.workload_kind \
                   AND before.workload = health.workload AND before.at < $1 \
                   ORDER BY before.at DESC, before.id DESC LIMIT 1) \
-                 ORDER BY cluster, namespace, workload_kind, workload, at, id",
+                 ORDER BY cluster, namespace, workload_kind, workload, at, id LIMIT $3",
         )
         .bind(unix_millis(since))
         .bind(unix_millis(until))
+        .bind(row_limit(MAX_HEALTH_REPORTS))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -1535,6 +1545,11 @@ fn push_grants(sql: &mut Sql, grants: &Grants) {
     sql.push(")");
 }
 
+/// `max` and one more, as a bind value for `LIMIT`.
+fn row_limit(max: usize) -> i64 {
+    i64::try_from(max).map_or(i64::MAX, |max| max + 1)
+}
+
 fn wire_name<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(name)) => name,
@@ -1696,6 +1711,43 @@ pub(crate) mod tests {
     /// A store of its own for one test: in-memory SQLite, or a new schema
     /// on the Postgres server that `TIDEMARK_TEST_POSTGRES_URL` names, so
     /// `just test-postgres` runs every test on Postgres too.
+    #[tokio::test]
+    async fn alert_and_health_reads_stop_one_past_their_limit() {
+        let store = memory_store().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $1) \
+             INSERT INTO alerts (source, fingerprint, name, summary, started_at) \
+             SELECT 'test', 'f' || i, 'A', '', 1798588800000 FROM n",
+        )
+        .bind(i64::try_from(MAX_ALERTS + 5).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $1) \
+             INSERT INTO health (cluster, namespace, workload_kind, workload, service, status, \
+             text, at) SELECT 'c', 'ns', 'Deployment', 'w' || i, 'w', 'failing', '', \
+             1798588800000 FROM n",
+        )
+        .bind(i64::try_from(MAX_HEALTH_REPORTS + 5).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let (since, until) = (
+            datetime!(2026-12-30 00:00 UTC),
+            datetime!(2026-12-31 00:00 UTC),
+        );
+        let alerts = store.alerts_between(since, until).await.unwrap();
+        assert_eq!(alerts.len(), MAX_ALERTS + 1);
+        let health = store.health_history(since, until).await.unwrap();
+        assert_eq!(health.len(), MAX_HEALTH_REPORTS + 1);
+        let refused = crate::api::at_most(alerts, MAX_ALERTS, "alerts").unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("more than 5000 alerts"),
+            "{refused:?}"
+        );
+    }
+
     pub(crate) async fn memory_store() -> Store {
         let Ok(url) = std::env::var("TIDEMARK_TEST_POSTGRES_URL") else {
             return Store::connect("sqlite::memory:").await.unwrap();
