@@ -245,41 +245,56 @@ describe('Changes screen', () => {
 
   function openChanges() {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: 'Changes' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Changes/ }));
   }
+
+  const rowsOf = () =>
+    within(screen.getByRole('table', { name: 'Changes' }))
+      .getAllByRole('button')
+      .map((r) => r.closest('tr')?.textContent ?? '');
 
   it('lists change sets newest first and marks changes outside CI', async () => {
     stubRoutes(Response.json({ changes: demo }));
     openChanges();
-    expect(await screen.findByRole('heading', { name: '3 events, 2 changes' })).toBeInTheDocument();
-    const rows = screen.getAllByRole('button', { expanded: false });
-    expect(rows.map((r) => r.textContent)).toEqual([
+    expect(
+      await screen.findByRole('heading', { name: '3 events in 2 changes, last 2 hours' }),
+    ).toBeInTheDocument();
+    const rows = rowsOf();
+    expect(rows).toEqual([
       expect.stringContaining('Database port closed'),
       expect.stringContaining('payments 1.43 merged'),
     ]);
-    expect(rows[0]).toHaveTextContent('Made outside CI');
-    expect(rows[1]).not.toHaveTextContent('Made outside CI');
+    expect(rows[0]).toContain('Made outside CI');
+    expect(rows[0]).toContain('Arrived 6 min late');
+    expect(rows[1]).not.toContain('Made outside CI');
+    expect(rows[1]).toContain('GitLab, Kubernetes');
   });
 
-  it('filters by source', async () => {
+  it('filters by source and by search', async () => {
     stubRoutes(Response.json({ changes: demo }));
     openChanges();
     fireEvent.click(await screen.findByRole('button', { name: 'AWS 1' }));
-    expect(screen.getAllByRole('button', { expanded: false })).toHaveLength(1);
-    expect(screen.queryByText('payments 1.43 merged')).not.toBeInTheDocument();
+    expect(rowsOf()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'All 2' }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search changes' }), {
+      target: { value: 'payments' },
+    });
+    expect(rowsOf()).toEqual([expect.stringContaining('payments 1.43 merged')]);
   });
 
-  it('expands a change set to its events and labels late ones', async () => {
+  it('shows the picked change in a drawer: who, why and its events', async () => {
     stubRoutes(Response.json({ changes: demo }));
     openChanges();
-    fireEvent.click(await screen.findByRole('button', { name: /Database port closed/ }));
-    expect(screen.getByText(/Received at/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /payments 1.43 merged/ }));
-    expect(screen.getByText('Rollout finished')).toBeInTheDocument();
-    expect(screen.queryByText(/Received at/)).not.toBeInTheDocument();
+    const drawer = await screen.findByRole('complementary', { name: 'Change detail' });
+    expect(drawer).toHaveTextContent('Database port closed');
+    expect(drawer).toHaveTextContent('AWS delivered this 6 minutes after it happened');
+    fireEvent.click(screen.getByRole('button', { name: 'payments 1.43 merged' }));
+    expect(drawer).toHaveTextContent('Rollout finished, Kubernetes');
+    expect(drawer).toHaveTextContent('One change: these events share 9f2c4e1.');
+    expect(drawer).toHaveTextContent('Revision9f2c4e1');
   });
 
-  it('labels changes found late and says when the agent was offline', async () => {
+  it('labels changes found late and puts the gap in the list where it was', async () => {
     const late = change({
       id: 'late',
       summary: 'Deployment shop/cart: changed while the agent was offline',
@@ -289,15 +304,14 @@ describe('Changes screen', () => {
     const gap = { cluster: 'kind', from: '2026-12-30T02:01:00Z', to: '2026-12-30T02:08:00Z' };
     stubRoutes(Response.json({ changes: [late] }), [gap]);
     openChanges();
-    expect(
-      await screen.findByText(
-        `The agent for kind was offline from ${formatClock(gap.from)} to ${formatClock(gap.to)}. Changes made then may be missing or found late.`,
-      ),
-    ).toBeInTheDocument();
-    const row = screen.getByRole('button', { name: /changed while the agent was offline/ });
-    expect(row).toHaveTextContent('Found late');
-    fireEvent.click(row);
-    expect(screen.getByText(/Found later: the agent wasn.t watching then/)).toBeInTheDocument();
+    const said = `The agent for kind was offline from ${formatClock(gap.from)} to ${formatClock(gap.to)}.`;
+    expect(await screen.findByRole('status')).toHaveTextContent(said);
+    const table = screen.getByRole('table', { name: 'Changes' });
+    expect(table).toHaveTextContent(`${said} Changes made then may be missing.`);
+    expect(rowsOf()[0]).toContain('Found late');
+    expect(screen.getByRole('complementary', { name: 'Change detail' })).toHaveTextContent(
+      "Found late: the agent wasn't watching then",
+    );
   });
 
   it('shows gaps even when there are no changes', async () => {

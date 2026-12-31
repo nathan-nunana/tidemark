@@ -34,7 +34,16 @@ export const changeSchema = z.object({
   kind: z.string(),
   action: z.string(),
   actor: z.string(),
-  target: z.object({ name: z.string().optional(), namespace: z.string().optional() }).optional(),
+  target: z
+    .object({
+      name: z.string().optional(),
+      namespace: z.string().optional(),
+      cluster: z.string().optional(),
+      resource_type: z.string().optional(),
+      aws_account: z.string().optional(),
+      region: z.string().optional(),
+    })
+    .optional(),
   service: z.string().optional(),
   summary: z.string(),
   diff: z.unknown().optional(),
@@ -165,12 +174,18 @@ export class HttpError extends Error {
   }
 }
 
-export async function fetchChanges(signal?: AbortSignal): Promise<ChangesState> {
+/** How far back the Changes screen looks. */
+export type Since = '2h' | '24h';
+
+export async function fetchChanges(
+  signal?: AbortSignal,
+  since: Since = '2h',
+): Promise<ChangesState> {
   const init = signal ? { signal } : {};
   try {
     const [response, gaps] = await Promise.all([
-      fetch('/v1/changes?since=2h&limit=1000', init),
-      fetchGaps('since=2h', init),
+      fetch(`/v1/changes?since=${since}&limit=1000`, init),
+      fetchGaps(`since=${since}`, init),
     ]);
     if (!response.ok) throw new HttpError(response.status);
     const { changes } = changeListSchema.parse(await response.json());
@@ -184,20 +199,90 @@ export async function fetchChanges(signal?: AbortSignal): Promise<ChangesState> 
   }
 }
 
-export function useChanges(): ChangesState {
-  const [changes, setChanges] = useState<ChangesState>({ state: 'loading' });
+export function useChanges(since: Since = '2h'): ChangesState {
+  const [changes, setChanges] = useState<{ since: Since; result: ChangesState }>();
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchChanges(controller.signal).then((result) => {
-      if (!controller.signal.aborted) setChanges(result);
+    void fetchChanges(controller.signal, since).then((result) => {
+      if (!controller.signal.aborted) setChanges({ since, result });
     });
     return () => {
       controller.abort();
     };
-  }, []);
+  }, [since]);
 
-  return changes;
+  return changes?.since === since ? changes.result : { state: 'loading' };
+}
+
+/** Where a change happened: its namespace and cluster, or its AWS account and region. */
+export function placeOf(change: Change): string {
+  const t = change.target;
+  if (!t) return '';
+  if (t.aws_account !== undefined)
+    return t.region === undefined ? t.aws_account : `${t.aws_account}, ${t.region}`;
+  if (t.namespace !== undefined && t.cluster !== undefined) return `${t.namespace} on ${t.cluster}`;
+  return t.cluster ?? t.namespace ?? '';
+}
+
+/** A label on a change set, with the tone it is drawn in. */
+export interface Tag {
+  text: string;
+  tone: 'plain' | 'late' | 'failing';
+}
+
+/** What is worth flagging about a change set, in words. */
+export function tagsOf(set: ChangeSet): Tag[] {
+  const tags: Tag[] = [];
+  if (set.events.some((e) => /fail/i.test(e.action) || /\bfailed\b/i.test(e.summary)))
+    tags.push({ text: 'Failed', tone: 'failing' });
+  if (set.outsideCi) tags.push({ text: 'Made outside CI', tone: 'plain' });
+  if (set.foundLate) tags.push({ text: 'Found late', tone: 'late' });
+  else {
+    const late = Math.max(
+      0,
+      ...set.events.filter(isLate).map((e) => time(e.observed_at) - time(e.occurred_at)),
+    );
+    if (late > 0)
+      tags.push({ text: `Arrived ${String(Math.round(late / 60000))} min late`, tone: 'late' });
+  }
+  if (set.events.some((e) => e.summary.includes('[redacted]')))
+    tags.push({ text: 'Masked', tone: 'plain' });
+  return tags;
+}
+
+/** One path a change touched: its old value, its new one, or that it changed. */
+export interface DiffRow {
+  path: string;
+  old?: string;
+  new?: string;
+}
+
+const shown = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value));
+
+/**
+ * JSON Patch as rows of path, old and new. A `test` op carries the old value
+ * of the op on its path that follows. A value the source keeps back, as Helm
+ * values are, leaves both out, which reads as "changed".
+ */
+export function diffRows(diff: unknown): DiffRow[] {
+  const ops = z
+    .array(z.object({ op: z.string(), path: z.string(), value: z.unknown().optional() }))
+    .safeParse(diff);
+  if (!ops.success) return [];
+  const rows: DiffRow[] = [];
+  const old = new Map<string, string>();
+  for (const { op, path, value } of ops.data) {
+    if (op === 'test') {
+      if (value !== undefined) old.set(path, shown(value));
+      continue;
+    }
+    const before = old.get(path);
+    const row: DiffRow = { path, ...(before === undefined ? {} : { old: before }) };
+    if (op === 'remove') rows.push({ ...row, new: 'removed' });
+    else rows.push({ ...row, ...(value === undefined ? {} : { new: shown(value) }) });
+  }
+  return rows;
 }
 
 /**

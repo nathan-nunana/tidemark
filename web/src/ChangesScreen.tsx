@@ -3,23 +3,33 @@ import {
   type Change,
   type ChangeSet,
   type Gap,
+  type Since,
   type Source,
+  type Tag,
   describeGap,
+  diffRows,
   formatClock,
   groupChangeSets,
   isLate,
+  placeOf,
   sourceLabels,
   sources,
+  tagsOf,
   useChanges,
 } from './changes.ts';
 import type { ReplayStart } from './ReplayScreen.tsx';
+import { type SourceRow, useSources } from './sources.ts';
 
 type Filter = 'all' | Source;
 
 const plural = (n: number, one: string, many: string) => `${String(n)} ${n === 1 ? one : many}`;
 
+const SINCE_WORDS: Record<Since, string> = { '2h': 'last 2 hours', '24h': 'last 24 hours' };
+
 export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => void }) {
-  const changes = useChanges();
+  const [since, setSince] = useState<Since>('2h');
+  const changes = useChanges(since);
+  const known = useSources();
 
   switch (changes.state) {
     case 'loading':
@@ -36,12 +46,19 @@ export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => 
       return changes.changes.length === 0 ? (
         <Message>
           <div className="text-center">
-            <p className="m-0">No changes in the last 2 hours.</p>
+            <p className="m-0">No changes in the {SINCE_WORDS[since]}.</p>
             <Gaps gaps={changes.gaps} />
           </div>
         </Message>
       ) : (
-        <ChangeList changes={changes.changes} gaps={changes.gaps} onReplay={onReplay} />
+        <ChangeList
+          changes={changes.changes}
+          gaps={changes.gaps}
+          since={since}
+          onSince={setSince}
+          sourceRows={known.state === 'loaded' ? known.sources : []}
+          onReplay={onReplay}
+        />
       );
   }
 }
@@ -53,151 +70,392 @@ function Message({ children }: { children: ReactNode }) {
 /** Times an agent was offline, when changes may be missing. */
 function Gaps({ gaps }: { gaps: Gap[] }) {
   return gaps.map((gap) => (
-    <p key={gap.cluster + gap.from} className="text-t2 mt-1 mb-0">
-      {describeGap(gap)} Changes made then may be missing or found late.
+    <p
+      key={gap.cluster + gap.from}
+      role="status"
+      className="bg-affected-bg text-t1 border-affected/40 mt-3 mb-0 rounded-xl border px-4 py-2.5"
+    >
+      <strong className="font-semibold">{describeGap(gap)}</strong> Changes made then may be
+      missing, or found late when it came back.
     </p>
   ));
 }
 
+/** Every text a search can match: summaries, resources and actors. */
+const haystack = (set: ChangeSet) =>
+  set.events
+    .flatMap((e) => [e.summary, e.actor, e.target?.name ?? '', e.service ?? ''])
+    .join('\n')
+    .toLowerCase();
+
+const clusterOf = (set: ChangeSet) =>
+  set.events.flatMap((e) => (e.target?.cluster === undefined ? [] : [e.target.cluster]));
+
 function ChangeList({
   changes,
   gaps,
+  since,
+  onSince,
+  sourceRows,
   onReplay,
 }: {
   changes: Change[];
   gaps: Gap[];
+  since: Since;
+  onSince: (since: Since) => void;
+  sourceRows: SourceRow[];
   onReplay: (start: ReplayStart) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const [open, setOpen] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [cluster, setCluster] = useState('');
   const sets = groupChangeSets(changes);
-  const present = sources.filter((s) => sets.some((set) => set.sources.includes(s)));
-  const shown = filter === 'all' ? sets : sets.filter((set) => set.sources.includes(filter));
+  const clusters = [...new Set(sets.flatMap(clusterOf))].sort();
+  const words = query.trim().toLowerCase();
+  const matching = sets.filter(
+    (set) =>
+      (words === '' || haystack(set).includes(words)) &&
+      (cluster === '' || clusterOf(set).includes(cluster)),
+  );
+  const present = sources.filter((s) => matching.some((set) => set.sources.includes(s)));
+  const shown =
+    filter === 'all' ? matching : matching.filter((set) => set.sources.includes(filter));
   const filters: { id: Filter; label: string; count: number }[] = [
-    { id: 'all', label: 'All', count: sets.length },
+    { id: 'all', label: 'All', count: matching.length },
     ...present.map((s) => ({
       id: s,
       label: sourceLabels[s],
-      count: sets.filter((set) => set.sources.includes(s)).length,
+      count: matching.filter((set) => set.sources.includes(s)).length,
     })),
   ];
+  const [pickedId, setPicked] = useState<string>();
+  const picked = shown.find((set) => set.id === pickedId) ?? shown[0];
+
+  // A gap sits in the list where it began, between the changes either side.
+  type Row = { set: ChangeSet } | { gap: Gap };
+  const rows = [...shown.map((set): Row => ({ set })), ...gaps.map((gap): Row => ({ gap }))].sort(
+    (a, b) => at(b) - at(a),
+  );
 
   return (
-    <div className="max-w-[1080px] px-6 pt-6 pb-10">
-      <h2 className="text-heading m-0 font-semibold">
-        {plural(changes.length, 'event', 'events')}, {plural(sets.length, 'change', 'changes')}
-      </h2>
-      <p className="text-t2 mt-1 mb-0 max-w-[64ch]">
-        Events that share a commit, image or pipeline are shown as one change.
-      </p>
-      <Gaps gaps={gaps} />
-      <div className="mb-4" />
+    <div className="grid h-full min-h-0 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_400px]">
+      <div className="min-h-0 overflow-auto px-6 pt-6 pb-10">
+        <h2 className="text-heading m-0 font-semibold">
+          {plural(changes.length, 'event', 'events')} in {plural(sets.length, 'change', 'changes')},{' '}
+          {SINCE_WORDS[since]}
+        </h2>
+        <p className="text-t2 mt-1 mb-0 max-w-[64ch]">
+          Events that share a commit, image or pipeline show as one change.
+        </p>
 
-      <div role="group" aria-label="Filter by source" className="mb-3.5 flex flex-wrap gap-2">
-        {filters.map((f) => (
-          <button
-            key={f.id}
-            type="button"
-            aria-pressed={filter === f.id}
-            onClick={() => {
-              setFilter(f.id);
+        <div className="mt-4 flex flex-wrap gap-2">
+          <input
+            type="search"
+            aria-label="Search changes"
+            placeholder="Search summary, resource or actor"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
             }}
-            className="hover:bg-hover aria-pressed:bg-tint aria-pressed:text-accent text-t2 min-h-[30px] rounded-full px-4 font-medium"
-          >
-            {f.label} <span className="ml-1 opacity-75">{f.count}</span>
-          </button>
-        ))}
-      </div>
-
-      <ul className="bg-surface m-0 list-none overflow-hidden rounded-2xl p-0">
-        {shown.map((set) => (
-          <ChangeSetRow
-            key={set.id}
-            set={set}
-            open={open === set.id}
-            onToggle={() => {
-              setOpen(open === set.id ? null : set.id);
-            }}
-            onReplay={onReplay}
+            className="bg-panel border-line placeholder:text-t3 min-h-8 min-w-0 flex-[1_1_260px] rounded-lg border px-3"
           />
-        ))}
-      </ul>
+          {clusters.length > 0 && (
+            <select
+              aria-label="Cluster"
+              value={cluster}
+              onChange={(e) => {
+                setCluster(e.target.value);
+              }}
+              className="bg-panel border-line min-h-8 rounded-lg border px-2"
+            >
+              <option value="">All clusters</option>
+              {clusters.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          )}
+          <select
+            aria-label="Time"
+            value={since}
+            onChange={(e) => {
+              onSince(e.target.value === '24h' ? '24h' : '2h');
+            }}
+            className="bg-panel border-line min-h-8 rounded-lg border px-2"
+          >
+            <option value="2h">Last 2 hours</option>
+            <option value="24h">Last 24 hours</option>
+          </select>
+        </div>
+
+        <div role="group" aria-label="Filter by source" className="mt-3 flex flex-wrap gap-2">
+          {filters.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={filter === f.id}
+              onClick={() => {
+                setFilter(f.id);
+              }}
+              className="hover:bg-hover aria-pressed:bg-tint aria-pressed:text-accent text-t2 min-h-[30px] rounded-full px-4 font-medium"
+            >
+              {f.label} <span className="ml-1 opacity-75">{f.count}</span>
+            </button>
+          ))}
+        </div>
+
+        <Gaps gaps={gaps} />
+
+        <table
+          aria-label="Changes"
+          className="bg-surface mt-4 w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
+        >
+          <thead className="text-t3">
+            <tr>
+              <th scope="col" className="w-16 px-4 py-3 font-medium">
+                Time
+              </th>
+              <th scope="col" className="px-4 py-3 font-medium">
+                Change
+              </th>
+              <th scope="col" className="w-[30%] px-4 py-3 font-medium">
+                Source and place
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) =>
+              'gap' in row ? (
+                <tr key={`gap-${row.gap.cluster}-${row.gap.from}`}>
+                  <td
+                    colSpan={3}
+                    className="border-line bg-affected-bg/60 text-t2 border-t px-4 py-2"
+                  >
+                    {describeGap(row.gap)} Changes made then may be missing.
+                  </td>
+                </tr>
+              ) : (
+                <ChangeRow
+                  key={row.set.id}
+                  set={row.set}
+                  picked={row.set === picked}
+                  onPick={() => {
+                    setPicked(row.set.id);
+                  }}
+                />
+              ),
+            )}
+          </tbody>
+        </table>
+        {shown.length === 0 && (
+          <p className="text-t3 mt-4">No changes match. Clear the search or pick another source.</p>
+        )}
+      </div>
+      {picked && <Drawer set={picked} sourceRows={sourceRows} onReplay={onReplay} />}
     </div>
   );
 }
 
-function ChangeSetRow({
+const at = (row: { set: ChangeSet } | { gap: Gap }) =>
+  Date.parse('gap' in row ? row.gap.from : row.set.startedAt);
+
+const TAG_TONE: Record<Tag['tone'], string> = {
+  plain: 'border-line text-t2 border',
+  late: 'bg-affected-bg text-t1',
+  failing: 'bg-failing-bg text-failing font-semibold',
+};
+
+function Tags({ tags }: { tags: Tag[] }) {
+  return tags.map((tag) => (
+    <span
+      key={tag.text}
+      className={`text-secondary mr-1.5 inline-block rounded-full px-2 leading-5 ${TAG_TONE[tag.tone]}`}
+    >
+      {tag.text}
+    </span>
+  ));
+}
+
+function ChangeRow({
   set,
-  open,
-  onToggle,
+  picked,
+  onPick,
+}: {
+  set: ChangeSet;
+  picked: boolean;
+  onPick: () => void;
+}) {
+  const first = set.events[0];
+  const place = first ? placeOf(first) : '';
+  const tags = tagsOf(set);
+  return (
+    <tr
+      aria-selected={picked}
+      className="hover:bg-hover aria-selected:bg-tint cursor-pointer align-top"
+      onClick={onPick}
+    >
+      <td className="border-line text-t3 border-t px-4 py-3 tabular-nums">
+        {formatClock(set.startedAt)}
+      </td>
+      <td className="border-line border-t px-4 py-3">
+        {/* The title is the row's control, so keyboards and readers reach it. */}
+        <button
+          type="button"
+          aria-pressed={picked}
+          onClick={(e) => {
+            e.stopPropagation();
+            onPick();
+          }}
+          className="mr-2 text-left font-semibold"
+        >
+          {set.title}
+        </button>
+        {tags.length > 0 && (
+          <span className="mt-1 inline-block">
+            <Tags tags={tags} />
+          </span>
+        )}
+        <span className="text-t3 block break-all">{set.actor}</span>
+      </td>
+      <td className="border-line border-t px-4 py-3">
+        {set.sources.map((s) => sourceLabels[s]).join(', ')}
+        {place !== '' && <span className="text-t3 block">{place}</span>}
+        {set.events.length > 1 && (
+          <span className="text-t3 block">{plural(set.events.length, 'event', 'events')}</span>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+/** How a source knows who made a change, from the Sources list. */
+function whoSays(change: Change, rows: SourceRow[]): string | undefined {
+  const mine = rows.filter((r) => r.source === change.source);
+  const name = change.target?.cluster ?? change.target?.aws_account;
+  return (mine.find((r) => r.name !== undefined && r.name === name) ?? mine[0])?.how;
+}
+
+/** Why a change looks the way it does, when something about it needs saying. */
+function explain(set: ChangeSet): string | undefined {
+  const found = set.events.find((e) => e.found_late === true);
+  if (found)
+    return `Found late: the agent wasn't watching then, so ${formatClock(found.occurred_at)} is when the change was found, not when it was made.`;
+  const late = set.events.find(isLate);
+  if (late) {
+    const min = Math.round((Date.parse(late.observed_at) - Date.parse(late.occurred_at)) / 60000);
+    return `${sourceLabels[late.source]} delivered this ${plural(min, 'minute', 'minutes')} after it happened. Ranking uses when it happened.`;
+  }
+  if (set.events.some((e) => e.summary.includes('[redacted]')))
+    return 'A credential in it was masked as [redacted] before anything was stored.';
+  if (set.events.length > 1) {
+    const shared = set.events.flatMap((e) => e.revisions ?? [])[0];
+    return shared
+      ? `One change: these events share ${shared}.`
+      : 'One change: these events share a commit, image or pipeline.';
+  }
+  return undefined;
+}
+
+function Drawer({
+  set,
+  sourceRows,
   onReplay,
 }: {
   set: ChangeSet;
-  open: boolean;
-  onToggle: () => void;
+  sourceRows: SourceRow[];
   onReplay: (start: ReplayStart) => void;
 }) {
+  const first = set.events[0];
+  if (!first) return null;
+  const how = whoSays(first, sourceRows);
+  const place = placeOf(first);
+  const revision = set.events.flatMap((e) => e.revisions ?? [])[0];
+  const diff = set.events.flatMap((e) => diffRows(e.diff));
+  const why = explain(set);
   return (
-    <li className="border-line border-b last:border-b-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="hover:bg-hover flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 px-[18px] py-3 text-left"
-      >
-        <span className="text-t3 tabular-nums">{formatClock(set.startedAt)}</span>
-        <span className="min-w-0 flex-[1_1_240px]">
-          <span className="block font-semibold">{set.title}</span>
-          <span className="text-t3 block break-all">{set.actor}</span>
+    <aside
+      aria-label="Change detail"
+      className="bg-side border-line flex min-h-0 flex-col gap-4 overflow-auto border-l px-5 py-5 max-lg:border-t max-lg:border-l-0"
+    >
+      <div>
+        <span className="text-t3">
+          {formatClock(set.startedAt)}, {set.sources.map((s) => sourceLabels[s]).join(', ')}
         </span>
-        {set.foundLate && <span className="text-secondary text-t3">Found late</span>}
-        {set.outsideCi && (
-          <span className="text-secondary text-t2 border-line rounded-full border px-2 leading-5">
-            Made outside CI
-          </span>
+        <h3 className="text-title m-0 mt-0.5 font-semibold break-words">{set.title}</h3>
+        <div className="mt-1.5">
+          <Tags tags={tagsOf(set)} />
+        </div>
+      </div>
+      <dl className="m-0 grid grid-cols-[88px_minmax(0,1fr)] gap-x-3 gap-y-1.5">
+        <dt className="text-t3">Who</dt>
+        <dd className="m-0 break-words">
+          <b className="font-semibold">{set.actor}</b>
+          {set.actor === 'unknown' ? (
+            <span className="text-t3 block">
+              The source doesn&apos;t say who made it, so Tidemark doesn&apos;t guess.
+            </span>
+          ) : (
+            how && <span className="text-t3 block">{how}</span>
+          )}
+        </dd>
+        {place !== '' && (
+          <>
+            <dt className="text-t3">Where</dt>
+            <dd className="m-0 break-words">{place}</dd>
+          </>
         )}
-        <span className="text-t2 flex-[0_0_72px] text-right">
-          {plural(set.events.length, 'event', 'events')}
-        </span>
-      </button>
-      {open && (
-        <ul className="m-0 flex list-none flex-col gap-1.5 px-[18px] pt-1 pb-4">
-          {set.events.map((e) => (
-            <li
-              key={e.id}
-              className="bg-well flex flex-wrap gap-x-4 gap-y-0.5 rounded-lg px-3.5 py-2.5"
-            >
-              <span className="text-t3 tabular-nums">{formatClock(e.occurred_at)}</span>
-              <span className="flex-[0_0_86px] font-semibold">{sourceLabels[e.source]}</span>
-              <span className="text-t2 flex-[1_1_260px]">
-                {e.summary}
-                {e.found_late === true ? (
-                  <span className="text-t3">
-                    {' '}
-                    Found later: the agent wasn&apos;t watching then.
-                  </span>
+        {revision !== undefined && (
+          <>
+            <dt className="text-t3">Revision</dt>
+            <dd className="m-0 font-mono text-xs break-all">{revision}</dd>
+          </>
+        )}
+      </dl>
+      {diff.length > 0 && (
+        <section aria-label="What changed">
+          <h4 className="m-0 mb-1.5 font-semibold">What changed</h4>
+          <div className="border-line bg-well overflow-hidden rounded-xl border font-mono text-xs">
+            {diff.map((row, i) => (
+              <div
+                key={`${row.path}-${String(i)}`}
+                className="border-line grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 border-t px-3 py-2 first:border-t-0"
+              >
+                <span className="text-t1 col-span-2 break-all">{row.path}</span>
+                <span className="text-t3 break-all line-through">{row.old ?? ''}</span>
+                {row.new === undefined ? (
+                  <span className="text-t3 font-sans italic">changed</span>
                 ) : (
-                  isLate(e) && (
-                    <span className="text-t3"> Received at {formatClock(e.observed_at)}.</span>
-                  )
+                  <span className="text-accent break-all">{row.new}</span>
                 )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {why !== undefined && <p className="text-t2 m-0">{why}</p>}
+      <section aria-label="Events">
+        <h4 className="m-0 mb-1.5 font-semibold">{plural(set.events.length, 'event', 'events')}</h4>
+        <ul className="m-0 grid list-none gap-1.5 p-0">
+          {set.events.map((e) => (
+            <li key={e.id} className="flex gap-3">
+              <time className="text-t3 tabular-nums">{formatClock(e.occurred_at)}</time>
+              <span className="text-t2 min-w-0 break-words">
+                {e.summary}, {sourceLabels[e.source]}
               </span>
             </li>
           ))}
-          <li>
-            <button
-              type="button"
-              onClick={() => {
-                const first = set.events[0];
-                onReplay(first ? { at: set.startedAt, change: first } : { at: set.startedAt });
-              }}
-              className="bg-accent text-on-accent mt-1.5 min-h-[30px] rounded-full px-3.5 font-semibold"
-            >
-              Replay from here
-            </button>
-          </li>
         </ul>
-      )}
-    </li>
+      </section>
+      <button
+        type="button"
+        onClick={() => {
+          onReplay({ at: set.startedAt, change: first });
+        }}
+        className="bg-accent text-on-accent min-h-8 self-start rounded-full px-3.5 font-semibold"
+      >
+        Replay from here
+      </button>
+    </aside>
   );
 }
