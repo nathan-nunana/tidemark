@@ -39,7 +39,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(alerts::routes(state))
         .merge(workloads::routes(state))
         .merge(terraform::routes(state))
-        .merge(demo::routes())
+        .merge(demo::routes(state))
 }
 
 /// What agents, CI and webhooks send to the intake listener, each checked

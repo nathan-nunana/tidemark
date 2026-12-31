@@ -5,10 +5,15 @@ use axum::{Json, Router, extract::State, http::StatusCode, middleware, routing::
 use super::ApiError;
 use crate::{app::AppState, demo::Replay};
 
-pub fn routes() -> Router<AppState> {
+/// The replay is sample data, but it is read like every other read, so it
+/// stays private if `--demo` and sign-in are ever allowed together.
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/demo/replay", get(replay))
-        .route_layer(middleware::from_fn(super::loopback_host_only))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_reader,
+        ))
 }
 
 async fn replay(State(state): State<AppState>) -> Result<Json<Replay>, ApiError> {
@@ -40,6 +45,26 @@ mod tests {
         let (status, body) = send(state, get()).await;
         assert_eq!(status, 404);
         assert!(body["error"].as_str().unwrap().contains("--demo"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn replay_needs_a_sign_in_when_sign_in_is_on() {
+        let mut state = AppState::new(memory_store().await, None);
+        state.demo = Some(Arc::new(demo::replay(OffsetDateTime::now_utc()).unwrap()));
+        state.oidc = Some(Arc::new(crate::auth::tests::offline(
+            crate::teams::Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let (status, _) = send(state.clone(), get()).await;
+        assert_eq!(status, 401);
+
+        let cookie = crate::auth::tests::session_cookie(&state, "ana@example.com", &[]).await;
+        let mut signed_in = get();
+        signed_in
+            .headers_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        let (status, _) = send(state, signed_in).await;
+        assert_eq!(status, 200);
     }
 
     #[tokio::test]
