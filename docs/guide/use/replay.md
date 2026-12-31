@@ -8,15 +8,15 @@ Teal marks what you selected and what changed. Red and amber mark trouble, and t
 
 - **Failing**, in red: none of the workload's pods are ready.
 - **Affected**, in amber: only some pods are ready, or a rollout is stuck while its old pods still serve.
-- No colour: healthy. The card shows its normal state, such as "4 of 4 ready".
+- No colour: healthy. The node shows its normal state, such as "4 of 4 ready".
 
-The card's text gives the counts and the first Warning Event that explains them, such as `0 of 1 ready: Failed to pull image …`.
+The node's text gives the counts and the first Warning Event that explains them, such as `0 of 1 ready: Failed to pull image …`.
 
-When your services name the app they belong to, each app gets a box with its own cluster box inside, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
+When your services name the app they belong to, each app gets a box, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
 
-The bar above the map has a chip per app: choose one to fade the rest and scroll to it. The pills beside them count what is failing and affected at the slider's time; click them for the list, with the latest three events, and pick a service there to select its card. The key on the right says what the map's marks mean.
+The bar above the map has a chip per app: choose one to fade the rest and scroll to it. The pills beside them count what is failing and affected at the slider's time; click them for the list, with the latest three events, and pick a service there to select its node. The key on the right says what the map's marks mean.
 
-A card that changed in the last 3 minutes of replay time gets a teal **Changed** tag with the time, and a dot runs along its links while the change rolls out. A card pulses for a minute after something happens to it. While an alert fires, the card of its most likely cause has a dashed outline and a **Likely cause** tag. Links between services come from the [services file](../alerts/service-links.md) and point from a service to what it depends on, so the map reads left to right with AWS resources on the right. A link is teal when it touches the selected card, red or amber when both ends are unhealthy, and dashed teal while a change rolls along it. While an alert fires, the links from the selected card to the alerting service are drawn thicker and the others fade.
+A node that changed in the last 3 minutes of replay time gets a teal ring and **Changed at** with the time. A merge and its rollout show on the service the rollout changed, not on the repository. A node pulses for a minute after something happens to it. While an alert fires, the node of its most likely cause has a dashed outline and a **Likely cause** tag. Links between services come from the [services file](../alerts/service-links.md). Each arrow points from a service to what it calls, so the map reads left to right with AWS resources on the right, and an arrow never points left, even between apps. Every repository that deployed something starts a row in the first column, in the app it deploys to, with a dashed **Deploys** line to what its merges rolled out to, so each app reads from start to end: the repository, the services it deploys, and what they call. A repository whose merges deployed nothing in the window sits in the last column. A failure travels the other way: when payments breaks, checkout, which calls it, breaks next. The number on each unhealthy service's badge is the order it went unhealthy, so 1 is where the trouble started, usually next to the likely cause. **How it spread** on the Alerts screen gives the times. A link is teal when it touches the selected node and red or amber when both ends are unhealthy. While an alert fires, the links from the selected node to the alerting service are drawn thicker and the others fade.
 
 The timeline has a row of change markers, an **Alert** marker for each alert with the time it fired shaded until it resolved, and a row for each service that was unhealthy, coloured for as long as it was. Each marker names its sources, such as `GitLab+Argo+K8s` for a change that went from a merge to a rollout. Markers take two rows at most; where more changes land close together, they fold into one marker with a count, such as `K8s +3`, whose tooltip lists them all. A likely cause always keeps a marker of its own. Click a marker to jump to it and open the service it changed. The line beside the clock names the latest event and who made it.
 
@@ -31,15 +31,15 @@ The banner says, at the slider's time:
 
 If no agent reports health yet, it says so, and Replay shows changes without colours.
 
-## A card's details
+## A node's details
 
-Click a card to open its details over the corner of the map; click it again, or **×**, to close them. They name the card and its app, then its status at the slider's time, with its latest status under it when that differs, so you can tell whether something you're looking at is still broken.
+Click a node to open its details over the corner of the map; click it again, or **×**, to close them. They name the node and its app, then its status at the slider's time, with its latest status under it when that differs, so you can tell whether something you're looking at is still broken.
 
 **Changes** lists every change to it in the window, with who made it and changes after the slider's time faded. Click one to see its diff. When a source can't say who made it, it reads "who is unknown"; see [why the actor is unknown](changes.md#who-made-it). **Upstream** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. **Open in Changes** goes to the full list.
 
 ## Likely causes
 
-While an alert fires, the banner names its most likely cause and the map tags that card. The top 3 are numbered on the timeline markers, and the [Alerts](alerts.md) screen ranks them with their points. See [Likely causes](causes.md) for how to read them.
+While an alert fires, the banner names its most likely cause and the map tags that node. The top 3 are numbered on the timeline markers, and the [Alerts](alerts.md) screen ranks them with their points. See [Likely causes](causes.md) for how to read them.
 
 ## Share a moment
 

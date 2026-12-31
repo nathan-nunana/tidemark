@@ -8,6 +8,8 @@ One change often shows up in several places. A merge in GitLab starts a pipeline
 
 Events are joined only on an exact match. Two changes that happened a minute apart in the same namespace stay apart, however related they look. If an event names revisions from two change sets, it bridges them and they become one.
 
+A change is named by the merge request it started from, when it has one, else by its first event.
+
 Click a change to open it in the panel on the right: who made it and how the source knows, where, its revision, a table of each path that changed with its old and new value, a line on anything that needs saying (such as why it arrived late), and its events in order. Helm values show only that a path changed, never the value. **Replay from here** opens Replay at the change's first event with its service selected.
 
 ## Labels

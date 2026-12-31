@@ -6,6 +6,7 @@ import {
   describeGap,
   formatClock,
   groupChangeSets,
+  headline,
   shortActor,
 } from './changes.ts';
 import {
@@ -21,10 +22,12 @@ import {
   chainBetween,
   diffLines,
   eventsOf,
+  failureOrder,
   fitWindow,
   incidentAt,
   ms,
   nodeFor,
+  nodeForSet,
   statusAt,
   upstreamOf,
   useCauses,
@@ -45,21 +48,24 @@ const STEP_MS = 6000;
 /** A node shows a change in teal for this long after it lands. */
 const RECENT_MS = 3 * 60 * 1000;
 
-/** Map geometry in pixels: cards in columns, read left to right. Cards
- * widen or narrow with the panel, between these widths. */
-const CARD_MIN = 150;
-const CARD_MAX = 168;
-const CARD_H = 52;
-/** The gap between columns, where links turn. */
-const GAP = 34;
-const ROW_H = CARD_H + 14;
+/** Map geometry in pixels: round nodes in columns, read left to right, each
+ * with its name under it. Slots widen or narrow with the panel, between
+ * these widths. */
+const CARD_MIN = 100;
+const CARD_MAX = 160;
+/** A node's circle, and its slot: the circle, then two lines of text. */
+const R = 22;
+const CARD_H = 2 * R + 40;
+/** The gap between columns, where links curve. */
+const GAP = 26;
+const ROW_H = CARD_H + 18;
 const PAD = 24;
-/** Room above the first row for the column headings. */
-const TOP = 44;
-/** An app's box: room for its name above its cards, and the space between boxes. */
-const GROUP_HEAD = 40;
-const GROUP_FOOT = 12;
-const GROUP_GAP = 12;
+/** Room above the first row. */
+const TOP = 16;
+/** An app's box: room for its name above its nodes, and the space between boxes. */
+const GROUP_HEAD = 46;
+const GROUP_FOOT = 6;
+const GROUP_GAP = 14;
 
 const n = (v: number) => String(Math.round(v));
 
@@ -70,37 +76,29 @@ interface Geometry {
 }
 
 /**
- * A link's path, drawn the way the map is read: card side to card side
- * along a row, straight down within a column, and otherwise down (or up)
- * from the card's middle, turning once with a rounded corner into the
- * side of the card it reaches.
+ * A link from a caller's circle to the circle of what it calls. Columns put
+ * every caller left of what it calls, so a link always leaves a circle's
+ * right side and curves into the next one's left side; it never turns back.
+ * Things outside the cluster share one column, so a link between two of
+ * them bows out to the right of both instead.
  */
-function linkPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
-  const r = 12;
-  const ax = x(a) + cardW / 2;
-  const bx = x(b) + cardW / 2;
-  const ay = y(a) + CARD_H / 2;
-  const by = y(b) + CARD_H / 2;
-  const right = bx >= ax;
-  if (ay === by) {
-    const x1 = right ? x(a) + cardW : x(a);
-    const x2 = right ? x(b) - 3 : x(b) + cardW + 3;
-    return { d: `M ${n(x1)} ${n(ay)} L ${n(x2)} ${n(by)}` };
+function linkPath(caller: MapService, callee: MapService, geometry: Geometry) {
+  const { cardW, x, y } = geometry;
+  const ax = x(caller) + cardW / 2 + R;
+  const ay = y(caller) + R;
+  const by = y(callee) + R;
+  // Arrowheads end just short of the circle they reach.
+  const bx = x(callee) + cardW / 2 - R - 4;
+  if (bx > ax) {
+    const bend = Math.max(24, (bx - ax) / 2);
+    return {
+      d: `M ${n(ax)} ${n(ay)} C ${n(ax + bend)} ${n(ay)} ${n(bx - bend)} ${n(by)} ${n(bx)} ${n(by)}`,
+    };
   }
-  const down = by > ay;
-  const y1 = down ? y(a) + CARD_H : y(a);
-  if (ax === bx) {
-    const y2 = down ? y(b) - 3 : y(b) + CARD_H + 3;
-    return { d: `M ${n(ax)} ${n(y1)} L ${n(bx)} ${n(y2)}` };
-  }
-  // It arrives a little off the middle, so it doesn't run into a link
-  // leaving the same side along the row.
-  const ey = by + (down ? 8 : -8);
-  const turnY = ey - (down ? r : -r);
-  const cornerX = ax + (right ? r : -r);
-  const x2 = right ? x(b) - 3 : x(b) + cardW + 3;
+  const side = x(callee) + cardW / 2 + R + 4;
+  const bow = Math.max(ax, side) + 36;
   return {
-    d: `M ${n(ax)} ${n(y1)} L ${n(ax)} ${n(turnY)} Q ${n(ax)} ${n(ey)} ${n(cornerX)} ${n(ey)} L ${n(x2)} ${n(ey)}`,
+    d: `M ${n(ax)} ${n(ay)} C ${n(bow)} ${n(ay)} ${n(bow)} ${n(by)} ${n(side)} ${n(by)}`,
   };
 }
 
@@ -281,8 +279,8 @@ function Replayer({
   // includes the alert Replay opens on, unless a link chose what to show.
   const firingKey = firing ? firing.fired_at + firing.service : undefined;
   const [opened, setOpened] = useState(start ? firingKey : undefined);
-  const top = ranked[0]?.changes.at(-1);
-  const topNode = top ? nodeFor(replay, top) : undefined;
+  const top = ranked[0] ? headline(ranked[0].changes) : undefined;
+  const topNode = ranked[0] ? nodeForSet(replay, ranked[0].changes) : undefined;
   const causeNode = topNode?.id;
   if (firingKey !== undefined && firingKey !== opened && top && topNode) {
     setOpened(firingKey);
@@ -440,7 +438,7 @@ function Banner({
   let title: ReactNode;
   let detail: string;
   let answer: ReactNode;
-  const likely = cause?.changes.at(-1);
+  const likely = cause ? headline(cause.changes) : undefined;
   if (alert && likely) {
     const who = likely.actor === 'unknown' ? 'who is unknown' : `by ${shortActor(likely.actor)}`;
     answer = (
@@ -522,17 +520,20 @@ const statusWord: Record<HealthStatus, string> = {
   failing: 'Failing',
 };
 
-const cardBorder: Record<HealthStatus, string> = {
-  healthy: 'bg-card border-card-line hover:border-edge',
+const nodeTone: Record<HealthStatus, string> = {
+  healthy: 'bg-card border-card-line group-hover:border-edge',
   affected: 'bg-card-affected border-affected border-[1.5px]',
   failing: 'bg-card-failing border-failing border-[1.5px]',
 };
 
-const tileTone: Record<HealthStatus, string> = {
-  healthy: 'bg-tile stroke-t1',
-  affected: 'bg-affected-bg stroke-affected',
-  failing: 'bg-failing-bg stroke-failing',
+const iconTone: Record<HealthStatus, string> = {
+  healthy: 'stroke-t1',
+  affected: 'stroke-affected',
+  failing: 'stroke-failing',
 };
+
+const ordinal = (n: number) =>
+  `${String(n)}${n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th'}`;
 
 /** An icon for a card, from what its kind names, on a 16 px grid. */
 const KIND_ICONS: [RegExp, string][] = [
@@ -650,6 +651,8 @@ export function ServiceMap({
       );
   const byId = new Map(replay.services.map((s) => [s.id, s]));
   const status = (s: MapService) => statusAt(replay, s, t);
+  /** Unhealthy services, first to go unhealthy first: how the trouble spread. */
+  const order = failureOrder(replay, t);
   const unhealthy = replay.services
     .filter((m) => !faded(m))
     .map((m) => ({ service: m, ...status(m) }))
@@ -716,9 +719,6 @@ export function ServiceMap({
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
     alerted === undefined ? new Set<string>() : chainBetween(replay.links, selected, alerted);
-  // The cluster is a dashed box round the columns inside it.
-  const clusterX = PAD - 14;
-  const clusterW = (last - 1) * columnW + cardW + 28;
 
   const links = replay.links.flatMap(([from, to]) => {
     const a = byId.get(from);
@@ -733,16 +733,14 @@ export function ServiceMap({
         ? 'selected'
         : 'edge';
     const onChain = chain.has(`${from}>${to}`);
-    // Drawn from the caller to what it calls, the way the services file names it.
+    // Drawn from the caller to what it calls, the way the services file
+    // names it. An arrow only ever means "calls"; a change shows on its card.
     const path = linkPath(b, a, geometry);
-    // A healthy link from a card that just changed carries the change on.
-    const rolling = states.every((s) => s === 'healthy') && recent(a) !== undefined;
     return [
       {
         from,
         to,
-        tone: rolling ? ('selected' as const) : tone,
-        rolling,
+        tone,
         onChain,
         ...path,
       },
@@ -752,6 +750,14 @@ export function ServiceMap({
     (p, q) =>
       Number(p.onChain) - Number(q.onChain) || TONES.indexOf(p.tone) - TONES.indexOf(q.tone),
   );
+  // A repository's dashed line to what its merges rolled out to, where the flow starts.
+  const deploys = (replay.deploys ?? []).flatMap(([repo, to]) => {
+    const a = byId.get(repo);
+    const b = byId.get(to);
+    if (!a || !b) return [];
+    const tone: Tone = repo === selected || to === selected ? 'selected' : 'edge';
+    return [{ repo, to, tone, ...linkPath(a, b, geometry) }];
+  });
   const step = (dir: number) => {
     const at = ZOOM_STEPS.indexOf(zoom);
     setZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, Math.max(0, at + dir))] ?? 1);
@@ -821,42 +827,6 @@ export function ServiceMap({
                 transform: zoom === 1 ? undefined : `scale(${String(zoom)})`,
               }}
             >
-              {/* Column headings, as the mock's stages: what runs in the cluster, then what is outside it. */}
-              <div
-                aria-hidden="true"
-                className="border-line absolute inset-x-0 top-0 h-8 border-b"
-              />
-              {last >= 1 && (
-                <div
-                  className="text-faint absolute top-2 text-center text-xs font-semibold"
-                  style={{
-                    left: `${String(PAD)}px`,
-                    width: `${String((last - 1) * columnW + cardW)}px`,
-                  }}
-                >
-                  Inside the cluster
-                </div>
-              )}
-              {first === 0 && (
-                <div
-                  className="text-faint absolute top-2 text-center text-xs font-semibold"
-                  style={{ left: `${String(PAD + last * columnW)}px`, width: `${String(cardW)}px` }}
-                >
-                  Outside the cluster
-                </div>
-              )}
-              {!grouped && last >= 1 && (
-                <div
-                  aria-hidden="true"
-                  className="border-card-line bg-accent/[0.025] absolute rounded-[9px] border-[1.2px] border-dashed"
-                  style={{
-                    left: `${String(clusterX)}px`,
-                    width: `${String(clusterW)}px`,
-                    top: `${String(TOP - 8)}px`,
-                    bottom: `${String(PAD - 12)}px`,
-                  }}
-                />
-              )}
               {grouped &&
                 bands.map((band) => {
                   const worst = worstOf(band.members);
@@ -900,18 +870,6 @@ export function ServiceMap({
                           </span>
                         )}
                       </h3>
-                      {band.members.some((s) => s.column >= 1) && (
-                        <div
-                          aria-hidden="true"
-                          className="border-card-line bg-accent/[0.025] absolute rounded-[9px] border-[1.2px] border-dashed"
-                          style={{
-                            left: `${String(clusterX - (PAD - 20))}px`,
-                            width: `${String(clusterW)}px`,
-                            top: `${String(GROUP_HEAD - 8)}px`,
-                            height: `${String(band.cards + 16)}px`,
-                          }}
-                        />
-                      )}
                     </section>
                   );
                 })}
@@ -937,6 +895,20 @@ export function ServiceMap({
                     </marker>
                   ))}
                 </defs>
+                {deploys.map((link) => (
+                  <path
+                    key={`deploy-${link.repo}-${link.to}`}
+                    data-link="deploys"
+                    d={link.d}
+                    fill="none"
+                    stroke={TONE_COLOR[link.tone]}
+                    strokeWidth={1.4}
+                    strokeDasharray="4 4"
+                    strokeLinecap="round"
+                    markerEnd={arrow(link.tone)}
+                    opacity={faded(byId.get(link.repo)) && faded(byId.get(link.to)) ? 0.15 : 0.8}
+                  />
+                ))}
                 {links.map((link) => {
                   return (
                     <g
@@ -956,27 +928,8 @@ export function ServiceMap({
                         strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.6 : 2}
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeDasharray={link.rolling ? '6 5' : undefined}
-                        className={
-                          link.rolling
-                            ? 'motion-safe:animate-[flow_0.7s_linear_infinite_reverse]'
-                            : undefined
-                        }
                         markerEnd={arrow(link.tone)}
                       />
-                      {link.rolling && !still && (
-                        <circle r={3.5} fill={TONE_COLOR.selected}>
-                          {/* The change travels from what was changed to what calls it. */}
-                          <animateMotion
-                            dur="1.6s"
-                            repeatCount="indefinite"
-                            path={link.d}
-                            keyPoints="1;0"
-                            keyTimes="0;1"
-                            calcMode="linear"
-                          />
-                        </circle>
-                      )}
                     </g>
                   );
                 })}
@@ -986,6 +939,7 @@ export function ServiceMap({
                 const change = recent(s);
                 const fresh = change !== undefined && now.status === 'healthy';
                 const pulse = touched.get(s.id);
+                const place = order.indexOf(s.id) + 1;
                 return (
                   <button
                     key={s.id}
@@ -1002,72 +956,77 @@ export function ServiceMap({
                       width: `${String(cardW)}px`,
                       height: `${String(CARD_H)}px`,
                     }}
-                    className={`aria-pressed:border-accent absolute flex items-center gap-2 rounded-[10px] border pr-2 pl-[9px] text-left aria-pressed:border-2 ${
-                      fresh ? 'bg-card border-accent' : cardBorder[now.status]
-                    } ${s.id === cause ? 'outline-accent outline-2 outline-offset-4 outline-dashed' : ''} ${
+                    className={`group absolute flex flex-col items-center text-center ${
                       faded(s) ? 'opacity-40' : ''
                     }`}
                   >
-                    {pulse && !still && (
-                      <span
+                    <span
+                      className={`relative grid shrink-0 place-items-center rounded-full border group-aria-pressed:ring-2 group-aria-pressed:ring-accent group-aria-pressed:ring-offset-2 group-aria-pressed:ring-offset-page ${
+                        fresh ? 'bg-card border-accent border-[1.5px]' : nodeTone[now.status]
+                      } ${s.id === cause ? 'outline-accent outline-2 outline-offset-[5px] outline-dashed' : ''}`}
+                      style={{ width: `${String(2 * R)}px`, height: `${String(2 * R)}px` }}
+                    >
+                      {pulse && !still && (
+                        <span
+                          aria-hidden="true"
+                          className={`pulse-ring pointer-events-none absolute -inset-px rounded-full ${PULSE_TONE[pulse]}`}
+                        />
+                      )}
+                      <svg
                         aria-hidden="true"
-                        className={`pulse-ring pointer-events-none absolute -inset-px rounded-[10px] ${PULSE_TONE[pulse]}`}
-                      />
-                    )}
+                        viewBox="0 0 16 16"
+                        className={`size-[18px] fill-none stroke-[1.4] ${
+                          fresh ? 'stroke-accent' : iconTone[now.status]
+                        }`}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d={kindIcon(s.kind)} />
+                      </svg>
+                      {now.status !== 'healthy' && place > 0 && (
+                        <span
+                          aria-hidden="true"
+                          title={`${ordinal(place)} to go unhealthy`}
+                          className={`ring-page absolute -right-2 -bottom-1 grid h-[18px] min-w-[18px] place-items-center rounded-full px-1 text-[11px] leading-none font-bold ring-2 ${
+                            now.status === 'failing'
+                              ? 'bg-lane-failing text-white'
+                              : 'bg-lane-affected text-black'
+                          }`}
+                        >
+                          {place}
+                        </span>
+                      )}
+                    </span>
                     {s.id === cause && (
                       <span
                         aria-hidden="true"
-                        className="bg-accent text-on-accent absolute -top-[9px] left-1/2 -translate-x-1/2 rounded-full px-2.5 text-[10.5px] leading-[18px] font-semibold whitespace-nowrap"
+                        className="bg-accent text-on-accent absolute -top-[13px] left-1/2 -translate-x-1/2 rounded-full px-2 text-[10.5px] leading-[16px] font-semibold whitespace-nowrap"
                       >
                         Likely cause
                       </span>
                     )}
-                    <svg
-                      aria-hidden="true"
-                      viewBox="0 0 16 16"
-                      className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-[6px] ${
-                        fresh ? 'bg-tint stroke-accent' : tileTone[now.status]
-                      }`}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d={kindIcon(s.kind)} />
-                    </svg>
-                    <span className="flex min-w-0 flex-col">
-                      <span className="truncate text-[13.5px] leading-tight font-semibold">
-                        {s.name}
-                        {s.id === cause && <span className="sr-only">, likely cause</span>}
-                        {now.status !== 'healthy' && (
-                          <span className="sr-only">, {statusWord[now.status]}:</span>
-                        )}
-                      </span>
-                      {/* One line, so cards keep their size; the details have it all. */}
-                      <span
-                        className={`mt-0.5 truncate text-[11.5px] leading-tight ${
-                          fresh
-                            ? 'text-accent'
-                            : now.status === 'healthy'
-                              ? 'text-t3'
-                              : `font-semibold ${statusText[now.status]}`
-                        }`}
-                      >
-                        {fresh ? `Changed at ${clock(ms(change.occurred_at))}` : now.text}
-                      </span>
+                    <span className="mt-1.5 w-full truncate text-[13px] leading-tight font-semibold">
+                      {s.name}
+                      {s.id === cause && <span className="sr-only">, likely cause</span>}
+                      {now.status !== 'healthy' && (
+                        <span className="sr-only">
+                          , {statusWord[now.status]}
+                          {place > 0 ? `, ${ordinal(place)} to go unhealthy` : ''}:
+                        </span>
+                      )}
                     </span>
-                    {now.status !== 'healthy' && (
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 16 16"
-                        className={`ring-page absolute -top-[7px] -right-[7px] size-4 rounded-full ring-2 ${
-                          now.status === 'failing'
-                            ? 'bg-lane-failing stroke-white'
-                            : 'bg-lane-affected stroke-black'
-                        } fill-none stroke-2`}
-                        strokeLinecap="round"
-                      >
-                        <path d={BADGE[now.status]} />
-                      </svg>
-                    )}
+                    {/* One line, so nodes keep their size; the details have it all. */}
+                    <span
+                      className={`mt-0.5 w-full truncate text-[11.5px] leading-tight ${
+                        fresh
+                          ? 'text-accent'
+                          : now.status === 'healthy'
+                            ? 'text-t3'
+                            : `font-semibold ${statusText[now.status]}`
+                      }`}
+                    >
+                      {fresh ? `Changed at ${clock(ms(change.occurred_at))}` : now.text}
+                    </span>
                   </button>
                 );
               })}
@@ -1241,36 +1200,56 @@ function MapBar({
         className="text-t3 flex basis-full flex-wrap items-center gap-x-3.5 gap-y-1 text-xs max-md:hidden"
       >
         <li className="flex items-center gap-1.5">
-          <span
-            aria-hidden="true"
-            className="border-edge h-2.5 w-4 rounded-sm border border-dashed"
-          />
-          Cluster
-        </li>
-        <li className="flex items-center gap-1.5">
-          <svg aria-hidden="true" viewBox="0 0 18 8" className="h-2 w-[18px]">
-            <path d="M1 4h16" className="stroke-accent" strokeWidth="2" strokeDasharray="4 3" />
+          <svg aria-hidden="true" viewBox="0 0 20 8" className="h-2 w-5">
+            <path d="M1 4h13" className="stroke-edge" strokeWidth="1.6" />
+            <path d="M13 1l5 3-5 3z" className="fill-edge" />
           </svg>
-          Change rolling out
+          Calls
         </li>
         <li className="flex items-center gap-1.5">
-          <span aria-hidden="true" className="border-accent h-2.5 w-4 rounded-sm border" />
+          <svg aria-hidden="true" viewBox="0 0 20 8" className="h-2 w-5">
+            <path d="M1 4h13" className="stroke-edge" strokeWidth="1.4" strokeDasharray="3 3" />
+            <path d="M13 1l5 3-5 3z" className="fill-edge" />
+          </svg>
+          Deploys
+        </li>
+        <li className="flex items-center gap-1.5">
+          <span aria-hidden="true" className="border-accent size-3 rounded-full border-[1.5px]" />
           Just changed
         </li>
         <li className="flex items-center gap-1.5">
           <span
             aria-hidden="true"
-            className="outline-accent h-2.5 w-4 rounded-sm outline-dashed outline-1 outline-offset-1"
+            className="outline-accent size-3 rounded-full outline-dashed outline-1 outline-offset-1"
           />
           Likely cause
         </li>
         <li className="flex items-center gap-1.5">
-          <EventGlyph kind="failing" />
+          <span
+            aria-hidden="true"
+            className="border-failing bg-card-failing size-3 rounded-full border-[1.5px]"
+          />
           Failing
         </li>
         <li className="flex items-center gap-1.5">
-          <EventGlyph kind="affected" />
+          <span
+            aria-hidden="true"
+            className="border-affected bg-card-affected size-3 rounded-full border-[1.5px]"
+          />
           Affected
+        </li>
+        <li className="flex items-center gap-1.5">
+          <span aria-hidden="true" className="flex gap-0.5">
+            {[1, 2, 3].map((k) => (
+              <span
+                key={k}
+                className="bg-lane-failing grid size-3.5 place-items-center rounded-full text-[9px] leading-none font-bold text-white"
+              >
+                {k}
+              </span>
+            ))}
+          </span>
+          Order they went unhealthy
         </li>
       </ul>
     </div>
@@ -1831,7 +1810,7 @@ function TimeSlider({
                 aria-pressed={focused}
                 title={label}
                 onClick={() => {
-                  onJump(at, first ? nodeFor(replay, first)?.id : undefined, first?.id);
+                  onJump(at, nodeForSet(replay, set.events)?.id, first?.id);
                 }}
                 style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
                 className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-full border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${

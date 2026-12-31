@@ -13,6 +13,32 @@ describe('groupChangeSets', () => {
     expect(sets[0]?.title).toBe('change a');
   });
 
+  it('names a set by its merge, though a branch pipeline came first', () => {
+    const [set] = groupChangeSets([
+      change({
+        id: 'branch',
+        change_set_id: 's',
+        source: 'gitlab',
+        action: 'success',
+        actor: 'alice',
+        summary: 'Pipeline #9 on orders-db-primary succeeded',
+        occurred_at: '2026-12-30T02:01:00Z',
+      }),
+      change({
+        id: 'merge',
+        change_set_id: 's',
+        source: 'gitlab',
+        action: 'merge',
+        actor: 'bob',
+        summary: 'Merged !1 into main: Point payments at orders-db-primary',
+        occurred_at: '2026-12-30T02:02:00Z',
+      }),
+    ]);
+    expect(set?.title).toBe('Merged !1 into main: Point payments at orders-db-primary');
+    expect(set?.actor).toBe('bob');
+    expect(set?.startedAt).toBe('2026-12-30T02:01:00Z');
+  });
+
   it('orders sets newest first by their first event', () => {
     const sets = groupChangeSets([
       change({ id: 'old', occurred_at: '2026-12-30T02:02:00Z' }),

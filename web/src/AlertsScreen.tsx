@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import { type Change, formatClock, shortActor, sourceLabels } from './changes.ts';
+import { type Change, formatClock, headline, shortActor, sourceLabels } from './changes.ts';
 import {
   type Alert,
   type Cause,
@@ -9,7 +9,7 @@ import {
   eventsOf,
   fitWindow,
   ms,
-  nodeFor,
+  nodeForSet,
   statusAt,
   useAllCauses,
   useReplay,
@@ -54,8 +54,9 @@ function Message({ children }: { children: ReactNode }) {
 
 const minutes = (from: number, to: number) => Math.max(0, Math.round((to - from) / 60000));
 
-/** The change of a cause the map and the words name: its latest. */
-const lead = (cause: Cause | undefined): Change | undefined => cause?.changes.at(-1);
+/** The change a cause is named by: the merge it started from, else its first. */
+const lead = (cause: Cause | undefined): Change | undefined =>
+  cause ? headline(cause.changes) : undefined;
 
 const changeIcon = (change: Change) => kindIcon(`${change.kind} ${sourceLabels[change.source]}`);
 
@@ -455,8 +456,7 @@ function MapPanel({
   causeIndex: number;
 }) {
   const fired = ms(alert.fired_at);
-  const change = lead(cause);
-  const causeNode = change ? nodeFor(replay, change) : undefined;
+  const causeNode = cause ? nodeForSet(replay, cause.changes) : undefined;
   const alerted = replay.services.find((s) => s.id === alert.service);
   const apps = new Set([alerted?.project, causeNode?.project].filter((p) => p !== undefined));
   const crop: Replay =
@@ -606,7 +606,7 @@ function CauseRow({
 }) {
   const change = lead(cause);
   if (!change) return null;
-  const node = nodeFor(replay, change);
+  const node = nodeForSet(replay, cause.changes);
   const alerted = replay.services.find((s) => s.id === alert.service);
   const elsewhere =
     node?.project !== undefined && node.project !== alerted?.project ? `, in ${node.project}` : '';

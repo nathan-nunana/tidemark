@@ -31,6 +31,10 @@ const replaySchema = z.object({
   end: iso,
   services: z.array(mapServiceSchema),
   links: z.array(z.tuple([z.string(), z.string()])),
+  /** A repository and what its merges rolled out to, drawn before the services they deploy. */
+  deploys: z.array(z.tuple([z.string(), z.string()])).optional(),
+  /** The service each resource the services file lists belongs to, by resource. */
+  owners: z.record(z.string(), z.string()).optional(),
   health: z.array(
     z.object({
       service: z.string(),
@@ -100,6 +104,7 @@ const noHealth: HealthList = { spans: [], workloads: [] };
 const linkListSchema = z.object({
   links: z.array(z.object({ from: z.string(), to: z.string() })),
   projects: z.record(z.string(), z.string()).optional(),
+  resources: z.record(z.string(), z.string()).optional(),
 });
 
 /** What each service depends on, from the server's services file. */
@@ -164,7 +169,7 @@ export function eventsOf(replay: Replay, changes: readonly Change[]): ReplayEven
   const events: ReplayEvent[] = [];
   for (const set of groupChangeSets(changes)) {
     const first = set.events[0];
-    const node = first ? nodeFor(replay, first)?.id : undefined;
+    const node = nodeForSet(replay, set.events)?.id;
     events.push({
       at: ms(set.startedAt),
       kind: 'change',
@@ -309,13 +314,33 @@ export function incidentAt(replay: Replay, t: number): Alert | undefined {
  * first, then the node for its service. A change matching neither is not drawn
  * on the map.
  */
+/**
+ * The card a change set belongs on: the latest of its events with a card,
+ * preferring one inside a cluster, so a merge's rollout lands on the service
+ * it changed rather than on its repository.
+ */
+export function nodeForSet(replay: Replay, events: readonly Change[]): MapService | undefined {
+  const latestFirst = [...events].reverse();
+  const inCluster = latestFirst.filter((e) => e.target?.cluster != null);
+  for (const event of [...inCluster, ...latestFirst]) {
+    const node = nodeFor(replay, event);
+    if (node) return node;
+  }
+  return undefined;
+}
+
 export function nodeFor(replay: Replay, change: Change): MapService | undefined {
-  const name = change.target?.name;
+  const name = targetName(change);
+  // A change from elsewhere, such as a likely cause, hasn't had its owner filled in.
+  if (change.service === undefined && name !== undefined && replay.owners?.[name] !== undefined)
+    return nodeFor(replay, { ...change, service: replay.owners[name] });
   return (
     replay.services.find((s) => s.resource !== undefined && s.resource === name) ??
     replay.services.find(
       (s) => s.resource === undefined && s.service !== undefined && s.service === change.service,
-    )
+    ) ??
+    // A Helm release's Secret joins the node of the service it is named after.
+    (change.service === undefined ? replay.services.find((s) => s.id === name) : undefined)
   );
 }
 
@@ -372,11 +397,29 @@ async function fetchHealth(init: RequestInit): Promise<HealthList> {
 /** Links and apps from the services file. A server that can't answer has none. */
 async function fetchLinks(
   init: RequestInit,
-): Promise<{ links: ServiceLink[]; projects: Projects }> {
+): Promise<{ links: ServiceLink[]; projects: Projects; resources: Projects }> {
   const response = await fetch('/v1/service-links', init);
-  if (!response.ok) return { links: [], projects: {} };
-  const { links, projects = {} } = linkListSchema.parse(await response.json());
-  return { links, projects };
+  if (!response.ok) return { links: [], projects: {}, resources: {} };
+  const { links, projects = {}, resources = {} } = linkListSchema.parse(await response.json());
+  return { links, projects, resources };
+}
+
+/**
+ * Changes with the service the services file's `resources:` gives them, when
+ * their source names none, so an AWS change to a service's security group
+ * shows on that service rather than on a node of its own.
+ */
+export function withOwners(
+  changes: readonly Change[],
+  owners: Readonly<Record<string, string>>,
+): Change[] {
+  return changes.map((change) => {
+    const name = change.target?.name;
+    const owner = name === undefined ? undefined : owners[name];
+    return change.service === undefined && owner !== undefined
+      ? { ...change, service: owner }
+      : change;
+  });
 }
 
 /** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
@@ -391,7 +434,7 @@ export async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
  * and the links the services file names.
  */
 async function recorded(init: RequestInit): Promise<ReplayState> {
-  const [response, gaps, health, { links, projects }, alerts] = await Promise.all([
+  const [response, gaps, health, { links, projects, resources }, alerts] = await Promise.all([
     fetch('/v1/changes?since=2h&limit=1000', init),
     fetchGaps('since=2h', init),
     fetchHealth(init),
@@ -401,7 +444,7 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
   }
-  const { changes } = changeListSchema.parse(await response.json());
+  const changes = withOwners(changeListSchema.parse(await response.json()).changes, resources);
   if (
     changes.length === 0 &&
     health.workloads.length === 0 &&
@@ -416,7 +459,10 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   }
   return {
     state: 'loaded',
-    replay: replayFromChanges(changes, Date.now(), health, links, alerts, projects),
+    replay: {
+      ...replayFromChanges(changes, Date.now(), health, links, alerts, projects),
+      owners: resources,
+    },
     changes,
     gaps,
     health: health.workloads.length > 0 || health.spans.length > 0,
@@ -498,31 +544,109 @@ export function layOut(
 }
 
 /**
- * Lays out each app on its own, so its nodes read left to right in its box.
- * Links between apps don't move anything; they are drawn across the boxes.
+ * Columns come from the whole map, so every link points the same way, links
+ * between apps included. Rows count within each app's box, in the order the
+ * whole map gives them.
  */
-function layOutByProject(
+export function layOutByProject(
   ids: readonly string[],
   outside: ReadonlySet<string>,
   flow: readonly (readonly [string, string])[],
   project: ReadonlyMap<string, string>,
+  /** Nodes that start the flow, such as repositories, which all take the first column. */
+  starts: ReadonlySet<string> = new Set(),
 ): Map<string, { column: number; row: number }> {
-  if (project.size === 0) return layOut(ids, outside, flow);
-  const groups = [...new Set(project.values())].map((group) => {
-    const members = ids.filter((id) => project.get(id) === group);
-    const inside = flow.filter(([a, b]) => project.get(a) === group && project.get(b) === group);
-    return layOut(members, outside, inside);
-  });
-  // The map reads the columns from the highest down, so every app's callers
-  // line up on the left: each app's inside columns move up to the widest app's.
-  const widest = Math.max(1, ...groups.flatMap((g) => [...g.values()].map((p) => p.column)));
+  const whole = layOut(ids, outside, flow);
+  if (starts.size > 0) {
+    const first =
+      Math.max(0, ...[...whole].filter(([id]) => !starts.has(id)).map(([, p]) => p.column)) + 1;
+    for (const id of starts) {
+      const p = whole.get(id);
+      if (p) whole.set(id, { ...p, column: first });
+    }
+  }
+  if (project.size === 0) return whole;
+  // Rows count within each app's box. Going from the first column on, a node
+  // takes the row nearest the average of the rows of what leads into it
+  // there, so a line runs level where it can rather than through the nodes
+  // of another row.
+  const neighbours = new Map<string, string[]>();
+  for (const [a, b] of flow) {
+    neighbours.set(a, [...(neighbours.get(a) ?? []), b]);
+    neighbours.set(b, [...(neighbours.get(b) ?? []), a]);
+  }
+  const column = (id: string) => whole.get(id)?.column ?? 0;
   const place = new Map<string, { column: number; row: number }>();
-  for (const group of groups) {
-    const top = Math.max(1, ...[...group.values()].map((p) => p.column));
-    for (const [id, p] of group)
-      place.set(id, p.column === 0 ? p : { column: p.column + widest - top, row: p.row });
+  for (const app of new Set(ids.map((id) => project.get(id)))) {
+    const members = ids.filter((id) => project.get(id) === app);
+    const row = new Map<string, number>();
+    const columns = [...new Set(members.map(column))].sort((a, b) => b - a);
+    for (const c of columns) {
+      const near = (id: string) =>
+        (neighbours.get(id) ?? []).filter((n) => project.get(n) === app && row.has(n));
+      const pull = (id: string) => {
+        const placed = near(id).map((n) => row.get(n) ?? 0);
+        return placed.length ? placed.reduce((a, b) => a + b, 0) / placed.length : undefined;
+      };
+      // With nothing placed to lean on, what leads furthest along comes first.
+      const reach = (id: string) => Math.max(-1, ...(neighbours.get(id) ?? []).map(column));
+      const here = members
+        .filter((id) => column(id) === c)
+        .sort(
+          (a, b) =>
+            (pull(a) ?? Infinity) - (pull(b) ?? Infinity) ||
+            reach(b) - reach(a) ||
+            (whole.get(a)?.row ?? 0) - (whole.get(b)?.row ?? 0),
+        );
+      let next = 0;
+      for (const id of here) {
+        const r = Math.max(next, Math.round(pull(id) ?? next));
+        row.set(id, r);
+        place.set(id, { column: c, row: r });
+        next = r + 1;
+      }
+    }
   }
   return place;
+}
+
+/** Helm keeps each release in a Secret named after it; the map shows the release. */
+const HELM_RELEASE = /^sh\.helm\.release\.v1\.(.+)\.v\d+$/;
+
+/** The name a change's node goes by: its service, else what it changed. */
+export function nodeName(change: Change): string | undefined {
+  return change.service ?? targetName(change);
+}
+
+/** What a change changed, a Helm release's Secret named as the release. */
+function targetName(change: Change): string | undefined {
+  const name = change.target?.name;
+  return name === undefined ? undefined : (HELM_RELEASE.exec(name)?.[1] ?? name);
+}
+
+/**
+ * The services unhealthy at `t`, earliest to go unhealthy first. A run of
+ * back-to-back spans counts from its first.
+ */
+export function failureOrder(replay: Replay, t: number): string[] {
+  const started = new Map<string, number>();
+  for (const service of new Set(replay.health.map((s) => s.service))) {
+    const spans = replay.health
+      .filter((s) => s.service === service)
+      .map((s) => ({ from: ms(s.from), to: ms(s.to) }))
+      .sort((a, b) => a.from - b.from);
+    const end = ms(replay.end);
+    let i = spans.findIndex((s) => s.from <= t && (t < s.to || (t === end && s.to === end)));
+    if (i < 0) continue;
+    let from = spans[i]?.from ?? t;
+    // A span that ends within a second of the next one starting is the same run.
+    while (i > 0 && (spans[i - 1]?.to ?? -Infinity) >= from - 1000) {
+      i--;
+      from = spans[i]?.from ?? from;
+    }
+    started.set(service, from);
+  }
+  return [...started].sort(([, a], [, b]) => a - b).map(([service]) => service);
 }
 
 /**
@@ -579,6 +703,28 @@ export function groupedByProject(replay: Replay): Replay {
 
 /** Sources whose changes happen outside the cluster, drawn in the first column. */
 const OUTSIDE: ReadonlySet<Change['source']> = new Set(['cloudtrail', 'terraform']);
+/** Sources whose nodes are outside the cluster when they name no service: a repository. */
+const REPOSITORIES: ReadonlySet<Change['source']> = new Set(['gitlab', 'github']);
+
+/**
+ * Each repository and what its merges rolled out to: the other nodes in a
+ * change set that holds a change to the repository. A repository's change
+ * names no service, so its node is the repository.
+ */
+export function deploysOf(changes: readonly Change[]): [string, string][] {
+  const repoOf = (c: Change) =>
+    c.service === undefined && REPOSITORIES.has(c.source) ? nodeName(c) : undefined;
+  const found = new Map<string, [string, string]>();
+  for (const set of groupChangeSets(changes)) {
+    const repos = new Set(set.events.flatMap((e) => repoOf(e) ?? []));
+    const targets = new Set(
+      set.events.flatMap((e) => (repoOf(e) === undefined ? (nodeName(e) ?? []) : [])),
+    );
+    for (const repo of repos)
+      for (const to of targets) if (to !== repo) found.set(`${repo}\u0000${to}`, [repo, to]);
+  }
+  return [...found.values()];
+}
 
 /**
  * A replay of the last 2 hours with a node for each service that changed, or
@@ -602,7 +748,7 @@ export function replayFromChanges(
     { service?: string; resource?: string; source?: Change['source'] | 'alert'; count: number }
   >();
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
-    const id = change.service ?? change.target?.name;
+    const id = nodeName(change);
     if (id === undefined) continue;
     const node = nodes.get(id);
     if (node) node.count += 1;
@@ -636,15 +782,23 @@ export function replayFromChanges(
   // Links run upstream to downstream, the way a failure spreads: what a
   // service depends on, then the service.
   const flow = links.map((link): [string, string] => [link.to, link.from]);
+  const deploys = deploysOf(changes);
+  const deploying = new Set(deploys.map(([repo]) => repo));
   const outside = new Set(
     [...nodes]
-      .filter(([, node]) => node.source && node.source !== 'alert' && OUTSIDE.has(node.source))
+      .filter(
+        ([id, node]) =>
+          node.source &&
+          node.source !== 'alert' &&
+          (OUTSIDE.has(node.source) ||
+            (node.resource !== undefined && REPOSITORIES.has(node.source) && !deploying.has(id))),
+      )
       .map(([id]) => id),
   );
   // The services file wins over the part-of label, which wins over the namespace.
   const own = new Map<string, string>();
   for (const change of changes) {
-    const id = change.service ?? change.target?.name;
+    const id = nodeName(change);
     const namespace = change.target?.namespace;
     if (id !== undefined && namespace !== undefined) own.set(id, namespace);
   }
@@ -656,8 +810,19 @@ export function replayFromChanges(
   }
   for (const [service, project] of Object.entries(projects)) own.set(service, project);
   const ids = [...nodes.keys()];
-  const project = projectsOf(ids, own, flow);
-  const place = layOutByProject(ids, outside, flow, project);
+  // A repository joins the app of what it deploys, and sits left of it,
+  // where the flow starts.
+  const project = projectsOf(ids, own, [
+    ...flow,
+    ...deploys.map(([repo, to]): [string, string] => [repo, to]),
+  ]);
+  const place = layOutByProject(
+    ids,
+    outside,
+    [...flow, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
+    project,
+    deploying,
+  );
   const services = [...nodes.entries()].map(([id, node]): MapService => {
     const { column, row } = place.get(id) ?? { column: 1, row: 0 };
     return {
@@ -697,6 +862,7 @@ export function replayFromChanges(
     end,
     services,
     links: flow,
+    deploys,
     health: health.spans.map((span) => ({
       service: span.service,
       from: span.from,

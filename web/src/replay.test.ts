@@ -2,17 +2,23 @@ import { describe, expect, it } from 'vitest';
 import {
   alertAt,
   chainBetween,
+  deploysOf,
   diffLines,
   eventsOf,
+  failureOrder,
   fitWindow,
   groupedByProject,
   incidentAt,
   layOut,
+  layOutByProject,
   ms,
+  nodeName,
   nodeFor,
+  nodeForSet,
   replayFromChanges,
   statusAt,
   upstreamOf,
+  withOwners,
 } from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
@@ -126,6 +132,29 @@ describe('nodeFor', () => {
     });
     expect(nodeFor(testReplay, parameter)?.id).toBe('orders-db');
     expect(nodeFor(testReplay, change({ id: 'c', service: 'billing' }))).toBeUndefined();
+  });
+});
+
+describe('nodeForSet', () => {
+  it('puts a merge and its rollout on the service, not the repository', () => {
+    const [first] = testReplay.services;
+    if (!first) throw new Error('the test replay has services');
+    const repo = {
+      ...first,
+      id: 'shop/checkout',
+      name: 'shop/checkout',
+      resource: 'shop/checkout',
+    };
+    const replay = { ...testReplay, services: [...testReplay.services, repo] };
+    const merge = change({ id: 'merge', source: 'gitlab', target: { name: 'shop/checkout' } });
+    const rollout = change({
+      id: 'rollout',
+      service: 'checkout',
+      target: { cluster: 'prod', name: 'checkout' },
+    });
+    const failed = change({ id: 'failed', source: 'gitlab', target: { name: 'shop/checkout' } });
+    expect(nodeForSet(replay, [merge, rollout, failed])?.id).toBe('checkout');
+    expect(nodeForSet(replay, [merge])?.id).toBe('shop/checkout');
   });
 });
 
@@ -344,7 +373,7 @@ describe('replayFromChanges grouped by app', () => {
     expect(app('audit-bucket')).toBe('Shared');
   });
 
-  it('lays out each app from its own first row', () => {
+  it('shares columns across apps and counts rows within each', () => {
     const at = (id: string) => {
       const s = replay.services.find((n) => n.id === id);
       return s && [s.column, s.row];
@@ -363,6 +392,132 @@ describe('replayFromChanges grouped by app', () => {
       ms('2026-12-30T04:00:00Z'),
     );
     expect(plain.services.map((s) => s.project)).toEqual([undefined]);
+  });
+});
+
+describe('layOutByProject', () => {
+  it('puts every caller left of what it calls, across apps too', () => {
+    const flow: [string, string][] = [
+      ['orders-db', 'payments'],
+      ['payments', 'checkout'],
+      ['checkout', 'web'],
+    ];
+    const project = new Map([
+      ['orders-db', 'payments'],
+      ['payments', 'payments'],
+      ['checkout', 'store'],
+      ['web', 'store'],
+    ]);
+    const place = layOutByProject([...project.keys()], new Set(), flow, project);
+    for (const [dependency, caller] of flow)
+      expect(place.get(caller)?.column).toBeGreaterThan(place.get(dependency)?.column ?? Infinity);
+    // Rows count within each app's box.
+    expect(place.get('payments')?.row).toBe(0);
+    expect(place.get('checkout')?.row).toBe(0);
+  });
+});
+
+describe('layOutByProject with repositories', () => {
+  it('starts every row with its repository, level with what it deploys', () => {
+    const flow: [string, string][] = [
+      ['checkout', 'web'],
+      ['search', 'web'],
+      ['web', 'shop/storefront'],
+      ['search', 'acme/search'],
+    ];
+    const ids = ['web', 'checkout', 'search', 'shop/storefront', 'acme/search'];
+    const place = layOutByProject(
+      ids,
+      new Set(),
+      flow,
+      new Map(ids.map((id) => [id, 'store'])),
+      new Set(['shop/storefront', 'acme/search']),
+    );
+    const first = Math.max(...[...place.values()].map((p) => p.column));
+    expect(place.get('shop/storefront')?.column).toBe(first);
+    expect(place.get('acme/search')?.column).toBe(first);
+    expect(place.get('web')?.row).toBe(place.get('shop/storefront')?.row);
+    expect(place.get('search')?.row).toBe(place.get('acme/search')?.row);
+  });
+});
+
+describe('withOwners', () => {
+  it('gives a change the service its resource belongs to, when its source names none', () => {
+    const [aws, named] = withOwners(
+      [
+        change({ id: 'a', source: 'cloudtrail', target: { name: 'sg-1' } }),
+        change({ id: 'b', service: 'web', target: { name: 'sg-1' } }),
+      ],
+      { 'sg-1': 'orders-db-sg' },
+    );
+    expect(aws?.service).toBe('orders-db-sg');
+    expect(named?.service).toBe('web');
+  });
+});
+
+describe('failureOrder', () => {
+  const span = (service: string, from: string, to: string) => ({
+    service,
+    from: `2026-12-30T02:${from}:00Z`,
+    to: `2026-12-30T02:${to}:00Z`,
+    status: 'failing' as const,
+    text: 'down',
+  });
+  const replay = {
+    ...testReplay,
+    health: [
+      span('web', '12', '20'),
+      span('payments', '05', '08'),
+      // Back to back with the one before, so payments counts from 02:05.
+      span('payments', '08', '20'),
+      span('checkout', '10', '20'),
+      span('search', '01', '03'),
+    ],
+  };
+
+  it('lists what is unhealthy now, first to go unhealthy first', () => {
+    expect(failureOrder(replay, ms('2026-12-30T02:15:00Z'))).toEqual([
+      'payments',
+      'checkout',
+      'web',
+    ]);
+  });
+});
+
+describe('deploysOf and repositories on the map', () => {
+  const changes = [
+    change({ id: 'm', change_set_id: 's', source: 'gitlab', target: { name: 'shop/payments' } }),
+    change({
+      id: 'r',
+      change_set_id: 's',
+      service: 'payments',
+      target: { name: 'payments', namespace: 'payments', cluster: 'prod' },
+    }),
+    change({ id: 'o', source: 'gitlab', target: { name: 'shop/docs' } }),
+  ];
+
+  it('joins a repository to what its merge rolled out to', () => {
+    expect(deploysOf(changes)).toEqual([['shop/payments', 'payments']]);
+  });
+
+  it('puts the repository in that app, left of it, and one that deploys nothing outside', () => {
+    const replay = replayFromChanges(changes, ms('2026-12-30T03:00:00Z'));
+    const node = (id: string) => replay.services.find((s) => s.id === id);
+    expect(node('shop/payments')?.project).toBe('payments');
+    // Higher columns are drawn further left.
+    expect(node('shop/payments')?.column).toBeGreaterThan(node('payments')?.column ?? Infinity);
+    expect(node('shop/docs')?.column).toBe(0);
+    expect(replay.deploys).toEqual([['shop/payments', 'payments']]);
+  });
+});
+
+describe('nodeName', () => {
+  it('names a Helm release Secret after its release', () => {
+    expect(
+      nodeName(
+        change({ id: 'h', source: 'helm', target: { name: 'sh.helm.release.v1.mailer.v3' } }),
+      ),
+    ).toBe('mailer');
   });
 });
 

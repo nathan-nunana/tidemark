@@ -78,7 +78,7 @@ export function describeGap(gap: Gap): string {
 
 export interface ChangeSet {
   id: string;
-  /** The summary of the set's first event. */
+  /** The summary of its headline event. */
   title: string;
   actor: string;
   startedAt: string;
@@ -114,6 +114,14 @@ export function isOutsideCi(events: readonly Change[]): boolean {
   );
 }
 
+/**
+ * The event that names a change set: the merge it started from, as people
+ * know a change by its merge request, else its first event. Oldest first in.
+ */
+export function headline(events: readonly Change[]): Change | undefined {
+  return events.find((e) => e.action === 'merge') ?? events[0];
+}
+
 /** Groups events into change sets, newest set first. */
 export function groupChangeSets(changes: readonly Change[]): ChangeSet[] {
   const bySet = new Map<string, Change[]>();
@@ -125,11 +133,12 @@ export function groupChangeSets(changes: readonly Change[]): ChangeSet[] {
   return [...bySet.entries()]
     .map(([id, events]): ChangeSet => {
       const first = events[0];
-      if (!first) throw new Error('a change set always has an event');
+      const named = headline(events);
+      if (!first || !named) throw new Error('a change set always has an event');
       return {
         id,
-        title: first.summary,
-        actor: first.actor,
+        title: named.summary,
+        actor: named.actor,
         startedAt: first.occurred_at,
         sources: [...new Set(events.map((e) => e.source))],
         outsideCi: isOutsideCi(events),

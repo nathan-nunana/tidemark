@@ -106,13 +106,6 @@ body {
   background-image: repeating-linear-gradient(135deg, rgb(0 0 0 / 0.16) 0 2px, transparent 2px 7px);
 }
 
-/* A link carrying a change marches toward the card downstream. */
-@keyframes flow {
-  to {
-    stroke-dashoffset: -11;
-  }
-}
-
 /* Keyboard focus is white or black, so it never reads as the teal of a
    selected card. */
 :focus-visible {

@@ -405,7 +405,7 @@ describe('Replay screen', () => {
     expect(app).toHaveTextContent('Failing');
   });
 
-  it('draws links like the map is read: along a row, or down and round one corner', async () => {
+  it('draws every link from what calls toward what it calls, never back', async () => {
     stubReplay(
       Response.json({
         ...testReplay,
@@ -422,11 +422,12 @@ describe('Replay screen', () => {
       (path) => path.getAttribute('d') ?? '',
     );
     expect(shapes.length).toBeGreaterThan(0);
-    // Every link is a straight line or an elbow with one rounded corner.
-    for (const d of shapes)
-      expect(d).toMatch(/^M [\d.-]+ [\d.-]+ L [\d.-]+ [\d.-]+( Q [\d .-]+ L [\d.-]+ [\d.-]+)?$/);
-    // orders-db (data) to checkout (store) crosses apps, so it turns a corner.
-    expect(shapes.filter((d) => d.includes(' Q '))).not.toHaveLength(0);
+    // Every link is one curve that ends right of where it starts.
+    for (const d of shapes) {
+      expect(d).toMatch(/^M [\d.-]+ [\d.-]+ C( [\d.-]+){6}$/);
+      const numbers = d.slice(2).replace('C ', '').split(' ').map(Number);
+      expect(numbers.at(-2)).toBeGreaterThan(numbers[0] ?? Infinity);
+    }
   });
 
   it('lists what needs attention and picks a card from the list', async () => {
