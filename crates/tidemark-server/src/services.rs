@@ -160,6 +160,19 @@ impl Services {
             .collect()
     }
 
+    /// The service each listed resource belongs to, by resource.
+    pub fn resources(&self) -> BTreeMap<String, String> {
+        self.services
+            .iter()
+            .flat_map(|(name, service)| {
+                service
+                    .resources
+                    .iter()
+                    .map(|resource| (resource.clone(), name.clone()))
+            })
+            .collect()
+    }
+
     /// Every dependency, sorted by service and then by what it depends on.
     pub fn links(&self) -> Vec<Link> {
         self.services

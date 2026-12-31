@@ -1,5 +1,5 @@
-//! `GET /v1/service-links`: the dependencies the services file names, and the
-//! app each service is part of.
+//! `GET /v1/service-links`: the dependencies the services file names, the
+//! app each service is part of, and the service each listed resource makes up.
 
 use std::collections::BTreeMap;
 
@@ -27,6 +27,8 @@ struct LinkList {
     links: Vec<Link>,
     /// The app each service names with `project:`, by service.
     projects: BTreeMap<String, String>,
+    /// The service each `resources:` entry belongs to, by resource.
+    resources: BTreeMap<String, String>,
 }
 
 /// The whole file for anyone whose teams cover something: its entries have
@@ -40,11 +42,13 @@ async fn links(
         return Json(LinkList {
             links: Vec::new(),
             projects: BTreeMap::new(),
+            resources: BTreeMap::new(),
         });
     }
     Json(LinkList {
         links: state.services.links(),
         projects: state.services.projects(),
+        resources: state.services.resources(),
     })
 }
 
@@ -77,11 +81,11 @@ mod tests {
     async fn serves_the_files_links_and_none_without_one() {
         let mut state = AppState::new(memory_store().await, None);
         let (_, body) = send(state.clone(), get()).await;
-        assert_eq!(body, json!({"links": [], "projects": {}}));
+        assert_eq!(body, json!({"links": [], "projects": {}, "resources": {}}));
 
         state.services = Arc::new(
             Services::parse(
-                "services:\n  checkout:\n    project: storefront\n    depends_on: [orders]\n",
+                "services:\n  checkout:\n    project: storefront\n    depends_on: [orders]\n    resources: [checkout-sg]\n",
             )
             .unwrap(),
         );
@@ -91,6 +95,7 @@ mod tests {
             json!({
                 "links": [{"from": "checkout", "to": "orders"}],
                 "projects": {"checkout": "storefront"},
+                "resources": {"checkout-sg": "checkout"},
             })
         );
     }
