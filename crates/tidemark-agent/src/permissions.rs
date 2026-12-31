@@ -10,7 +10,7 @@ use k8s_openapi::api::authorization::v1::{
 use kube::{Api, api::PostParams};
 
 /// The types the agent watches, as API group and resource.
-const WATCHED: [(&str, &str); 7] = [
+const WATCHED: [(&str, &str); 8] = [
     ("apps", "deployments"),
     ("apps", "statefulsets"),
     ("apps", "daemonsets"),
@@ -18,6 +18,7 @@ const WATCHED: [(&str, &str); 7] = [
     ("", "configmaps"),
     ("", "nodes"),
     ("autoscaling", "horizontalpodautoscalers"),
+    ("argoproj.io", "applications"),
 ];
 
 const WRITES: [&str; 5] = ["create", "update", "patch", "delete", "deletecollection"];
@@ -114,7 +115,7 @@ mod tests {
     #[test]
     fn asks_about_writes_on_watched_types_and_secret_reads() {
         let asked: Vec<String> = unwanted().map(|p| p.to_string()).collect();
-        assert_eq!(asked.len(), 7 * 5 + 3);
+        assert_eq!(asked.len(), 8 * 5 + 3);
         for expected in [
             "create deployments.apps",
             "deletecollection horizontalpodautoscalers.autoscaling",

@@ -27,6 +27,7 @@ use tidemark_core::{Collector, IncomingChange, Redactor, Source, Target};
 use time::OffsetDateTime;
 
 use crate::{
+    argocd::Syncs,
     configmap::Hasher,
     diff,
     health::Health,
@@ -35,7 +36,7 @@ use crate::{
 };
 
 /// The label Tidemark reads a change's service from.
-const SERVICE_LABEL: &str = "app.kubernetes.io/name";
+pub const SERVICE_LABEL: &str = "app.kubernetes.io/name";
 
 #[derive(Debug)]
 pub struct Tracker<K> {
@@ -50,6 +51,8 @@ pub struct Tracker<K> {
     known: HashMap<String, Known>,
     /// The list in progress, until `InitDone` replaces `known` with it.
     listing: Option<HashMap<String, Known>>,
+    /// Argo CD's syncs, which a change Argo CD wrote joins.
+    syncs: Syncs,
     _kind: PhantomData<K>,
 }
 
@@ -128,8 +131,14 @@ impl<K: Watched> Tracker<K> {
             listed: false,
             known: HashMap::new(),
             listing: None,
+            syncs: Syncs::default(),
             _kind: PhantomData,
         }
+    }
+
+    pub fn joining(mut self, syncs: Syncs) -> Self {
+        self.syncs = syncs;
+        self
     }
 
     fn known_of(&self, object: &K) -> Known {
@@ -221,8 +230,11 @@ impl<K: Watched> Tracker<K> {
             ("update", Some(diff)) => summarise(diff),
             _ => format!("{action}d"),
         };
+        let occurred_at = occurred_at(object, action, now);
+        let mut revisions = object.revisions();
+        revisions.extend(self.syncs.revision_for(object.meta(), occurred_at));
         IncomingChange {
-            occurred_at: occurred_at(object, action, now),
+            occurred_at,
             source: Self::SOURCE,
             kind,
             action: action.to_owned(),
@@ -247,7 +259,7 @@ impl<K: Watched> Tracker<K> {
                 &object.resource_version().unwrap_or_default(),
                 action == "delete",
             ),
-            revisions: object.revisions(),
+            revisions,
             found_late: false,
         }
     }
@@ -343,10 +355,11 @@ pub async fn run<K: Watched>(
     cluster: Arc<str>,
     hasher: Hasher,
     offline_since: Option<OffsetDateTime>,
+    syncs: Syncs,
     buffer: Buffer,
     health: Health,
 ) {
-    let mut tracker = Tracker::<K>::new(cluster, hasher, offline_since);
+    let mut tracker = Tracker::<K>::new(cluster, hasher, offline_since).joining(syncs);
     let kind = K::kind(&()).into_owned();
     let mut events = watcher(Api::<K>::all(client), watcher::Config::default())
         .default_backoff()
@@ -623,6 +636,57 @@ mod tests {
             Some(vec![at("2026-12-30T01:50:00Z"), at("2026-12-30T01:58:30Z")]);
         let change = tracker.collect(Event::Apply(updated), NOW).pop().unwrap();
         assert_eq!(change.occurred_at, datetime!(2026-12-30 01:58:30 UTC));
+    }
+
+    #[test]
+    fn a_rollout_argo_cd_wrote_during_a_sync_joins_it() {
+        use crate::argocd::tests as argo;
+
+        let syncs = Syncs::default();
+        let mut apps = argo::listed(&syncs);
+        apps.collect(
+            Event::Apply(argo::application(&argo::sync("Running", None))),
+            NOW,
+        );
+        let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1")]).joining(syncs);
+
+        let mut synced = named(deployment("payments:1.43", 3), "2");
+        synced
+            .metadata
+            .labels
+            .get_or_insert_default()
+            .insert("app.kubernetes.io/instance".into(), "payments".into());
+        synced.metadata.managed_fields = Some(vec![ManagedFieldsEntry {
+            time: Some(Time("2026-12-30T11:58:20Z".parse().unwrap())),
+            ..ManagedFieldsEntry::default()
+        }]);
+        let change = tracker.collect(Event::Apply(synced), NOW).pop().unwrap();
+        assert!(
+            change
+                .revisions
+                .contains(&"argocd-sync:prod/argocd/payments/1798631880".to_owned()),
+            "{:?}",
+            change.revisions
+        );
+
+        // A change made outside the sync doesn't join it.
+        let mut later = named(deployment("payments:1.44", 3), "3");
+        later
+            .metadata
+            .labels
+            .get_or_insert_default()
+            .insert("app.kubernetes.io/instance".into(), "payments".into());
+        later.metadata.managed_fields = Some(vec![ManagedFieldsEntry {
+            time: Some(Time("2026-12-30T11:57:00Z".parse().unwrap())),
+            ..ManagedFieldsEntry::default()
+        }]);
+        let change = tracker.collect(Event::Apply(later), NOW).pop().unwrap();
+        assert!(
+            change
+                .revisions
+                .iter()
+                .all(|r| !r.starts_with("argocd-sync:"))
+        );
     }
 
     #[test]

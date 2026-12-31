@@ -18,6 +18,8 @@ pub struct AppState {
     /// Bearer token Alertmanager and Grafana send to `/v1/alerts`. Alerts are
     /// off without one.
     pub alert_token: Option<Arc<str>>,
+    /// Bearer token CI sends with Terraform applies. They are off without one.
+    pub terraform_token: Option<Arc<str>>,
     /// Secret GitLab sends in `X-Gitlab-Token`. GitLab webhooks are off without one.
     pub gitlab_secret: Option<Arc<str>>,
     /// Secret PagerDuty signs its webhooks with. They are off without one.
@@ -46,6 +48,7 @@ impl AppState {
                 .filter(|token| !token.trim().is_empty())
                 .map(Into::into),
             alert_token: None,
+            terraform_token: None,
             gitlab_secret: None,
             pagerduty_secret: None,
             demo: None,

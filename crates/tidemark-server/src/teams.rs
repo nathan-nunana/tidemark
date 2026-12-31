@@ -207,8 +207,8 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Limited(grants) => match source {
-                Source::Kubernetes => !grants.clusters.is_empty(),
-                Source::Cloudtrail => !grants.aws_accounts.is_empty(),
+                Source::Kubernetes | Source::Argocd => !grants.clusters.is_empty(),
+                Source::Cloudtrail | Source::Terraform => !grants.aws_accounts.is_empty(),
                 Source::Gitlab => !grants.gitlab.is_empty(),
                 _ => false,
             },

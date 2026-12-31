@@ -56,6 +56,12 @@ alerts:
   existingSecret: ""
   key: token
 
+# Terraform applies from CI. Secret holding the bearer token CI sends to
+# /v1/terraform/applies.
+terraform:
+  existingSecret: ""
+  key: token
+
 # PagerDuty webhooks. Secret holding the subscription's signing secret.
 pagerduty:
   existingSecret: ""
@@ -76,7 +82,7 @@ service:
   type: ClusterIP
   # UI and read API; only in the Service when OIDC is on.
   port: 7800
-  # Agents, GitLab and PagerDuty webhooks, and alerts.
+  # Agents, GitLab and PagerDuty webhooks, alerts and Terraform applies.
   intakePort: 7801
 
 resources: {}
