@@ -47,8 +47,9 @@ serviceAccount:
   annotations: {}
 
 # The agent keeps hashes, not objects, and decodes one Helm release at a time
-# (at most 32 MiB), so it runs in tens of MiB. The limit stops a flood of
-# crafted release Secrets from taking the node's memory.
+# (at most 32 MiB of text, counted before any tree is built), so it runs in
+# tens of MiB and a crafted release peaks near 50 MiB. The limit stops a
+# flood of release Secrets from taking the node's memory.
 resources:
   requests:
     cpu: 10m

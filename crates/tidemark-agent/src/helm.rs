@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     io::Read,
     sync::Arc,
 };
@@ -27,8 +28,11 @@ use kube::{
     Api, ResourceExt,
     runtime::{WatchStreamExt, watcher},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Value, json, value::RawValue};
 use tidemark_core::{Collector, IncomingChange, Kind, Source, Target};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -50,9 +54,14 @@ const MAX_RELEASE_BYTES: u64 = 32 << 20;
 
 /// Most values nodes, and bytes of their paths, kept as a hash per leaf.
 /// Past either a release's values are kept as one hash, so a huge values
-/// tree can't fill the agent's memory or the diff.
+/// tree can't fill the agent's memory or the diff. They are counted while
+/// reading the text, before any tree is built: a tree of small values takes
+/// many times its text in memory.
 const MAX_NODES: usize = 10_000;
 const MAX_PATH_BYTES: usize = 1 << 20;
+/// Release Secrets per page of the first list. Each can be 1 MiB, so the
+/// default of 500 could take far more memory than the agent is given.
+const LIST_PAGE_SIZE: u32 = 16;
 /// Largest diff sent as it is; a larger one says only that values changed.
 const MAX_DIFF_BYTES: usize = 256 << 10;
 
@@ -60,16 +69,17 @@ const MAX_DIFF_BYTES: usize = 256 << 10;
 /// chart's templates and default values and the rendered manifest included,
 /// is skipped while parsing.
 #[derive(Deserialize)]
-struct Release {
+struct Release<'a> {
     name: String,
     namespace: String,
     version: u32,
     #[serde(default)]
     info: Info,
     chart: Option<Chart>,
-    /// The values given at install or upgrade, without the chart's defaults.
-    #[serde(default)]
-    config: Value,
+    /// The values given at install or upgrade, without the chart's defaults,
+    /// as their text: a tree is built only once they are known to be small.
+    #[serde(borrow)]
+    config: Option<&'a RawValue>,
 }
 
 #[derive(Default, Deserialize)]
@@ -150,7 +160,8 @@ impl Tracker {
 
     /// Keeps a revision, and returns it when it has just finished deploying.
     fn seen(&mut self, secret: &Secret, now: OffsetDateTime) -> Option<(String, u32)> {
-        let release = decode(secret)?;
+        let json = decode(secret)?;
+        let release: Release = serde_json::from_slice(&json).ok()?;
         // Anyone who can write a Secret here can write any release into it,
         // so it must name the namespace and object that hold it.
         let namespace = secret.namespace()?;
@@ -174,16 +185,17 @@ impl Tracker {
                 .chart
                 .and_then(|c| c.metadata)
                 .and_then(|m| Some(format!("{}-{}", m.name?, m.version?))),
-            values: if small_enough(&release.config) {
-                self.hasher.hash_leaves(&release.config)
-            } else {
-                // Too many to keep a hash each; the diff says only that the
-                // values changed.
-                Value::String(
-                    self.hasher
-                        .hash_leaves(&Value::String(release.config.to_string()))
-                        .to_string(),
-                )
+            values: match release.config {
+                None => self.hasher.hash_leaves(&Value::Null),
+                Some(config) => match small_enough(config)
+                    .then(|| serde_json::from_str::<Value>(config.get()).ok())
+                    .flatten()
+                {
+                    Some(config) => self.hasher.hash_leaves(&config),
+                    // Too many to keep a hash each; the diff says only that
+                    // the values changed.
+                    None => Value::String(self.hasher.hash("", config.get().as_bytes())),
+                },
             },
         };
         let started = revision.deployed.unwrap_or(now);
@@ -367,9 +379,9 @@ impl Collector for Tracker {
     }
 }
 
-/// The release a Secret holds, decoded: Kubernetes' base64 is undone by the
-/// client, and Helm adds its own base64 around gzipped JSON.
-fn decode(secret: &Secret) -> Option<Release> {
+/// The JSON of the release a Secret holds: Kubernetes' base64 is undone by
+/// the client, and Helm adds its own base64 around gzipped JSON.
+fn decode(secret: &Secret) -> Option<Vec<u8>> {
     if secret.type_.as_deref() != Some(RELEASE_TYPE) {
         return None;
     }
@@ -385,7 +397,7 @@ fn decode(secret: &Secret) -> Option<Release> {
     } else {
         bytes
     };
-    serde_json::from_slice(&json).ok()
+    Some(json)
 }
 
 /// A release Secret's release and version, from the labels Helm gives it.
@@ -396,43 +408,128 @@ fn name_and_version(secret: &Secret) -> Option<(String, u32)> {
     Some((format!("{}/{name}", secret.namespace()?), version))
 }
 
-/// Whether `value` is small enough to keep a hash per leaf: at most
+/// Whether values are small enough to keep a hash per leaf: at most
 /// [`MAX_NODES`] objects, lists and leaves, whose paths take at most
-/// [`MAX_PATH_BYTES`] in all. Stops counting once either is passed.
-fn small_enough(value: &Value) -> bool {
-    let mut nodes = 0;
-    let mut path_bytes = 0;
-    let mut stack = vec![(value, 0)];
-    while let Some((value, path)) = stack.pop() {
-        nodes += 1;
-        path_bytes += path;
-        if nodes > MAX_NODES || path_bytes > MAX_PATH_BYTES {
-            return false;
-        }
-        let children = match value {
-            Value::Object(map) => map.len(),
-            Value::Array(items) => items.len(),
-            _ => 0,
-        };
-        if nodes + stack.len() + children > MAX_NODES {
-            return false;
-        }
-        match value {
-            // A segment is `/` and the key, which JSON can write six times
-            // as long (`\u0001` for each control byte).
-            Value::Object(map) => {
-                stack.extend(map.iter().map(|(k, v)| (v, path + 1 + 6 * k.len())));
-            }
-            Value::Array(items) => stack.extend(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| (v, path + 1 + i.to_string().len())),
-            ),
-            _ => {}
+/// [`MAX_PATH_BYTES`] in all. Reads the text and stops once either is passed.
+fn small_enough(config: &RawValue) -> bool {
+    let mut budget = Budget::default();
+    let mut reader = serde_json::Deserializer::from_str(config.get());
+    Counter {
+        budget: &mut budget,
+        path: 0,
+    }
+    .deserialize(&mut reader)
+    .is_ok()
+}
+
+#[derive(Default)]
+struct Budget {
+    nodes: usize,
+    path_bytes: usize,
+}
+
+/// Counts one node and everything under it, keeping nothing. `path` is the
+/// most bytes its path can take.
+struct Counter<'b> {
+    budget: &'b mut Budget,
+    path: usize,
+}
+
+impl Counter<'_> {
+    fn child(&mut self, segment: usize) -> Counter<'_> {
+        Counter {
+            budget: self.budget,
+            path: self.path + 1 + segment,
         }
     }
-    true
+}
+
+impl<'de> DeserializeSeed<'de> for Counter<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<(), D::Error> {
+        self.budget.nodes += 1;
+        self.budget.path_bytes += self.path;
+        if self.budget.nodes > MAX_NODES || self.budget.path_bytes > MAX_PATH_BYTES {
+            return Err(de::Error::custom("too many values"));
+        }
+        reader.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Counter<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        let mut index = 0_usize;
+        while items
+            .next_element_seed(self.child(index.to_string().len()))?
+            .is_some()
+        {
+            index += 1;
+        }
+        Ok(())
+    }
+
+    // A segment is `/` and the key, which JSON can write six times as long
+    // (`\u0001` for each control byte).
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key_seed(KeyLength)? {
+            map.next_value_seed(self.child(6 * key))?;
+        }
+        Ok(())
+    }
+}
+
+/// A key's length, without keeping it.
+struct KeyLength;
+
+impl<'de> DeserializeSeed<'de> for KeyLength {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<usize, D::Error> {
+        reader.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for KeyLength {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<usize, E> {
+        Ok(key.len())
+    }
 }
 
 fn time(text: Option<&str>) -> Option<OffsetDateTime> {
@@ -446,7 +543,9 @@ pub async fn run(namespace: String, w: crate::Watch) {
     let buffer = w.buffer;
     let client = w.client;
     let api = Api::<Secret>::namespaced(client, &namespace);
-    let config = watcher::Config::default().fields(&format!("type={RELEASE_TYPE}"));
+    let config = watcher::Config::default()
+        .fields(&format!("type={RELEASE_TYPE}"))
+        .page_size(LIST_PAGE_SIZE);
     let mut events = watcher(api, config).default_backoff().boxed();
     while let Some(event) = events.next().await {
         match event {
@@ -495,8 +594,13 @@ pub(crate) mod tests {
             "config": config,
             "manifest": "apiVersion: v1\nkind: Secret\ndata:\n  password: c2VjcmV0",
         });
+        holding(version, &release.to_string())
+    }
+
+    /// A release Secret holding `release`, a release's JSON.
+    fn holding(version: u32, release: &str) -> Secret {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(release.to_string().as_bytes()).unwrap();
+        gz.write_all(release.as_bytes()).unwrap();
         let encoded = STANDARD.encode(gz.finish().unwrap());
         let mut secret = Secret {
             type_: Some(RELEASE_TYPE.to_owned()),
@@ -694,22 +798,26 @@ pub(crate) mod tests {
         assert_ne!(first.raw_ref, second.raw_ref);
     }
 
+    fn small(values: &Value) -> bool {
+        small_enough(&serde_json::value::to_raw_value(values).unwrap())
+    }
+
     #[test]
     fn huge_values_are_kept_as_one_hash() {
         let many: Vec<u32> = (0..20_000).collect();
-        assert!(!small_enough(&json!({ "a": many })));
-        assert!(small_enough(&values("x", 2)));
+        assert!(!small(&json!({ "a": many })));
+        assert!(small(&values("x", 2)));
         // Empty containers count, and so do long paths.
-        assert!(!small_enough(&json!({ "a": vec![json!({}); 20_000] })));
+        assert!(!small(&json!({ "a": vec![json!({}); 20_000] })));
         let long = "k".repeat(1 << 16);
         let mut deep = json!(1);
         for _ in 0..20 {
             deep = json!({ long.clone(): deep });
         }
-        assert!(!small_enough(&deep));
+        assert!(!small(&deep));
         // Control characters count at their escaped size.
         let control = "\u{1}".repeat(1 << 16);
-        assert!(!small_enough(&json!({ control.clone(): { control: 1 } })));
+        assert!(!small(&json!({ control.clone(): { control: 1 } })));
         let mut tracker = listed(&Syncs::default());
         let change = tracker
             .collect(
@@ -735,5 +843,39 @@ pub(crate) mod tests {
             tracker.collect(Event::Delete(secret(version, "deployed", &json!({}))), NOW);
         }
         assert!(tracker.releases.is_empty());
+    }
+
+    /// A release Secret is at most 1 MiB, but its gzip can hold 32 MiB of
+    /// values text, which as a tree would take several hundred MiB.
+    #[test]
+    fn dense_values_are_counted_without_building_them() {
+        let release = secret(2, "deployed", &json!("CONFIG"));
+        let json = String::from_utf8(decode(&release).unwrap()).unwrap();
+        let (before, after) = json.split_once("\"CONFIG\"").unwrap();
+        // Written straight into the gzip, so the test itself stays small.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(before.as_bytes()).unwrap();
+        gz.write_all(b"[").unwrap();
+        let zeros = "0,".repeat(1 << 16);
+        let size = usize::try_from(MAX_RELEASE_BYTES).unwrap();
+        for _ in 0..(size - 1024) / zeros.len() {
+            gz.write_all(zeros.as_bytes()).unwrap();
+        }
+        gz.write_all(b"0]").unwrap();
+        gz.write_all(after.as_bytes()).unwrap();
+        let encoded = STANDARD.encode(gz.finish().unwrap());
+        assert!(encoded.len() < 1 << 20);
+        let mut held = release;
+        held.data
+            .as_mut()
+            .unwrap()
+            .insert("release".to_owned(), ByteString(encoded.into_bytes()));
+
+        let mut tracker = listed(&Syncs::default());
+        let change = tracker.collect(Event::Apply(held), NOW).pop().unwrap();
+        let diff = change.diff.unwrap().to_string();
+        assert!(diff.contains("/values"), "{diff}");
+        let kept = &tracker.releases["shop/payments"][&2].values;
+        assert!(kept.as_str().unwrap().starts_with("hmac-sha256:"), "{kept}");
     }
 }
