@@ -1,0 +1,37 @@
+# Who may send what, for --senders-file. Each sender has a token or secret of
+# its own, and the server keeps only its SHA-256, so the file holds no tokens
+# and can live in a ConfigMap or in Git. Make a token and its hash with:
+#
+#   token=$(openssl rand -hex 32)
+#   printf %s "$token" | shasum -a 256 | cut -d' ' -f1
+#
+# A token listed here writes only what its entry allows; anything else gets
+# 403. To rotate one, replace its hash and the secret where it's used, then
+# restart the server. No token may appear twice.
+
+# Each cluster's agent. Its token writes changes, heartbeats and health
+# reports only for this cluster, and only from the sources an agent watches
+# (Kubernetes, Argo CD, Flux and Helm). The name must match the agent's
+# --cluster. Put the token in that cluster's tidemark-ingest Secret.
+clusters:
+  - name: prod-eu-1
+    token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - name: staging
+    token_sha256: 1111111111111111111111111111111111111111111111111111111111111111
+
+# Each CI job that posts Terraform applies to /v1/terraform/applies. Its token
+# posts only with aws_account set to one of these, so a job can't write an
+# apply into another team's account. The user in the query string is still
+# whatever the job says.
+terraform:
+  - name: payments-infra
+    token_sha256: 2222222222222222222222222222222222222222222222222222222222222222
+    aws_accounts: ["111122223333"]
+
+# Each GitLab webhook. Its secret, sent as X-Gitlab-Token, sends merges,
+# pipelines and deployments only for projects under these group or project
+# paths. Give each group's hook its own secret.
+gitlab:
+  - name: payments
+    secret_sha256: 3333333333333333333333333333333333333333333333333333333333333333
+    paths: [payments]

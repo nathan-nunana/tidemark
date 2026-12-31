@@ -1,0 +1,11 @@
+{{- if .Values.senders }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tidemark.name" . }}-senders
+  labels:
+    {{- include "tidemark.labels" . | nindent 4 }}
+data:
+  senders.yaml: |
+    {{- .Values.senders | nindent 4 }}
+{{- end }}

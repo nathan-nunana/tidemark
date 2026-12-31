@@ -45,13 +45,13 @@ token=$(openssl rand -hex 32)
 kubectl -n "$ns" create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n "$ns" create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
 # The server knows the agent's token only by its hash, bound to the cluster.
-cluster_tokens=$(printf 'clusters:\n  - name: kind\n    token_sha256: %s\n' \
+senders=$(printf 'clusters:\n  - name: kind\n    token_sha256: %s\n' \
   "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)")
 unset token
 
 helm install tidemark deploy/helm/tidemark --namespace "$ns" --wait --timeout 3m \
   --set image.repository=tidemark,image.tag=helm-test \
-  --set-string clusterTokens="$cluster_tokens" ||
+  --set-string senders="$senders" ||
   fail "the server chart did not become ready"
 echo "PASS: the server chart installed and is ready"
 

@@ -60,17 +60,17 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | --- | --- | --- |
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
-| `--cluster-tokens-file` | `TIDEMARK_CLUSTER_TOKENS_FILE` | None. Each cluster's agent token as a SHA-256 hash, so a token writes for its own cluster only and only what an agent watches. See [deploy/cluster-tokens.example.yaml](deploy/cluster-tokens.example.yaml) |
-| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. One token that writes for any cluster and source; prefer `--cluster-tokens-file`. Without either, `POST /v1/events` answers 503 |
+| `--senders-file` | `TIDEMARK_SENDERS_FILE` | None. The SHA-256 of each cluster's agent token, each CI job's Terraform token and each GitLab hook's secret, with the cluster, AWS accounts or GitLab paths each may write for. See [deploy/senders.example.yaml](deploy/senders.example.yaml) |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. One token that writes for any cluster and source; prefer `--senders-file`. Without either, `POST /v1/events` answers 503 |
 | `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents, GitLab and GitHub send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `/v1/webhooks/github`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
-| `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
+| `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. One secret token every GitLab webhook may send, for any project; prefer one per hook in `--senders-file`. Needs `--intake-listen`; without either, GitLab webhooks answer 503 |
 | `--github-webhook-secret` | `TIDEMARK_GITHUB_WEBHOOK_SECRET` | None. The secret GitHub signs each webhook with. Needs `--intake-listen`; without it, GitHub webhooks answer 503 |
 | `--alert-token` | `TIDEMARK_ALERT_TOKEN` | None. The bearer token Alertmanager and Grafana send to `POST /v1/alerts`. Without it, alerts answer 503 |
 | `--slack-webhook-url` | `TIDEMARK_SLACK_WEBHOOK_URL` | None. A Slack incoming webhook. Each firing alert's top 3 causes are posted there within 15 seconds, and again 5 and 15 minutes after it started when they change. Every alert goes there, whatever the teams |
 | `--pagerduty-api-token` | `TIDEMARK_PAGERDUTY_API_TOKEN` | None. A PagerDuty REST API key. PagerDuty incidents get a note with their top 3 causes, posted again as for Slack. Needs `--pagerduty-from` |
 | `--pagerduty-from` | `TIDEMARK_PAGERDUTY_FROM` | The email of the PagerDuty user the notes are written as |
 | `--pagerduty-api-url` | `TIDEMARK_PAGERDUTY_API_URL` | `https://api.pagerduty.com`; `https://api.eu.pagerduty.com` for an EU account |
-| `--terraform-token` | `TIDEMARK_TERRAFORM_TOKEN` | None. The bearer token CI sends to `POST /v1/terraform/applies`. Without it, applies answer 503 |
+| `--terraform-token` | `TIDEMARK_TERRAFORM_TOKEN` | None. One bearer token CI may send to `POST /v1/terraform/applies`, for any AWS account; prefer one per CI job in `--senders-file`. Without either, applies answer 503 |
 | `--pagerduty-webhook-secret` | `TIDEMARK_PAGERDUTY_WEBHOOK_SECRET` | None. The secret PagerDuty signs its webhooks with. Needs `--intake-listen`; without it, PagerDuty webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
@@ -110,8 +110,8 @@ kubectl create namespace tidemark
 token=$(openssl rand -hex 32)
 kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key=$(openssl rand -hex 32)
-printf 'clusters:\n  - name: prod-eu-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" > cluster-tokens.yaml
-helm install tidemark deploy/helm/tidemark -n tidemark --set-file clusterTokens=cluster-tokens.yaml
+printf 'clusters:\n  - name: prod-eu-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" > senders.yaml
+helm install tidemark deploy/helm/tidemark -n tidemark --set-file senders=senders.yaml
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
   --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark.svc:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
@@ -126,7 +126,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | Flag | Environment variable | What it is |
 | --- | --- | --- |
 | `--server-url` | `TIDEMARK_SERVER_URL` | The server's intake URL. `https://`, or `http://` only to the agent's own pod or a Service in its cluster, such as `http://tidemark.tidemark.svc:7801`. Redirects aren't followed |
-| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | This cluster's token, whose hash the server's `--cluster-tokens-file` lists under the same `--cluster` |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | This cluster's token, whose hash the server's `--senders-file` lists under the same `--cluster` |
 | `--cluster` | `TIDEMARK_CLUSTER` | The name the cluster is shown under |
 | `--hmac-key` | `TIDEMARK_HMAC_KEY` | 32 bytes or more, for example from `openssl rand -hex 32`. Keep it the same across restarts |
 | `--audit-log-group` | `TIDEMARK_AUDIT_LOG_GROUP` | Optional. An EKS cluster's CloudWatch Logs group, such as `/aws/eks/prod/cluster`. Needs the cluster's `audit` log type turned on, and `logs:FilterLogEvents` on the group through IRSA or Pod Identity |

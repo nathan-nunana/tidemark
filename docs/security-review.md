@@ -42,7 +42,7 @@ Out of scope:
 - An AI agent with an agent token, and anyone who can put text in front of it.
 - Someone who can write objects in a watched cluster, such as a namespace developer, but who can't read Secrets.
 - An admin of a low-trust cluster, such as dev, who can read the agent's Secrets there.
-- A holder of one shared write secret: the GitLab webhook secret (every project maintainer who set it up) or the Terraform token (anyone who can read CI variables).
+- A holder of one write secret: a GitLab webhook secret (every maintainer who set up that hook) or a Terraform token (anyone who can read that CI job's variables). With the senders file each is bound to its own paths or accounts (M3).
 - An IAM principal in a watched AWS account with `events:PutEvents`.
 - Someone on the network path between clusters, CI and the intake.
 - A compromised dependency or GitHub Action.
@@ -67,8 +67,8 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | TB1 | Browser to read listener | Session cookie: 32 random bytes, stored as SHA-256, 12 hours, `__Host-`, Secure, HttpOnly, SameSite=Lax over HTTPS | `require_reader` on every read route, team scope in SQL with bound values or in Rust filters, 404 outside scope | Without OIDC the listener must be loopback and the Host header a loopback name. TLS is the Ingress's job |
 | TB2 | `tm` and `tm mcp` to read listener | Agent token, looked up by SHA-256 in the teams file | Union of the agent's teams, never admin | `tm` refuses plain HTTP off loopback and doesn't follow redirects |
 | TB3 | Server to OIDC provider | PKCE S256, single-use state tied to a cookie, nonce, `at_hash` | Groups claim maps to teams | Redirects not followed. Callback always lands on `/` |
-| TB4 | Agent to intake | Each cluster's own ingest token, known to the server by its hash (`--cluster-tokens-file`); the older shared `--ingest-token` still works | A cluster's token writes only its own cluster's changes, actors, heartbeats and health, from agent sources only. The actor of a Kubernetes change is still whatever its own agent says | H2 fixed; see M1 |
-| TB5 | Webhooks and CI to intake | GitHub and PagerDuty: HMAC. GitLab, Alertmanager, Grafana, Terraform: shared bearer secrets, compared in constant time | None. GitLab and Terraform senders name their own actor and target | Body limits per route. Intake serves no read routes |
+| TB4 | Agent to intake | Each cluster's own ingest token, known to the server by its hash (`--senders-file`); the older shared `--ingest-token` still works | A cluster's token writes only its own cluster's changes, actors, heartbeats and health, from agent sources only. The actor of a Kubernetes change is still whatever its own agent says | H2 fixed; see M1 |
+| TB5 | Webhooks and CI to intake | GitHub and PagerDuty: HMAC. Alertmanager, Grafana: shared bearer secrets, compared in constant time. GitLab and Terraform: a secret per hook or CI job from the senders file, or the older shared one | With the senders file, a GitLab secret sends only for its paths and a Terraform token only for its AWS accounts. The actor inside them is still what the sender says | Body limits per route. Intake serves no read routes |
 | TB6 | SQS to server | IAM on the queue, queue policy pinned to the rule's ARN | The rule and the server accept only an `aws.` source, which `PutEvents` can't send | Request parameters are never stored. M2 fixed |
 | TB7 | Kubernetes API to agent | ServiceAccount token | get, list and watch only. Secrets only through a per-namespace Role when `helm.namespaces` is set | Helm Secrets are filtered to `type=helm.sh/release.v1`, and a release must match its Secret's name and namespace |
 | TB7a | Audit webhook to agent | Bearer, checked before the body is read | None | rustls, 32 MiB limit. The chart doesn't expose it yet |
@@ -84,7 +84,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Agent hashes env values and credential args; redactor masks env value ops | Fixed: H1 |
 | T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide; the agent refuses plain HTTP off its cluster and follows no redirects | Fixed in the agent: M1. The intake relies on the Ingress |
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN; `aws.` source required by the rule and the server | Fixed: M2 |
-| T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Constant-time secret check | Yes: M3 |
+| T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Secrets bound to paths and accounts in the senders file | Fixed: M3, unless the shared secrets are still set; actors within a sender's own part are as claimed |
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | `limit` on changes only | Yes: M4 |
 | T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Rows expire after 10 minutes | Yes: M5 |
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | Error logged | Yes: M6 |
@@ -119,7 +119,7 @@ Verify: An agent test diffs two Deployments that differ only in one env value, `
 
 ### [HIGH] H2: One ingest token writes as any cluster, any source and any actor
 
-Status: fixed on the `docs/security-review` branch for installs that use `--cluster-tokens-file`. Each cluster's token is listed by its SHA-256 hash with the cluster it writes for (`cluster_tokens.rs`). `/v1/events` refuses with 403 a change from a source other than Kubernetes, Argo CD, Flux or Helm, one that names an AWS account, region or ARN, and one whose `target.cluster`, `raw_ref` or cluster-scoped revision (`argocd-sync:`, `flux-apply:`, `helm-release:`) names another cluster, so a token can't take the key another cluster's change will arrive under or join another cluster's sync. Any other revision than a commit SHA, a `sha256:` digest or the token's own syncs is dropped, so a cluster's change can't join a GitLab pipeline or GitHub run; it is dropped rather than refused so an agent doesn't retry a batch forever. `/v1/actors`, `/v1/heartbeat` and `/v1/health-reports` refuse another cluster the same way. The server tests in the verify step are in place. The shared `--ingest-token` still writes for any cluster, and the server logs a warning at startup while it is set. Not done: logging a `raw_ref` conflict whose content differs. Commit SHAs and image digests in `revisions` are shared across clusters by design, so a cluster's change can still name another cluster's commit and join that commit's change set, though it shows its own cluster there; limiting which sets a cluster's change may join is a store change we haven't made.
+Status: fixed on the `docs/security-review` branch for installs that use `--senders-file`. Each cluster's token is listed by its SHA-256 hash with the cluster it writes for (`senders.rs`). `/v1/events` refuses with 403 a change from a source other than Kubernetes, Argo CD, Flux or Helm, one that names an AWS account, region or ARN, and one whose `target.cluster`, `raw_ref` or cluster-scoped revision (`argocd-sync:`, `flux-apply:`, `helm-release:`) names another cluster, so a token can't take the key another cluster's change will arrive under or join another cluster's sync. Any other revision than a commit SHA, a `sha256:` digest or the token's own syncs is dropped, so a cluster's change can't join a GitLab pipeline or GitHub run; it is dropped rather than refused so an agent doesn't retry a batch forever. `/v1/actors`, `/v1/heartbeat` and `/v1/health-reports` refuse another cluster the same way. The server tests in the verify step are in place. The shared `--ingest-token` still writes for any cluster, and the server logs a warning at startup while it is set. Not done: logging a `raw_ref` conflict whose content differs. Commit SHAs and image digests in `revisions` are shared across clusters by design, so a cluster's change can still name another cluster's commit and join that commit's change set, though it shows its own cluster there; limiting which sets a cluster's change may join is a store change we haven't made.
 
 Location: `crates/tidemark-server/src/api/ingest.rs:46` (no binding between token and cluster or source), `store.rs` `ON CONFLICT (source, raw_ref) DO NOTHING` (first writer wins), `deploy/helm/tidemark-agent/values.yaml` and `docs/install.md` (the same token in every cluster).
 
@@ -156,6 +156,8 @@ Fix: Add `source = [{ prefix = "aws." }]` to both rules, since custom events can
 Verify: `terraform plan` shows the new pattern. A server test where an envelope with `source: "custom"` yields no change.
 
 ### [MEDIUM] M3: GitLab and Terraform senders name their own actor and target
+
+Status: fixed on the `docs/security-review` branch for installs that use the senders file. `--cluster-tokens-file` became `--senders-file` (`senders.rs`), which also lists each CI job's Terraform token with its `aws_accounts` and each GitLab hook's secret with its `paths`. An apply whose `aws_account` isn't one of the token's gets 403, as does one with none, and a GitLab change for a project outside the secret's paths gets 403. The verify test is in place, with one for GitLab. We chose binding over verifying CI's OIDC ID token: it needs no issuer setup and works outside GitLab, but the `user` in the query string and the user in a GitLab payload are still what the sender says, within its own accounts or paths. `--terraform-token` and `--gitlab-webhook-secret` still write for anything, and the server warns while they are set.
 
 Location: `crates/tidemark-server/src/api/webhooks.rs:133` (GitLab bodies are unsigned and the actor is the payload's user), `crates/tidemark-server/src/terraform.rs:127` (actor and account come from the query string).
 
@@ -345,7 +347,7 @@ Verify: A test that URLs in the message are inside backticks.
 
 ## 8. Assumptions and open questions
 
-- **One trust domain or many?** Each cluster's agent now has its own token (H2), but the GitLab and Terraform secrets are still shared by every sender. M3 assumes an install serves several teams that don't trust each other's clusters, as the teams file suggests. If one install is meant to be one trust domain, those become documented limits.
+- **One trust domain or many?** H2 and M3 assume an install serves several teams that don't trust each other's clusters, accounts and projects, as the teams file suggests. The senders file now gives each cluster, CI job and GitLab hook its own secret; the shared flags remain for an install that is one trust domain.
 - **TLS in front of the intake.** The install guide puts both listeners behind an Ingress with an ACM certificate and says not to expose the intake port otherwise. Nothing in the server enforces that; the agent refuses plain HTTP off its cluster (M1).
 - **Loopback behind a proxy.** Without sign-in, anything that forwards remote traffic to 127.0.0.1 and rewrites Host to `localhost` sees everything. The docs should say this isn't supported.
 - **Team redaction rules.** design.md promises that teams can add their own masking rules. Only the built-in rules exist today.
@@ -362,7 +364,8 @@ Verify: A test that URLs in the message are inside backticks.
 | H2 shared ingest token | Fixed with per-cluster tokens; the shared token stays for one trust domain and warns | Maintainers | Remove the shared token at v1.0 |
 | M1 plain-HTTP tokens | Fixed in the agent; TLS in front of the intake is a documented requirement | Maintainers | If the server serves TLS itself |
 | M2 forged CloudTrail events | Fixed | Maintainers | Done |
-| M3 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M3 shared GitLab and Terraform secrets | Fixed with the senders file; claimed actors within a sender's own part remain | Maintainers | CI OIDC tokens if teams ask |
+| M4 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 

@@ -220,19 +220,25 @@ pub(super) fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ingester, ApiError> {
-    if state.ingest_token.is_none() && state.cluster_tokens.is_none() {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ingest is disabled; start the server with --cluster-tokens-file or --ingest-token",
-        ));
-    }
-    let token = headers
+/// The bearer token in `headers`, if any.
+pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty());
-    if let (Some(tokens), Some(token)) = (&state.cluster_tokens, token)
+        .filter(|token| !token.is_empty())
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ingester, ApiError> {
+    let senders = state.senders.as_ref().filter(|s| s.has_clusters());
+    if state.ingest_token.is_none() && senders.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest is disabled; start the server with --senders-file or --ingest-token",
+        ));
+    }
+    let token = bearer(headers);
+    if let (Some(tokens), Some(token)) = (senders, token)
         && let Some(cluster) = tokens.cluster(token)
     {
         return Ok(Ingester::Cluster(cluster));
@@ -291,7 +297,7 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body["error"],
-            "ingest is disabled; start the server with --cluster-tokens-file or --ingest-token"
+            "ingest is disabled; start the server with --senders-file or --ingest-token"
         );
 
         let (status, body) = send(state(Some("dev")).await, post(&batch(1), None)).await;
@@ -311,8 +317,8 @@ pub(crate) mod tests {
             crate::auth::token_hash("eu-token"),
             crate::auth::token_hash("dev-token"),
         );
-        let tokens = crate::cluster_tokens::ClusterTokens::parse(&text).unwrap();
-        state.cluster_tokens = Some(std::sync::Arc::new(tokens));
+        let tokens = crate::senders::Senders::parse(&text).unwrap();
+        state.senders = Some(std::sync::Arc::new(tokens));
         state
     }
 

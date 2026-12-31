@@ -74,7 +74,9 @@ async fn list(
         .collect();
     let configured = Configured {
         cloudtrail: state.cloudtrail && scope.may_see(Source::Cloudtrail),
-        gitlab: state.gitlab_secret.is_some() && scope.may_see(Source::Gitlab),
+        gitlab: (state.gitlab_secret.is_some()
+            || state.senders.as_ref().is_some_and(|s| s.has_gitlab()))
+            && scope.may_see(Source::Gitlab),
         github: state.github_secret.is_some() && scope.may_see(Source::Github),
     };
     let mut sources = rows(&activity, &agents, configured, OffsetDateTime::now_utc());

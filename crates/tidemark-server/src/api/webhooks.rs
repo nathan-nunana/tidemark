@@ -2,7 +2,7 @@
 //! GitHub's webhooks, on the intake listener.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
@@ -19,7 +19,9 @@ use crate::{
     app::AppState,
     github::{self, Github},
     gitlab::{Gitlab, Hook},
+    senders::Bound,
     store::{IngestError, IngestOutcome},
+    teams::covers,
 };
 use std::time::Duration;
 
@@ -130,40 +132,80 @@ fn gitlab_routes(state: &AppState) -> Router<AppState> {
         ))
 }
 
+/// The hook a secret from the senders file belongs to, or `None` for the
+/// shared `--gitlab-webhook-secret`, which sends for any project.
+type GitlabSender = Option<Bound>;
+
 async fn require_gitlab_secret(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let Some(expected) = &state.gitlab_secret else {
+    let senders = state.senders.as_ref().filter(|s| s.has_gitlab());
+    if state.gitlab_secret.is_none() && senders.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "GitLab webhooks are off; start the server with --gitlab-webhook-secret",
+            "GitLab webhooks are off; start the server with --senders-file or \
+             --gitlab-webhook-secret",
         ));
-    };
+    }
     let presented = request
         .headers()
         .get(TOKEN_HEADER)
         .map(axum::http::HeaderValue::as_bytes)
         .filter(|token| !token.is_empty());
-    if presented.is_some_and(|token| bool::from(token.ct_eq(expected.as_bytes()))) {
-        Ok(next.run(request).await)
-    } else {
-        Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "missing or wrong X-Gitlab-Token",
-        ))
-    }
+    let bound = senders
+        .zip(presented.and_then(|token| std::str::from_utf8(token).ok()))
+        .and_then(|(s, secret)| s.gitlab(secret));
+    let shared = || {
+        state.gitlab_secret.as_ref().is_some_and(|expected| {
+            presented.is_some_and(|token| bool::from(token.ct_eq(expected.as_bytes())))
+        })
+    };
+    let sender: GitlabSender = match bound {
+        Some(bound) => Some(bound),
+        None if shared() => None,
+        None => {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong X-Gitlab-Token",
+            ));
+        }
+    };
+    request.extensions_mut().insert(sender);
+    Ok(next.run(request).await)
 }
 
 async fn gitlab(
     State(state): State<AppState>,
+    Extension(sender): Extension<GitlabSender>,
     body: Result<Json<Hook>, JsonRejection>,
 ) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
     let Json(hook) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let now = OffsetDateTime::now_utc();
-    store(&state, Gitlab.collect(hook, now), now).await
+    let changes = Gitlab.collect(hook, now);
+    // A hook's secret sends for its own groups and projects only.
+    if let Some(bound) = &sender {
+        for change in &changes {
+            let path = change.target.name.as_deref().unwrap_or_default();
+            if !bound.allowed.iter().any(|allowed| covers(allowed, path)) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "{} sends for {} only, not {path}",
+                        bound.name,
+                        list(&bound.allowed)
+                    ),
+                ));
+            }
+        }
+    }
+    store(&state, changes, now).await
+}
+
+fn list(items: &std::collections::BTreeSet<String>) -> String {
+    items.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
 /// GitHub's webhooks. The signature is checked before the body is parsed, and
@@ -280,6 +322,33 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
             assert_eq!(body["error"], "missing or wrong X-Gitlab-Token");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hooks_secret_sends_for_its_own_paths_only() {
+        let senders = |paths: &str| {
+            let text = format!(
+                "gitlab:\n  - name: shop-hook\n    secret_sha256: {}\n    paths: {paths}\n",
+                crate::auth::token_hash("shop-secret")
+            );
+            Some(std::sync::Arc::new(
+                crate::senders::Senders::parse(&text).unwrap(),
+            ))
+        };
+        let mut state = AppState::new(memory_store().await, None);
+        state.senders = senders("[shop]");
+        let (status, body) = deliver(&state, hook(&merge_hook(), Some("shop-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        state.senders = senders("[search, shop-legacy]");
+        let (status, body) = deliver(&state, hook(&merge_hook(), Some("shop-secret"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "shop-hook sends for search, shop-legacy only, not shop/payments"
+        );
+        let (status, _) = deliver(&state, hook(&merge_hook(), Some("hook-secret"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
