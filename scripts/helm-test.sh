@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Installs the server and agent charts from deploy/helm into a kind cluster,
 # with images built from this checkout, and checks that a Deployment change
-# reaches the server and the Sources list shows the cluster, and that an
-# agent given more than it needs says so.
+# reaches the server, names who made it through the chart's audit webhook,
+# and the Sources list shows the cluster, and that an agent given more than it
+# needs says so.
 #
-# Needs kind, kubectl, helm, docker, curl and python3. Set KEEP_CLUSTER=1 to
+# Needs kind, kubectl, helm, docker, curl, python3 and openssl. Set KEEP_CLUSTER=1 to
 # keep the cluster.
 set -euo pipefail
 
@@ -12,12 +13,17 @@ cd "$(dirname "$0")/.."
 name=tidemark-helm-test
 port=7898
 ns=tidemark
+# The agent's Service address, fixed so the API server's webhook config can
+# name it: the API server runs on the node's network and can't look up names.
+audit_ip=10.96.0.90
+work=$(mktemp -d)
 pids=()
 
 # shellcheck disable=SC2329 # called by the EXIT trap
 cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   if [[ -z "${KEEP_CLUSTER:-}" ]]; then kind delete cluster --name "$name" >/dev/null 2>&1 || true; fi
+  rm -rf "$work"
 }
 trap cleanup EXIT
 
@@ -29,14 +35,77 @@ fail() {
   exit 1
 }
 
-for tool in kind kubectl helm docker curl python3; do
+for tool in kind kubectl helm docker curl python3 openssl; do
   command -v "$tool" >/dev/null || { echo "helm-test needs $tool on PATH" >&2; exit 1; }
 done
 
 docker build --target server -t tidemark:helm-test .
 docker build --target agent -t tidemark-agent:helm-test .
 
-kind create cluster --name "$name" --wait 120s
+# The API server posts audit events to the agent chart's Service, as a
+# self-managed cluster would. Its certificate names the Service's IP.
+mkdir "$work/audit"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=tidemark-agent" \
+  -addext "subjectAltName=IP:$audit_ip" -keyout "$work/tls.key" -out "$work/tls.crt" 2>/dev/null
+audit_token=$(openssl rand -hex 32)
+cat >"$work/audit/policy.yaml" <<POLICY
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived, ResponseStarted]
+rules:
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [secrets, configmaps]
+  - level: RequestResponse
+    verbs: [create, update, patch, delete]
+    resources:
+      - group: ""
+      - group: apps
+  - level: None
+POLICY
+cat >"$work/audit/webhook.yaml" <<WEBHOOK
+apiVersion: v1
+kind: Config
+clusters:
+  - name: tidemark-agent
+    cluster:
+      server: "https://$audit_ip:7900/audit"
+      certificate-authority-data: $(base64 <"$work/tls.crt" | tr -d '\n')
+users:
+  - name: kube-apiserver
+    user: { token: $audit_token }
+contexts:
+  - name: audit
+    context: { cluster: tidemark-agent, user: kube-apiserver }
+current-context: audit
+WEBHOOK
+cat >"$work/kind.yaml" <<KIND
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: $work/audit
+        containerPath: /etc/kubernetes/audit
+        readOnly: true
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            audit-policy-file: /etc/kubernetes/audit/policy.yaml
+            audit-webhook-config-file: /etc/kubernetes/audit/webhook.yaml
+            audit-webhook-batch-max-wait: 1s
+          extraVolumes:
+            - name: audit
+              hostPath: /etc/kubernetes/audit
+              mountPath: /etc/kubernetes/audit
+              readOnly: true
+              pathType: DirectoryOrCreate
+KIND
+
+kind create cluster --name "$name" --config "$work/kind.yaml" --wait 120s
 kubectl config use-context "kind-$name" >/dev/null
 kind load docker-image --name "$name" tidemark:helm-test tidemark-agent:helm-test
 
@@ -48,6 +117,9 @@ kubectl -n "$ns" create secret generic tidemark-hmac --from-literal=key="$(opens
 senders=$(printf 'clusters:\n  - name: kind\n    token_sha256: %s\n' \
   "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)")
 unset token
+kubectl -n "$ns" create secret generic tidemark-audit --from-literal=token="$audit_token"
+kubectl -n "$ns" create secret tls tidemark-audit-tls --cert="$work/tls.crt" --key="$work/tls.key"
+unset audit_token
 
 helm install tidemark deploy/helm/tidemark --namespace "$ns" --wait --timeout 3m \
   --set image.repository=tidemark,image.tag=helm-test \
@@ -61,7 +133,9 @@ helm install tidemark-agent deploy/helm/tidemark-agent --namespace "$ns" --wait 
   --set image.repository=tidemark-agent,image.tag=helm-test \
   --set cluster=kind,serverUrl="http://tidemark.$ns.svc:7801" \
   --set 'helm.namespaces={shop}' \
-  --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac ||
+  --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
+  --set auditWebhook.enabled=true,auditWebhook.service.clusterIP="$audit_ip" \
+  --set auditWebhook.token.existingSecret=tidemark-audit,auditWebhook.tls.existingSecret=tidemark-audit-tls ||
   fail "the agent chart did not become ready"
 echo "PASS: the agent chart installed and is ready"
 
@@ -103,10 +177,27 @@ done
 seen || fail "no change reading \"$want\" within 30 seconds"
 echo "PASS: a change in the cluster reached the server"
 
+# kind's kubeconfig signs in as kubernetes-admin, which the API server's audit
+# event names and the agent's webhook passes on.
+actor() {
+  curl -fsS "http://127.0.0.1:$port/v1/changes?since=10m&source=kubernetes" 2>/dev/null |
+    python3 -c 'import json, sys
+print(next((c["actor"] for c in json.load(sys.stdin)["changes"] if c["summary"] == sys.argv[1]), ""))' "$want"
+}
+for _ in $(seq 30); do
+  [[ $(actor) == kubernetes-admin ]] && break
+  sleep 1
+done
+[[ $(actor) == kubernetes-admin ]] || fail "the change names $(actor), not kubernetes-admin, through the audit webhook"
+echo "PASS: the chart's audit webhook names who made the change"
+
 rows=$(curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, sys
 print(" ".join("%s:offline=%s" % (r.get("name"), r["offline"]) for r in json.load(sys.stdin)["sources"]))')
 [[ $rows == *"kind:offline=False"* ]] || fail "the Sources list doesn't show the cluster online: $rows"
-echo "PASS: the Sources list shows the cluster"
+how=$(curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, sys
+print(next((r["how"] for r in json.load(sys.stdin)["sources"] if r.get("name") == "kind"), ""))')
+[[ $how == "Audit log webhook" ]] || fail "the Sources list says \"$how\" for the cluster, not the audit webhook"
+echo "PASS: the Sources list shows the cluster, named by the audit webhook"
 extra() {
   curl -fsS "http://127.0.0.1:$port/v1/sources" | python3 -c 'import json, sys
 rows = [r for r in json.load(sys.stdin)["sources"] if r.get("name") == "kind"]

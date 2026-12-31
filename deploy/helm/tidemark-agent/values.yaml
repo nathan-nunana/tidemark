@@ -31,6 +31,33 @@ hmacKey:
 # logs:FilterLogEvents on the group through IRSA or Pod Identity.
 auditLogGroup: ""
 
+# A cluster you run the control plane of, such as kubeadm, k3s or kind: take
+# audit events as the API server's audit webhook, so changes name who made
+# them. The API server sends its token only over TLS, so the agent serves
+# HTTPS with a certificate from a kubernetes.io/tls Secret. The API server runs
+# on the node's network and can't look up Service names, so give the Service a
+# fixed clusterIP from the cluster's Service range, put that IP in the
+# certificate, and point the webhook at https://<clusterIP>:<port>/audit.
+# The agent reads the certificate at startup: restart it after renewing.
+auditWebhook:
+  enabled: false
+  port: 7900
+  # Secret holding the token the webhook config's user sends, 32 bytes or more.
+  token:
+    existingSecret: ""
+    key: token
+  # kubernetes.io/tls Secret with tls.crt and tls.key.
+  tls:
+    existingSecret: ""
+  service:
+    # Such as 10.96.0.90. Without it the cluster picks one on each install.
+    clusterIP: ""
+  # NetworkPolicy peers allowed to reach the webhook, such as an ipBlock for
+  # each control-plane node's IP, to keep pods out. Most network plugins let
+  # a pod's own node through regardless. Empty lets any address try; the
+  # token and TLS still guard it.
+  allowFrom: []
+
 # Namespaces whose Helm releases to show values diffs for, such as [shop].
 # Off when empty. Helm keeps releases in Secrets, so this grants get, list and
 # watch on Secrets in each namespace listed, which lets the agent read every
@@ -46,7 +73,8 @@ helm:
 serviceAccount:
   annotations: {}
 
-# A NetworkPolicy that lets no connections in, and out only to DNS, the
+# A NetworkPolicy that lets no connections in, except to the audit webhook
+# when it is on, and out only to DNS, the
 # Kubernetes API on 443 or 6443, and serverUrl's port. CloudWatch Logs is on
 # 443. It takes effect only where the cluster's network plugin enforces
 # NetworkPolicies.
