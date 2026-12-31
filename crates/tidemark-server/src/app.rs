@@ -164,7 +164,12 @@ pub fn intake_router(state: AppState) -> Router {
     // slots agents need.
     Router::new()
         // For probes: the main listener may only be reachable on loopback.
-        .route("/healthz", get(healthz))
+        // It says nothing else, since this listener may face the internet
+        // and a version tells a stranger which advisories apply.
+        .route(
+            "/healthz",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
         .merge(limits::bounded(
             api::intake_routes(&state),
             limits::MAX_IN_FLIGHT,

@@ -458,7 +458,7 @@ mod tests {
         let request = Request::get("/healthz").body(Body::empty()).unwrap();
         let (status, body) = deliver(&state().await, request).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["status"], "ok");
+        assert_eq!(body, json!({"status": "ok"}), "no version");
     }
 
     #[tokio::test]

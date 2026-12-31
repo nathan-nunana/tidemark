@@ -161,7 +161,7 @@ The agent also reports each workload's health from its ready, desired and update
 | `GET /v1/workloads/changes` | For `cluster`, `namespace`, `kind` (Deployment, StatefulSet or DaemonSet) and `name`: the change sets before the workload last went affected or failing within `since` (default `24h`), ranked as an alert's causes are: `{"health": {"status", "text", "since"}, "unhealthy_since", "since", "until", "causes": [...]}`. `health` is null and `unhealthy_since` left out when its agent hasn't reported it unhealthy; the causes are then ranked up to now. 404 for a namespace the reader can't see |
 | `GET /v1/alerts/{id}/causes` | The change sets before the alert, best first, at most 10: `{"alert", "since", "until", "causes": [{"change_set_id", "score", "late", "reasons": [{"rule", "points", "text"}], "changes"}]}`. Only changes the reader may see are ranked. `late` marks a change set that arrived after the alert started. 404 for an alert the reader can't see |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
-| `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |
+| `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}`. On the intake listener only `{"status": "ok"}`, since it may face the internet |
 
 Errors are JSON: `{"error": "..."}`.
 
