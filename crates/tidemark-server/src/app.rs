@@ -101,7 +101,9 @@ pub fn router(state: AppState) -> Router {
 /// What every answer on the read listener carries: pages run only Tidemark's
 /// own scripts and styles and can't be framed, nothing is sniffed as another
 /// type, URLs stay out of other sites' logs, and over HTTPS browsers keep to
-/// HTTPS.
+/// HTTPS. The referrer policy is `same-origin`, not `no-referrer`: under
+/// `no-referrer` a browser sends `Origin: null` on Tidemark's own form posts,
+/// and sign-out would refuse them.
 async fn security_headers(State(state): State<AppState>, mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
@@ -117,7 +119,7 @@ async fn security_headers(State(state): State<AppState>, mut response: Response)
     );
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     if state.oidc.as_deref().is_some_and(auth::Oidc::https) {
         headers.insert(
@@ -191,7 +193,7 @@ mod tests {
                 assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
                 assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
                 assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-                assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+                assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
                 assert_eq!(
                     headers.contains_key(header::STRICT_TRANSPORT_SECURITY),
                     https,
