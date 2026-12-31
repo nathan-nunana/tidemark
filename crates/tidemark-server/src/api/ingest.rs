@@ -71,7 +71,43 @@ fn ref_cluster(raw_ref: &str) -> Option<&str> {
     rest.split_once('/').map(|(cluster, _)| cluster)
 }
 
+/// Revision schemes the agent scopes to its cluster: `<scheme>:<cluster>/…`.
+const CLUSTER_REVISIONS: [&str; 3] = ["argocd-sync:", "flux-apply:", "helm-release:"];
+
 impl Ingester {
+    /// Refuses a change a cluster's agent wouldn't send: from another source,
+    /// naming an AWS resource, or naming another cluster in its target, key or
+    /// cluster-scoped revisions.
+    fn check_change(&self, change: &IncomingChange, what: &str) -> Result<(), ApiError> {
+        if matches!(self, Self::Shared) {
+            return Ok(());
+        }
+        let target = &change.target;
+        if !AGENT_SOURCES.contains(&change.source)
+            || target.aws_account.is_some()
+            || target.region.is_some()
+            || target.arn.is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("{what}: a cluster's token sends only what its agent watches"),
+            ));
+        }
+        self.check_cluster(target.cluster.as_deref(), what)?;
+        // Keys are unique per source and the first writer wins, so a token must not
+        // take a key that another cluster's change will arrive under.
+        self.check_cluster(ref_cluster(&change.raw_ref), &format!("{what}'s raw_ref"))?;
+        for revision in &change.revisions {
+            if CLUSTER_REVISIONS
+                .iter()
+                .any(|scheme| revision.starts_with(scheme))
+            {
+                self.check_cluster(ref_cluster(revision), &format!("{what}'s revision"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a write that names a cluster other than the token's own.
     pub(super) fn check_cluster(&self, cluster: Option<&str>, what: &str) -> Result<(), ApiError> {
         match self {
@@ -104,16 +140,7 @@ async fn ingest(
     }
     for (index, change) in changes.iter_mut().enumerate() {
         let what = format!("change {}", index + 1);
-        if matches!(ingester, Ingester::Cluster(_)) && !AGENT_SOURCES.contains(&change.source) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!("{what}: a cluster's token sends only what its agent watches"),
-            ));
-        }
-        ingester.check_cluster(change.target.cluster.as_deref(), &what)?;
-        // Keys are unique per source and the first writer wins, so a token must not
-        // take a key that another cluster's change will arrive under.
-        ingester.check_cluster(ref_cluster(&change.raw_ref), &format!("{what}'s raw_ref"))?;
+        ingester.check_change(change, &what)?;
         state
             .redactor
             .redact(change)
@@ -312,8 +339,34 @@ pub(crate) mod tests {
             "change 1: a cluster's token sends only what its agent watches"
         );
 
-        let (status, _) = send(state, post(&batch(1), Some("nope"))).await;
+        let (status, _) = send(state.clone(), post(&batch(1), Some("nope"))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let mut aws = incoming(
+            Source::Kubernetes,
+            "k8s:prod-eu-1/Deployment/shop/web/9",
+            None,
+        );
+        aws.target.aws_account = Some("111122223333".into());
+        let (status, _) = send(state.clone(), post(&json!([aws]), Some("eu-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A dev change can't join prod's Argo CD sync.
+        let mut join = incoming(Source::Kubernetes, "k8s:dev/Deployment/shop/web/1", None);
+        join.target.cluster = Some("dev".into());
+        join.revisions = vec!["argocd-sync:prod-eu-1/argocd/shop/1798631880".into()];
+        let (status, body) = send(state.clone(), post(&json!([join]), Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "change 1's revision is for cluster prod-eu-1, but this token writes for dev only"
+        );
+        join.revisions = vec![
+            "argocd-sync:dev/argocd/shop/1798631880".into(),
+            "abc123".into(),
+        ];
+        let (status, body) = send(state, post(&json!([join]), Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     }
 
     #[tokio::test]
