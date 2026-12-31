@@ -2,7 +2,7 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
-## From 0.3.0 to the next release
+## From 0.3.0 to 0.4.0
 
 Upgrade the server before the agents. Agents now send a workload's `app.kubernetes.io/part-of` label with its health, and a 0.3.0 server refuses a report with a field it doesn't know, so a new agent's reports for labelled workloads fail until the server is upgraded.
 

@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
 ### Added
 
 - A ranking rule for the change that broke first: of the alerting service and what it depends on, the one the agents' health reports show going unhealthy first, and still unhealthy when the alert started, gives 40 points to the last change to it. A dependency's change no longer loses to harmless changes closer to the alert on the alerting service. Ranking cases can list health reports, and a sample case from a simulated payments outage guards the rule.
@@ -147,6 +149,7 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/nathan-nunana/tidemark/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nathan-nunana/tidemark/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/nathan-nunana/tidemark/releases/tag/v0.1.0
