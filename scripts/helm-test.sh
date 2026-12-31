@@ -144,6 +144,20 @@ done
   fail "the Sources list doesn't show the agent's extra permissions: $(extra)"
 echo "PASS: the Sources list shows the agent's extra permissions"
 
+# The agent is ready only once the server accepts its heartbeat, so an
+# upgrade that breaks it fails Helm's wait instead of reporting success: a
+# URL the agent refuses, and a server it can't reach.
+for bad in "http://tidemark.$ns:7801" "http://tidemark.$ns.svc:7899"; do
+  if helm upgrade tidemark-agent deploy/helm/tidemark-agent --namespace "$ns" --reuse-values \
+    --set serverUrl="$bad" --wait --timeout 45s >/dev/null 2>&1; then
+    fail "an agent sent to $bad was reported ready"
+  fi
+done
+helm upgrade tidemark-agent deploy/helm/tidemark-agent --namespace "$ns" --reuse-values \
+  --set serverUrl="http://tidemark.$ns.svc:7801" --wait --timeout 2m >/dev/null ||
+  fail "the agent did not become ready again with the right URL"
+echo "PASS: the agent is ready only once the server accepts its heartbeat"
+
 # The charts' NetworkPolicies, which kind's network plugin enforces. The
 # checks above show what they allow still works: the agent reached the API
 # server and the intake. Here a container joining each pod's network tries a

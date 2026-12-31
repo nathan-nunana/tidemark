@@ -101,6 +101,16 @@ struct Args {
     /// Helm's, and sends values only as the paths that changed.
     #[arg(long, env = "TIDEMARK_HELM_NAMESPACES", value_delimiter = ',')]
     helm_namespaces: Vec<String>,
+
+    /// File to write once the server has accepted the first heartbeat, for
+    /// a readiness probe. Removed at startup, so a restart starts unready.
+    #[arg(long, env = "TIDEMARK_READY_FILE")]
+    ready_file: Option<PathBuf>,
+
+    /// Exits 0 if this file exists and 1 if not, then stops: the readiness
+    /// probe for --ready-file, since the image has no shell. Give it alone.
+    #[arg(long, value_name = "READY_FILE")]
+    check_ready: Option<PathBuf>,
 }
 
 // Written by hand so the token and the key never reach a log line.
@@ -117,6 +127,8 @@ impl fmt::Debug for Args {
             .field("audit_tls_key", &self.audit_tls_key)
             .field("audit_log_group", &self.audit_log_group)
             .field("helm_namespaces", &self.helm_namespaces)
+            .field("ready_file", &self.ready_file)
+            .field("check_ready", &self.check_ready)
             .finish()
     }
 }
@@ -142,6 +154,9 @@ fn secrets_on_command_line(
 /// Parses the command line, warning about each secret given on it, and
 /// checks what it can before connecting to anything.
 fn parse_args() -> anyhow::Result<Args> {
+    if let Some(file) = ready_check(std::env::args_os().skip(1)) {
+        std::process::exit(i32::from(!file.exists()));
+    }
     let command = Args::command();
     let matches = command.clone().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
@@ -157,6 +172,17 @@ fn parse_args() -> anyhow::Result<Args> {
     );
     check_token_lengths(&args)?;
     Ok(args)
+}
+
+/// The file `--check-ready` names, when it is the only flag. Read before
+/// clap, which would count the pod's environment as other flags given.
+fn ready_check(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<PathBuf> {
+    let first = args.next()?;
+    let file = match first.to_str()? {
+        "--check-ready" => PathBuf::from(args.next()?),
+        flag => PathBuf::from(flag.strip_prefix("--check-ready=")?),
+    };
+    args.next().is_none().then_some(file)
 }
 
 /// Refuses an ingest or audit token shorter than the HMAC key's minimum,
@@ -191,6 +217,14 @@ async fn main() -> anyhow::Result<()> {
         audit_token.as_deref().is_none_or(|t| !t.trim().is_empty()),
         "--audit-token must not be blank"
     );
+    if let Some(file) = &args.ready_file {
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context(format!("could not remove {}", file.display()));
+            }
+            _ => {}
+        }
+    }
     let intake = bind_intake(&args).await?;
     let server = push::Server::new(&args.server_url, &args.ingest_token)?;
     let client = kube::Client::try_default().await.context(
@@ -219,6 +253,9 @@ async fn main() -> anyhow::Result<()> {
         offline_since = offline_since.map(|t| t.to_string()),
         "reached the server"
     );
+    if let Some(file) = &args.ready_file {
+        std::fs::write(file, b"").with_context(|| format!("could not write {}", file.display()))?;
+    }
 
     let buffer = Buffer::default();
     let mut tasks = JoinSet::new();
@@ -454,6 +491,17 @@ fn watch_type<K: Watched>(w: Watch) -> std::pin::Pin<Box<dyn Future<Output = ()>
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn the_readiness_check_is_taken_only_alone() {
+        let check = |args: &[&str]| super::ready_check(args.iter().map(Into::into));
+        assert_eq!(check(&["--check-ready", "/run/r"]), Some("/run/r".into()));
+        assert_eq!(check(&["--check-ready=/run/r"]), Some("/run/r".into()));
+        assert_eq!(check(&["--check-ready"]), None);
+        assert_eq!(check(&["--check-ready", "/run/r", "--cluster=c"]), None);
+        assert_eq!(check(&["--cluster=c", "--check-ready=/run/r"]), None);
+        assert_eq!(check(&[]), None);
+    }
 
     #[test]
     fn short_tokens_are_refused_without_showing_them() {

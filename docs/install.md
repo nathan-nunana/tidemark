@@ -133,6 +133,8 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
 ```
 
+The agent is ready once the server accepts its first heartbeat, so `--wait` fails if it can't reach the server or the server refuses its token. Its log says which.
+
 The chart gives the agent get, list and watch on the seven types it watches, on Argo CD's Applications for syncs, and on Events, which explain why a workload is unhealthy, plus list on namespaces, and nothing else: no Secrets, no Pods, and no writes. At startup the agent asks the API server whether it can do more, such as through a group binding a platform team added. If it can, it logs a warning that lists what, and the cluster's row on the Sources screen says so in amber. Take those permissions away from its service account. The check covers the whole cluster and each namespace, so a Role shows up too, such as `write deployments in ledger` or `read secrets in ledger`. Secret reads in the namespaces in `helm.namespaces` are left out, since those Secrets are read on purpose. If the agent can't check every namespace, the row says so and its log says why. A namespace outside a reader's teams isn't named to them.
 
 Check it: on the Sources screen, `Kubernetes prod-eu-1` says **Yes** under "Names who", with "Audit log from CloudWatch Logs", and no warning. Then make a change and find it on the Changes screen with your IAM identity as the actor, usually within a minute:
@@ -477,7 +479,7 @@ helm upgrade tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait --rese
 
 Leave out `image.tag` if you didn't set it when installing. Then check these:
 
-- **The agent's `serverUrl`.** 0.1.0's guide set `http://tidemark.tidemark:7801`. The agent now refuses plain HTTP unless the host is its own pod or a Service named `<service>.<namespace>.svc`, so the agent upgrade above sets `serverUrl=http://tidemark.tidemark.svc:7801`. Without it the agent won't start.
+- **The agent's `serverUrl`.** 0.1.0's guide set `http://tidemark.tidemark:7801`. The agent now refuses plain HTTP unless the host is its own pod or a Service named `<service>.<namespace>.svc`, so the agent upgrade above sets `serverUrl=http://tidemark.tidemark.svc:7801`. Without it the agent won't start, and the upgrade fails Helm's wait.
 - **Tokens and secrets.** The server, the agent and `tm` refuse a token or webhook secret shorter than 32 bytes. Ones made with `openssl rand -hex 32`, as this guide does, are long enough.
 - **One token per cluster.** The shared `ingestToken` still works, and the server warns while it is set. To give each cluster its own token, follow [Secrets](#1-secrets) and [Another cluster](#another-cluster).
 - **NetworkPolicies.** Both charts now install one. If your database listens on a port other than 5432, or traffic goes through a proxy, set `networkPolicy.egressPorts` or `networkPolicy.enabled=false`.
@@ -492,6 +494,7 @@ Anyone signed in keeps their session until it has been unused for an hour. A sig
 | What you see | What to look at |
 | --- | --- |
 | A cluster's row says "Agent offline since …" | The agent's log: `kubectl -n tidemark logs deployment/tidemark-agent`. It retries until the server answers, and says why each try failed . A connection that times out can be the chart's NetworkPolicy: check `serverUrl`'s port, and that your API server listens on 443 or 6443 |
+| `helm install` or `helm upgrade` of the agent times out waiting | The agent isn't ready until the server accepts its heartbeat. Its log, `kubectl -n tidemark logs deployment/tidemark-agent`, says whether it refused `serverUrl`, couldn't reach the server, or was refused its token |
 | A cluster says **No** under "Names who" | `auditLogGroup` is unset. With it set and actors still `unknown`, look for "could not read audit events" in the agent's log, which gives AWS's reason, and check the cluster's audit log type is on |
 | A cluster's row lists permissions the agent can also use | A ClusterRoleBinding gives its service account more than the chart does. `kubectl auth can-i --list --as=system:serviceaccount:tidemark:tidemark-agent` shows what it has |
 | The server can't reach its database or provider | The server's NetworkPolicy allows out only DNS and the ports in `networkPolicy.egressPorts`, 443 and 5432 by default |

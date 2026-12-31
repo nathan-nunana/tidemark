@@ -31,6 +31,7 @@ spec:
           args:
             - --cluster={{ required "cluster is required" .Values.cluster }}
             - --server-url={{ required "serverUrl is required" .Values.serverUrl }}
+            - --ready-file=/run/tidemark/ready
             {{- with .Values.auditLogGroup }}
             - --audit-log-group={{ . }}
             {{- end }}
@@ -49,6 +50,16 @@ spec:
             - name: TIDEMARK_HELM_NAMESPACES
               value: {{ join "," . | quote }}
             {{- end }}
+          # Ready once the server accepts the first heartbeat, so an upgrade
+          # with --wait fails when the agent can't reach the server or is
+          # refused by it.
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/tidemark-agent, --check-ready, /run/tidemark/ready]
+            periodSeconds: 5
+          volumeMounts:
+            - name: run
+              mountPath: /run/tidemark
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -58,6 +69,11 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      volumes:
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
