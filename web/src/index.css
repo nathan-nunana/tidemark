@@ -13,6 +13,10 @@
   --color-side: #f1f3f5;
   --color-panel: #ffffff;
   --color-surface: #ffffff;
+  --color-card: #ffffff;
+  --color-card-failing: #fff5f5;
+  --color-card-affected: #fffaf0;
+  --color-faint: #7a858f;
   --color-well: #f6f7f9;
   --color-hover: #e9ecef;
   --color-tile: #eceff2;
@@ -44,6 +48,10 @@
     --color-side: #1a1d21;
     --color-panel: #1b1e22;
     --color-surface: #22262b;
+    --color-card: #22262b;
+    --color-card-failing: #2a2022;
+    --color-card-affected: #29251c;
+    --color-faint: #6d7781;
     --color-well: #131518;
     --color-hover: #2a2f35;
     --color-tile: #2c3137;

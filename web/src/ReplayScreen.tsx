@@ -1,6 +1,7 @@
 import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   type Change,
+  type ChangeSet,
   type Gap,
   describeGap,
   formatClock,
@@ -47,18 +48,18 @@ const RECENT_MS = 3 * 60 * 1000;
 /** Map geometry in pixels: cards in columns, read left to right. Cards
  * widen or narrow with the panel, between these widths. */
 const CARD_MIN = 150;
-const CARD_MAX = 210;
-const CARD_H = 60;
+const CARD_MAX = 168;
+const CARD_H = 52;
 /** The gap between columns, where links turn. */
-const GAP = 64;
-const ROW_H = CARD_H + 24;
+const GAP = 34;
+const ROW_H = CARD_H + 14;
 const PAD = 24;
 /** Room above the first row for the column headings. */
-const TOP = 60;
+const TOP = 44;
 /** An app's box: room for its name above its cards, and the space between boxes. */
-const GROUP_HEAD = 44;
-const GROUP_FOOT = 18;
-const GROUP_GAP = 20;
+const GROUP_HEAD = 40;
+const GROUP_FOOT = 12;
+const GROUP_GAP = 12;
 
 const n = (v: number) => String(Math.round(v));
 
@@ -522,9 +523,9 @@ const statusWord: Record<HealthStatus, string> = {
 };
 
 const cardBorder: Record<HealthStatus, string> = {
-  healthy: 'border-card-line hover:border-edge',
-  affected: 'border-affected border-[1.5px]',
-  failing: 'border-failing border-[1.5px]',
+  healthy: 'bg-card border-card-line hover:border-edge',
+  affected: 'bg-card-affected border-affected border-[1.5px]',
+  failing: 'bg-card-failing border-failing border-[1.5px]',
 };
 
 const tileTone: Record<HealthStatus, string> = {
@@ -820,10 +821,26 @@ export function ServiceMap({
                 transform: zoom === 1 ? undefined : `scale(${String(zoom)})`,
               }}
             >
+              {/* Column headings, as the mock's stages: what runs in the cluster, then what is outside it. */}
+              <div
+                aria-hidden="true"
+                className="border-line absolute inset-x-0 top-0 h-8 border-b"
+              />
+              {last >= 1 && (
+                <div
+                  className="text-faint absolute top-2 text-center text-xs font-semibold"
+                  style={{
+                    left: `${String(PAD)}px`,
+                    width: `${String((last - 1) * columnW + cardW)}px`,
+                  }}
+                >
+                  Inside the cluster
+                </div>
+              )}
               {first === 0 && (
                 <div
-                  className="text-secondary text-t3 absolute top-4 font-semibold"
-                  style={{ left: `${String(PAD + last * columnW)}px` }}
+                  className="text-faint absolute top-2 text-center text-xs font-semibold"
+                  style={{ left: `${String(PAD + last * columnW)}px`, width: `${String(cardW)}px` }}
                 >
                   Outside the cluster
                 </div>
@@ -831,11 +848,11 @@ export function ServiceMap({
               {!grouped && last >= 1 && (
                 <div
                   aria-hidden="true"
-                  className="border-card-line absolute rounded-xl border border-dashed"
+                  className="border-card-line bg-accent/[0.025] absolute rounded-[9px] border-[1.2px] border-dashed"
                   style={{
                     left: `${String(clusterX)}px`,
                     width: `${String(clusterW)}px`,
-                    top: `${String(TOP - 38)}px`,
+                    top: `${String(TOP - 8)}px`,
                     bottom: `${String(PAD - 12)}px`,
                   }}
                 />
@@ -847,9 +864,13 @@ export function ServiceMap({
                     <section
                       key={band.name}
                       aria-label={`App ${band.name ?? ''}`}
-                      className={`border-card-line bg-side/60 absolute rounded-2xl border transition-opacity ${
-                        focusApp !== undefined && band.name !== focusApp ? 'opacity-40' : ''
-                      }`}
+                      className={`absolute rounded-xl border transition-opacity ${
+                        worst === 'failing'
+                          ? 'border-failing/45 bg-failing/[0.035]'
+                          : worst === 'affected'
+                            ? 'border-affected/40 bg-affected/[0.03]'
+                            : 'border-line bg-t1/[0.018] hover:border-card-line'
+                      } ${focusApp !== undefined && band.name !== focusApp ? 'opacity-40' : ''}`}
                       style={{
                         left: `${String(PAD - 20)}px`,
                         width: `${String(width - 2 * (PAD - 20))}px`,
@@ -857,11 +878,11 @@ export function ServiceMap({
                         height: `${String(band.h)}px`,
                       }}
                     >
-                      <h3 className="absolute top-3 left-4 flex items-center gap-2 font-semibold">
+                      <h3 className="absolute inset-x-4 top-2.5 flex items-center justify-between gap-2 text-[14.5px] font-semibold">
                         {band.name}
                         {worst !== 'healthy' && (
                           <span
-                            className={`flex items-center gap-1 text-[12px] ${statusText[worst]}`}
+                            className={`flex items-center gap-1.5 text-[12.5px] ${statusText[worst]}`}
                           >
                             <svg
                               aria-hidden="true"
@@ -882,24 +903,18 @@ export function ServiceMap({
                       {band.members.some((s) => s.column >= 1) && (
                         <div
                           aria-hidden="true"
-                          className="border-card-line absolute rounded-xl border border-dashed"
+                          className="border-card-line bg-accent/[0.025] absolute rounded-[9px] border-[1.2px] border-dashed"
                           style={{
                             left: `${String(clusterX - (PAD - 20))}px`,
                             width: `${String(clusterW)}px`,
-                            top: `${String(GROUP_HEAD - 12)}px`,
-                            height: `${String(band.cards + 24)}px`,
+                            top: `${String(GROUP_HEAD - 8)}px`,
+                            height: `${String(band.cards + 16)}px`,
                           }}
                         />
                       )}
                     </section>
                   );
                 })}
-              <div
-                className="text-secondary text-t3 absolute top-4 font-semibold"
-                style={{ left: `${String(clusterX + 12)}px` }}
-              >
-                Kubernetes
-              </div>
               <svg
                 aria-hidden="true"
                 width={width}
@@ -987,8 +1002,8 @@ export function ServiceMap({
                       width: `${String(cardW)}px`,
                       height: `${String(CARD_H)}px`,
                     }}
-                    className={`bg-surface aria-pressed:ring-accent aria-pressed:ring-offset-page absolute flex items-center gap-2.5 rounded-[10px] border px-2.5 text-left aria-pressed:ring-2 aria-pressed:ring-offset-2 ${
-                      fresh ? 'border-accent' : cardBorder[now.status]
+                    className={`aria-pressed:border-accent absolute flex items-center gap-2 rounded-[10px] border pr-2 pl-[9px] text-left aria-pressed:border-2 ${
+                      fresh ? 'bg-card border-accent' : cardBorder[now.status]
                     } ${s.id === cause ? 'outline-accent outline-2 outline-offset-4 outline-dashed' : ''} ${
                       faded(s) ? 'opacity-40' : ''
                     }`}
@@ -1002,7 +1017,7 @@ export function ServiceMap({
                     {s.id === cause && (
                       <span
                         aria-hidden="true"
-                        className="bg-accent text-on-accent absolute -top-2.5 left-2 rounded px-1.5 text-[10px] leading-4 font-semibold"
+                        className="bg-accent text-on-accent absolute -top-[9px] left-1/2 -translate-x-1/2 rounded-full px-2.5 text-[10.5px] leading-[18px] font-semibold whitespace-nowrap"
                       >
                         Likely cause
                       </span>
@@ -1010,7 +1025,7 @@ export function ServiceMap({
                     <svg
                       aria-hidden="true"
                       viewBox="0 0 16 16"
-                      className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-1.5 ${
+                      className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-[6px] ${
                         fresh ? 'bg-tint stroke-accent' : tileTone[now.status]
                       }`}
                       strokeLinecap="round"
@@ -1019,16 +1034,16 @@ export function ServiceMap({
                       <path d={kindIcon(s.kind)} />
                     </svg>
                     <span className="flex min-w-0 flex-col">
-                      <span className="truncate leading-tight font-semibold">
+                      <span className="truncate text-[13.5px] leading-tight font-semibold">
                         {s.name}
                         {s.id === cause && <span className="sr-only">, likely cause</span>}
                         {now.status !== 'healthy' && (
                           <span className="sr-only">, {statusWord[now.status]}:</span>
                         )}
                       </span>
-                      {/* Two lines at most, so cards keep their size; the panel has it all. */}
+                      {/* One line, so cards keep their size; the details have it all. */}
                       <span
-                        className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
+                        className={`mt-0.5 truncate text-[11.5px] leading-tight ${
                           fresh
                             ? 'text-accent'
                             : now.status === 'healthy'
@@ -1043,7 +1058,7 @@ export function ServiceMap({
                       <svg
                         aria-hidden="true"
                         viewBox="0 0 16 16"
-                        className={`ring-page absolute -top-2 -right-2 size-[18px] rounded-full ring-2 ${
+                        className={`ring-page absolute -top-[7px] -right-[7px] size-4 rounded-full ring-2 ${
                           now.status === 'failing'
                             ? 'bg-lane-failing stroke-white'
                             : 'bg-lane-affected stroke-black'
@@ -1135,14 +1150,14 @@ function MapBar({
   onFocus: (name: string | undefined) => void;
 }) {
   const chip =
-    'text-secondary text-t2 aria-pressed:bg-surface aria-pressed:text-t1 flex min-h-7 items-center gap-1.5 rounded-md px-2.5 font-semibold whitespace-nowrap aria-pressed:shadow-sm max-md:min-h-10';
+    'text-t3 hover:text-t1 aria-pressed:bg-card-line aria-pressed:text-t1 flex min-h-7 items-center gap-[7px] rounded-md px-[11px] text-[13px] font-medium whitespace-nowrap aria-pressed:shadow-sm max-md:min-h-10';
   return (
-    <div className="border-line bg-page flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-3 py-2">
+    <div className="border-line bg-page flex flex-wrap items-center gap-x-[18px] gap-y-2 border-b px-[18px] py-2">
       {apps.length > 1 && (
         <div
           role="group"
           aria-label="Show one app"
-          className="bg-tile flex flex-wrap rounded-lg p-0.5"
+          className="bg-tile flex flex-wrap gap-0.5 rounded-lg p-0.5"
         >
           <button
             type="button"
@@ -1195,7 +1210,7 @@ function MapBar({
           onClick={() => {
             onOpen(!open);
           }}
-          className="group flex gap-1.5 rounded-full"
+          className="group ml-auto flex gap-1.5 rounded-full"
         >
           {(
             [
@@ -1217,13 +1232,13 @@ function MapBar({
             ))}
         </button>
       ) : (
-        <span className="bg-tile text-secondary text-t3 flex h-[26px] items-center rounded-full px-2.5 font-semibold">
+        <span className="bg-tile text-secondary text-t3 ml-auto flex h-[26px] items-center rounded-full px-2.5 font-semibold">
           Everything healthy
         </span>
       )}
       <ul
         aria-label="What the map shows"
-        className="text-secondary text-t3 ml-auto flex flex-wrap items-center gap-x-3 gap-y-1"
+        className="text-t3 flex basis-full flex-wrap items-center gap-x-3.5 gap-y-1 text-xs max-md:hidden"
       >
         <li className="flex items-center gap-1.5">
           <span
@@ -1234,8 +1249,7 @@ function MapBar({
         </li>
         <li className="flex items-center gap-1.5">
           <svg aria-hidden="true" viewBox="0 0 18 8" className="h-2 w-[18px]">
-            <path d="M1 4h16" className="stroke-accent" strokeWidth="2" />
-            <circle cx="9" cy="4" r="2.5" className="fill-accent" />
+            <path d="M1 4h16" className="stroke-accent" strokeWidth="2" strokeDasharray="4 3" />
           </svg>
           Change rolling out
         </li>
@@ -1530,9 +1544,10 @@ const SOURCE_TAG: Record<Change['source'], string> = {
   helm: 'Helm',
 };
 
-/** Marker rows on the changes lane, so markers close in time don't overlap. */
-const MARKER_ROW = 30;
-const MARKER_ROWS = 4;
+/** Marker rows on the changes lane, so markers close in time don't overlap.
+ * Two at most, so the lane stays short; past that, markers fold together. */
+const MARKER_ROW = 24;
+const MARKER_ROWS = 2;
 
 function TimeSlider({
   events,
@@ -1601,23 +1616,33 @@ function TimeSlider({
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
 
   // Oldest first, each marker takes the first row where it clears the last
-  // one by its width. Positions are in pixels of the track.
+  // one by its width. Positions are in pixels of the track. With both rows
+  // taken, a change folds into the marker it would cover, which counts it,
+  // unless it is a likely cause, which always gets a marker of its own.
   const lastInRow: number[] = [];
-  const placed = [...sets].reverse().map((set) => {
+  const lastMarker: number[] = [];
+  const placed: { set: ChangeSet; at: number; tag: string; row: number; more: ChangeSet[] }[] = [];
+  for (const set of [...sets].reverse()) {
     const at = ms(set.startedAt);
     const x = share(at) * track;
     const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
-    const width = 22 + tag.length * 7 + (rank.has(set.id) ? 12 : 0);
+    const width = 22 + tag.length * 6 + (rank.has(set.id) ? 12 : 0);
     let row = track === 0 ? 0 : lastInRow.findIndex((right) => x - width / 2 > right + 2);
-    // With every row taken, the one that frees up first overlaps least.
-    if (row === -1)
-      row =
-        lastInRow.length < MARKER_ROWS
-          ? lastInRow.length
-          : lastInRow.indexOf(Math.min(...lastInRow));
-    lastInRow[row] = x + width / 2;
-    return { set, at, tag, row };
-  });
+    if (row === -1 && lastInRow.length < MARKER_ROWS) row = lastInRow.length;
+    if (row === -1) {
+      // The row that frees up first holds the marker this one would cover.
+      const freest = lastInRow.indexOf(Math.min(...lastInRow));
+      const host = placed[lastMarker[freest] ?? -1];
+      if (host && !rank.has(set.id)) {
+        host.more.push(set);
+        continue;
+      }
+      row = freest;
+    }
+    lastInRow[row] = x + width / 2 + 14;
+    lastMarker[row] = placed.length;
+    placed.push({ set, at, tag, row, more: [] });
+  }
   const lane = Math.max(1, lastInRow.length) * MARKER_ROW + 4;
 
   return (
@@ -1791,12 +1816,12 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
-          {placed.map(({ set, at, tag, row }) => {
+          {placed.map(({ set, at, tag, row, more }) => {
             const first = set.events[0];
             const place = rank.get(set.id);
             const label = `${clock(at)} ${set.title}${
               place === undefined ? '' : `, likely cause ${String(place)}`
-            }`;
+            }${more.length === 0 ? '' : `, and ${more.map((m) => `${clock(ms(m.startedAt))} ${m.title}`).join(', ')}`}`;
             const focused = set.events.some((e) => e.id === focus);
             return (
               <button
@@ -1808,13 +1833,16 @@ function TimeSlider({
                 onClick={() => {
                   onJump(at, first ? nodeFor(replay, first)?.id : undefined, first?.id);
                 }}
-                style={{ left: pct(at), top: `${String(26 + row * MARKER_ROW)}px` }}
-                className={`text-secondary hover:bg-hover aria-pressed:bg-tint absolute flex h-6 -translate-x-1/2 items-center gap-1 rounded-full border px-2 leading-none font-semibold whitespace-nowrap ${
+                style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
+                className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-full border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${
                   place === 1 ? 'border-accent bg-tile' : 'bg-tile border-transparent'
                 }`}
               >
                 {place !== undefined && <span className="text-accent tabular-nums">{place}</span>}
                 <span className="text-t2">{tag}</span>
+                {more.length > 0 && (
+                  <span className="text-t3 tabular-nums">+{String(more.length)}</span>
+                )}
               </button>
             );
           })}
@@ -1833,7 +1861,7 @@ function TimeSlider({
                     onJump(at, alert.service);
                   }}
                   style={{ left: pct(at) }}
-                  className="bg-failing-bg text-failing text-secondary absolute top-[26px] flex h-6 -translate-x-1/2 items-center rounded-full px-2 leading-none font-semibold whitespace-nowrap"
+                  className="bg-failing-bg text-failing absolute top-[27px] flex h-5 -translate-x-1/2 items-center rounded-full px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
                 >
                   Alert
                 </button>
