@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `GET /v1/workloads/changes`: the change sets before a workload last went affected or failing, ranked as an alert's causes are, with its current health. For clients such as KubeNx, signed in with an agent token.
 - Helm values diffs, off by default: with the agent chart's `helm.namespaces`, the agent reads Helm's release Secrets in those namespaces and sends each finished install, upgrade or rollback with the chart and the values paths that changed, never a value. Rollouts Helm wrote during it join it.
 - GitHub webhooks: pushes, merged pull requests, finished workflow runs and finished deployments, signed with `--github-webhook-secret`, each joined to the rollout of its commit. Teams grant repositories with `github:`.
 - Flux: the agent watches Kustomizations, sends a change when one applies a new revision, and joins the rollouts Flux wrote during that reconcile and the push of its commit.

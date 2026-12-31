@@ -218,6 +218,8 @@ Other labels and annotations are dropped. An alert is stored once per source, fi
 
 `GET /v1/alerts/{id}/causes` ranks the change sets the reader may see in the window before the alert, and returns the top 10 with the points each rule gave and its reason, such as "checkout depends on orders-db through orders". A change set meets a rule when any of its changes does, except the routine rule, which needs all of them to be routine. Its dependencies come from the services file; with `--demo` and no file, from the demo's map. An alert the reader can't see answers 404, as one that doesn't exist. While an alert fires, the Replay screen shows its top 3 causes beside the map, and choosing one selects its card.
 
+`GET /v1/workloads/changes` asks the same of one workload, for a client such as KubeNx that shows a workload rather than an alert. Its agent's health reports say when it last went affected or failing within the lookback, `24h` by default; that moment stands for an alert's start in the workload's cluster and namespace, with its service, and the change sets before it are ranked by the same rules. A workload that wasn't unhealthy is ranked up to now. A namespace the reader can't see answers 404, as a workload Tidemark knows nothing about. Clients sign in with an agent token, so their reads are in the audit log as `agent:<name>`.
+
 **Scoring rules (v1)**
 
 | Rule | Effect |

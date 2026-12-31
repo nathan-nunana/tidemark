@@ -12,6 +12,7 @@ mod services;
 mod sources;
 mod terraform;
 mod webhooks;
+mod workloads;
 
 use axum::{
     Json, Router,
@@ -36,6 +37,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(sources::routes(state))
         .merge(services::routes(state))
         .merge(alerts::routes(state))
+        .merge(workloads::routes(state))
         .merge(terraform::routes(state))
         .merge(demo::routes())
 }
