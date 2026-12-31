@@ -1,0 +1,587 @@
+//! Helm releases and what their values changed, from Helm's release Secrets.
+//!
+//! Helm keeps each revision of a release in a Secret of type
+//! `helm.sh/release.v1`, and its values there can hold credentials. The agent
+//! reads only those Secrets, only in the namespaces `--helm-namespaces`
+//! names, and the chart grants that read only when the namespaces are set.
+//! A revision's own values are hashed leaf by leaf as soon as they are
+//! decoded, and the diff it sends names the paths that changed without any
+//! value or hash, as `ConfigMap` diffs do. The chart's name and version are
+//! the one part shown as they are.
+//!
+//! While a revision deploys, [`Syncs`] remembers it as `helm:<namespace>/<name>`,
+//! so a workload change Helm wrote during it carries the same `helm-release:`
+//! revision and joins it. Helm's annotations on the workload name the release.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Read,
+    sync::Arc,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use k8s_openapi::{api::core::v1::Secret, apimachinery::pkg::apis::meta::v1::ObjectMeta};
+use kube::{
+    Api, ResourceExt,
+    runtime::{WatchStreamExt, watcher},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tidemark_core::{Collector, IncomingChange, Kind, Source, Target};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::{
+    argocd::{Run, Syncs},
+    configmap::Hasher,
+    diff,
+    watch::key_safe,
+};
+
+/// The Secret type Helm 3 stores releases as.
+const RELEASE_TYPE: &str = "helm.sh/release.v1";
+/// The annotations Helm puts on every object a release installs.
+const NAME_ANNOTATION: &str = "meta.helm.sh/release-name";
+const NAMESPACE_ANNOTATION: &str = "meta.helm.sh/release-namespace";
+/// Most bytes one release may decompress to, so a crafted Secret can't
+/// fill the agent's memory. Kubernetes caps a Secret at 1 MiB.
+const MAX_RELEASE_BYTES: u64 = 32 << 20;
+
+/// What a decoded release says that this reads. Everything else in it, the
+/// chart's templates and default values and the rendered manifest included,
+/// is skipped while parsing.
+#[derive(Deserialize)]
+struct Release {
+    name: String,
+    namespace: String,
+    version: u32,
+    #[serde(default)]
+    info: Info,
+    chart: Option<Chart>,
+    /// The values given at install or upgrade, without the chart's defaults.
+    #[serde(default)]
+    config: Value,
+}
+
+#[derive(Default, Deserialize)]
+struct Info {
+    #[serde(default)]
+    status: String,
+    last_deployed: Option<String>,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct Chart {
+    metadata: Option<Metadata>,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    name: Option<String>,
+    version: Option<String>,
+}
+
+/// One revision as the agent keeps it: its values only as hashes.
+struct Revision {
+    status: String,
+    /// When Helm started deploying it.
+    deployed: Option<OffsetDateTime>,
+    description: String,
+    /// `<name>-<version>`, as `helm list` shows it.
+    chart: Option<String>,
+    values: Value,
+}
+
+impl Revision {
+    fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "deployed" | "failed" | "superseded")
+    }
+}
+
+/// The `helm:` name a release's deploys are kept under, from the annotations
+/// Helm puts on what it installs.
+pub fn released_by(meta: &ObjectMeta) -> Option<String> {
+    let annotations = meta.annotations.as_ref()?;
+    let name = annotations.get(NAME_ANNOTATION).filter(|n| !n.is_empty())?;
+    let namespace = annotations
+        .get(NAMESPACE_ANNOTATION)
+        .filter(|n| !n.is_empty())?;
+    Some(format!("helm:{namespace}/{name}"))
+}
+
+pub struct Tracker {
+    cluster: Arc<str>,
+    hasher: Hasher,
+    offline_since: Option<OffsetDateTime>,
+    syncs: Syncs,
+    /// Whether the first list has finished.
+    listed: bool,
+    /// Each release's revisions, by namespace and name, then version.
+    releases: HashMap<String, BTreeMap<u32, Revision>>,
+}
+
+impl Tracker {
+    pub fn new(
+        cluster: Arc<str>,
+        hasher: Hasher,
+        offline_since: Option<OffsetDateTime>,
+        syncs: Syncs,
+    ) -> Self {
+        Self {
+            cluster,
+            hasher,
+            offline_since,
+            syncs,
+            listed: false,
+            releases: HashMap::new(),
+        }
+    }
+
+    /// Keeps a revision, and returns it when it has just finished deploying.
+    fn seen(&mut self, secret: &Secret, now: OffsetDateTime) -> Option<(String, u32)> {
+        let release = decode(secret)?;
+        let key = format!("{}/{}", release.namespace, release.name);
+        let version = release.version;
+        let revision = Revision {
+            status: release.info.status,
+            deployed: time(release.info.last_deployed.as_deref()),
+            description: release.info.description,
+            chart: release
+                .chart
+                .and_then(|c| c.metadata)
+                .and_then(|m| Some(format!("{}-{}", m.name?, m.version?))),
+            values: self.hasher.hash_leaves(&release.config),
+        };
+        let started = revision.deployed.unwrap_or(now);
+        let pending = revision.status.starts_with("pending-");
+        let finished = matches!(revision.status.as_str(), "deployed" | "failed");
+        let revisions = self.releases.entry(key.clone()).or_default();
+        let known = revisions.get(&version).is_some_and(Revision::finished);
+        revisions.insert(version, revision);
+
+        if pending {
+            let run = self.run(&key, version, started, None);
+            self.syncs.record([format!("helm:{key}")], Some(&run));
+        }
+        if !finished || known {
+            return None;
+        }
+        if self.listed {
+            let run = self.run(&key, version, started, Some(now));
+            self.syncs.record([format!("helm:{key}")], Some(&run));
+        }
+        Some((key, version))
+    }
+
+    fn change(&self, key: &str, version: u32, found_late: bool) -> Option<IncomingChange> {
+        let revisions = self.releases.get(key)?;
+        let revision = revisions.get(&version)?;
+        let previous = revisions.range(..version).next_back().map(|(_, r)| r);
+        let (namespace, name) = key.split_once('/')?;
+        let at = revision.deployed.unwrap_or_else(OffsetDateTime::now_utc);
+        let failed = revision.status == "failed";
+        let (action, done, doing) = if version == 1 {
+            ("install", "Installed", "Install")
+        } else if revision.description.starts_with("Rollback") {
+            ("rollback", "Rolled back", "Rollback")
+        } else {
+            ("upgrade", "Upgraded", "Upgrade")
+        };
+        let chart = revision
+            .chart
+            .as_deref()
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        Some(IncomingChange {
+            occurred_at: at,
+            source: Source::Helm,
+            kind: Kind::Deploy,
+            action: action.to_owned(),
+            // A release records no one; the audit log may name who wrote it.
+            actor: "unknown".to_owned(),
+            target: Target {
+                cluster: Some(self.cluster.to_string()),
+                namespace: Some(namespace.to_owned()),
+                resource_type: Some("Release".to_owned()),
+                name: Some(name.to_owned()),
+                ..Target::default()
+            },
+            service: None,
+            summary: if failed {
+                format!("{doing} of {name} to revision {version}{chart} failed")
+            } else {
+                format!("{done} {name} to revision {version}{chart}")
+            },
+            diff: values_diff(previous, revision, version).map(Value::Array),
+            risk: Kind::Deploy.risk(),
+            links: Vec::new(),
+            raw_ref: format!(
+                "helm:{}/{}",
+                self.cluster,
+                key_safe(&format!("{key}/{version}"))
+            ),
+            revisions: vec![self.run(key, version, at, None).revision],
+            found_late,
+        })
+    }
+
+    fn run(
+        &self,
+        key: &str,
+        version: u32,
+        started: OffsetDateTime,
+        finished: Option<OffsetDateTime>,
+    ) -> Run {
+        Run {
+            revision: format!(
+                "helm-release:{}/{}",
+                self.cluster,
+                key_safe(&format!("{key}/{version}"))
+            ),
+            started,
+            finished,
+        }
+    }
+
+    /// Revisions that finished while the agent was away, oldest first, once
+    /// the first list has every revision to diff against.
+    fn found_late(&self) -> Vec<IncomingChange> {
+        let Some(since) = self.offline_since else {
+            return Vec::new();
+        };
+        let mut found: Vec<IncomingChange> = self
+            .releases
+            .iter()
+            .flat_map(|(key, revisions)| {
+                revisions
+                    .iter()
+                    .filter(|(_, r)| r.finished() && r.deployed.is_some_and(|at| at > since))
+                    .filter_map(|(version, _)| self.change(key, *version, true))
+            })
+            .collect();
+        found.sort_by_key(|c| c.occurred_at);
+        found
+    }
+}
+
+/// What changed from the previous revision: the chart as it is, and the
+/// values as paths only. An install diffs against nothing; a revision whose
+/// predecessor Helm no longer keeps has no diff.
+fn values_diff(
+    previous: Option<&Revision>,
+    revision: &Revision,
+    version: u32,
+) -> Option<Vec<Value>> {
+    let (chart, values) = match previous {
+        Some(previous) => (
+            json!({"chart": previous.chart}),
+            json!({"values": previous.values}),
+        ),
+        None if version == 1 => (json!({}), json!({"values": {}})),
+        None => return None,
+    };
+    let mut ops = diff::patch(&chart, &json!({"chart": revision.chart}));
+    ops.extend(diff::without_values(diff::patch(
+        &values,
+        &json!({"values": revision.values}),
+    )));
+    Some(ops)
+}
+
+impl Collector for Tracker {
+    type Record = watcher::Event<Secret>;
+    const SOURCE: Source = Source::Helm;
+
+    fn collect(&mut self, event: Self::Record, now: OffsetDateTime) -> Vec<IncomingChange> {
+        match event {
+            watcher::Event::Init => Vec::new(),
+            watcher::Event::InitApply(secret) => {
+                self.seen(&secret, now);
+                Vec::new()
+            }
+            watcher::Event::InitDone => {
+                self.listed = true;
+                self.found_late()
+            }
+            watcher::Event::Apply(secret) => match self.seen(&secret, now) {
+                Some((key, version)) => self.change(&key, version, false).into_iter().collect(),
+                None => Vec::new(),
+            },
+            watcher::Event::Delete(secret) => {
+                // Helm drops old revisions past its history limit, and all of
+                // them on uninstall.
+                if let Some((key, version)) = name_and_version(&secret)
+                    && let Some(revisions) = self.releases.get_mut(&key)
+                {
+                    revisions.remove(&version);
+                    if revisions.is_empty() {
+                        self.releases.remove(&key);
+                        self.syncs.record([format!("helm:{key}")], None);
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// The release a Secret holds, decoded: Kubernetes' base64 is undone by the
+/// client, and Helm adds its own base64 around gzipped JSON.
+fn decode(secret: &Secret) -> Option<Release> {
+    if secret.type_.as_deref() != Some(RELEASE_TYPE) {
+        return None;
+    }
+    let data = secret.data.as_ref()?.get("release")?;
+    let bytes = STANDARD.decode(&data.0).ok()?;
+    let json = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut json = Vec::new();
+        GzDecoder::new(bytes.as_slice())
+            .take(MAX_RELEASE_BYTES)
+            .read_to_end(&mut json)
+            .ok()?;
+        json
+    } else {
+        bytes
+    };
+    serde_json::from_slice(&json).ok()
+}
+
+/// A release Secret's release and version, from the labels Helm gives it.
+fn name_and_version(secret: &Secret) -> Option<(String, u32)> {
+    let labels = secret.labels();
+    let name = labels.get("name")?;
+    let version = labels.get("version")?.parse().ok()?;
+    Some((format!("{}/{name}", secret.namespace()?), version))
+}
+
+fn time(text: Option<&str>) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(text?, &Rfc3339).ok()
+}
+
+/// Watches the release Secrets in one namespace and queues their deploys
+/// until the process stops. Only Secrets of Helm's type are listed.
+pub async fn run(namespace: String, w: crate::Watch) {
+    let mut tracker = Tracker::new(w.cluster, w.hasher, w.offline_since, w.syncs);
+    let buffer = w.buffer;
+    let client = w.client;
+    let api = Api::<Secret>::namespaced(client, &namespace);
+    let config = watcher::Config::default().fields(&format!("type={RELEASE_TYPE}"));
+    let mut events = watcher(api, config).default_backoff().boxed();
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(event) => {
+                if matches!(event, watcher::Event::InitDone) {
+                    tracing::info!(kind = "Helm release", namespace, "listed");
+                }
+                for change in tracker.collect(event, OffsetDateTime::now_utc()) {
+                    tracing::debug!(summary = change.summary, "release");
+                    buffer.push(change);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(kind = "Helm release", namespace, error = %err, "watch failed; retrying");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{collections::BTreeMap, io::Write};
+
+    use flate2::{Compression, write::GzEncoder};
+    use k8s_openapi::ByteString;
+    use kube::runtime::watcher::Event;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::configmap::tests::hasher;
+
+    const NOW: OffsetDateTime = datetime!(2026-12-31 12:00 UTC);
+
+    /// A release Secret as Helm writes it.
+    pub(crate) fn secret(version: u32, status: &str, config: &Value) -> Secret {
+        let release = json!({
+            "name": "payments",
+            "namespace": "shop",
+            "version": version,
+            "info": {
+                "status": status,
+                "last_deployed": format!("2026-12-31T11:5{version}:00Z"),
+                "description": if version == 1 { "Install complete" } else { "Upgrade complete" },
+            },
+            "chart": {"metadata": {"name": "payments", "version": format!("1.{version}.0")}, "values": {"defaultPassword": "chart-default"}},
+            "config": config,
+            "manifest": "apiVersion: v1\nkind: Secret\ndata:\n  password: c2VjcmV0",
+        });
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(release.to_string().as_bytes()).unwrap();
+        let encoded = STANDARD.encode(gz.finish().unwrap());
+        let mut secret = Secret {
+            type_: Some(RELEASE_TYPE.to_owned()),
+            data: Some(BTreeMap::from([(
+                "release".to_owned(),
+                ByteString(encoded.into_bytes()),
+            )])),
+            ..Secret::default()
+        };
+        secret.metadata.name = Some(format!("sh.helm.release.v1.payments.v{version}"));
+        secret.metadata.namespace = Some("shop".to_owned());
+        secret.metadata.labels = Some(BTreeMap::from([
+            ("name".to_owned(), "payments".to_owned()),
+            ("owner".to_owned(), "helm".to_owned()),
+            ("version".to_owned(), version.to_string()),
+        ]));
+        secret
+    }
+
+    fn values(password: &str, replicas: u32) -> Value {
+        json!({"db": {"password": password}, "replicas": replicas})
+    }
+
+    pub(crate) fn listed(syncs: &Syncs) -> Tracker {
+        let mut tracker = Tracker::new("prod".into(), hasher(), None, syncs.clone());
+        let first = secret(1, "deployed", &values("hunter2hunter2", 2));
+        assert!(tracker.collect(Event::InitApply(first), NOW).is_empty());
+        assert!(tracker.collect(Event::InitDone, NOW).is_empty());
+        tracker
+    }
+
+    #[test]
+    fn an_upgrade_shows_which_values_changed_and_none_of_them() {
+        let mut tracker = listed(&Syncs::default());
+        let next = values("correct-horse", 2);
+        assert!(
+            tracker
+                .collect(Event::Apply(secret(2, "pending-upgrade", &next)), NOW)
+                .is_empty()
+        );
+        let [change] = tracker
+            .collect(Event::Apply(secret(2, "deployed", &next)), NOW)
+            .try_into()
+            .unwrap();
+        assert_eq!(change.source, Source::Helm);
+        assert_eq!(change.action, "upgrade");
+        assert_eq!(change.actor, "unknown");
+        assert_eq!(
+            change.summary,
+            "Upgraded payments to revision 2 (payments-1.2.0)"
+        );
+        assert_eq!(change.occurred_at, datetime!(2026-12-31 11:52 UTC));
+        assert_eq!(change.target.namespace.as_deref(), Some("shop"));
+        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2");
+        assert_eq!(change.revisions, ["helm-release:prod/shop/payments/2"]);
+        assert_eq!(
+            change.diff,
+            Some(json!([
+                {"op": "test", "path": "/chart", "value": "payments-1.1.0"},
+                {"op": "replace", "path": "/chart", "value": "payments-1.2.0"},
+                {"op": "replace", "path": "/values/db/password", "value": "changed"},
+            ]))
+        );
+        let text = serde_json::to_string(&change).unwrap();
+        for secret in [
+            "hunter2",
+            "correct-horse",
+            "chart-default",
+            "c2VjcmV0",
+            "hmac-sha256",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        // Helm marking the old revision superseded isn't news.
+        assert!(
+            tracker
+                .collect(
+                    Event::Apply(secret(1, "superseded", &values("hunter2hunter2", 2))),
+                    NOW
+                )
+                .is_empty()
+        );
+        // Nor is seeing the deployed revision again after a relist.
+        assert!(
+            tracker
+                .collect(Event::Apply(secret(2, "deployed", &next)), NOW)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_upgrade_and_an_install_say_so() {
+        let mut tracker = listed(&Syncs::default());
+        let [change] = tracker
+            .collect(
+                Event::Apply(secret(2, "failed", &values("hunter2hunter2", 3))),
+                NOW,
+            )
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            change.summary,
+            "Upgrade of payments to revision 2 (payments-1.2.0) failed"
+        );
+
+        let mut tracker = Tracker::new("prod".into(), hasher(), None, Syncs::default());
+        tracker.collect(Event::InitDone, NOW);
+        let [change] = tracker
+            .collect(
+                Event::Apply(secret(1, "deployed", &values("hunter2hunter2", 2))),
+                NOW,
+            )
+            .try_into()
+            .unwrap();
+        assert_eq!(change.action, "install");
+        let diff = change.diff.unwrap();
+        assert!(
+            diff.as_array()
+                .unwrap()
+                .contains(&json!({"op": "add", "path": "/values/db", "value": "changed"})),
+            "{diff}"
+        );
+        assert!(!diff.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn first_list_reports_only_revisions_deployed_while_the_agent_was_away() {
+        let away = datetime!(2026-12-31 11:51:30 UTC);
+        let mut tracker = Tracker::new("prod".into(), hasher(), Some(away), Syncs::default());
+        for secret in [
+            secret(2, "deployed", &values("correct-horse", 2)),
+            secret(1, "superseded", &values("hunter2hunter2", 2)),
+        ] {
+            assert!(tracker.collect(Event::InitApply(secret), NOW).is_empty());
+        }
+        let [change] = tracker.collect(Event::InitDone, NOW).try_into().unwrap();
+        assert!(change.found_late);
+        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2");
+        // Diffed against revision 1, listed after it.
+        assert_eq!(change.diff.unwrap().as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn other_secrets_are_never_decoded() {
+        let mut other = secret(1, "deployed", &values("hunter2hunter2", 2));
+        other.type_ = Some("Opaque".to_owned());
+        let mut tracker = Tracker::new("prod".into(), hasher(), None, Syncs::default());
+        tracker.collect(Event::InitDone, NOW);
+        assert!(tracker.collect(Event::Apply(other), NOW).is_empty());
+        assert!(tracker.releases.is_empty());
+    }
+
+    #[test]
+    fn uninstalling_forgets_the_release() {
+        let syncs = Syncs::default();
+        let mut tracker = listed(&syncs);
+        tracker.collect(
+            Event::Apply(secret(2, "pending-upgrade", &values("x", 2))),
+            NOW,
+        );
+        for version in [1, 2] {
+            tracker.collect(Event::Delete(secret(version, "deployed", &json!({}))), NOW);
+        }
+        assert!(tracker.releases.is_empty());
+    }
+}

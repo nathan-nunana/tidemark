@@ -299,12 +299,13 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Limited(grants) => match source {
-                Source::Kubernetes | Source::Argocd | Source::Flux => !grants.clusters.is_empty(),
+                Source::Kubernetes | Source::Argocd | Source::Flux | Source::Helm => {
+                    !grants.clusters.is_empty()
+                }
                 Source::Cloudtrail | Source::Terraform => !grants.aws_accounts.is_empty(),
                 Source::Gitlab | Source::Github => {
                     grants.paths(source).is_some_and(|paths| !paths.is_empty())
                 }
-                Source::Helm => false,
             },
         }
     }
@@ -469,6 +470,15 @@ teams:
         assert!(access.scope.allows(&k8s("staging", None)));
         assert!(access.scope.allows(&k8s("staging", Some("search"))));
         assert!(!access.scope.allows(&k8s("dev", Some("payments"))));
+        // A Helm release is seen as the namespace it is installed in.
+        let release = |namespace: &str| {
+            let mut change = k8s("prod", Some(namespace));
+            change.source = Source::Helm;
+            change
+        };
+        assert!(access.scope.may_see(Source::Helm));
+        assert!(access.scope.allows(&release("payments")));
+        assert!(!access.scope.allows(&release("search")));
     }
 
     #[test]

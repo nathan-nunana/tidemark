@@ -729,6 +729,35 @@ mod tests {
     }
 
     #[test]
+    fn a_rollout_helm_wrote_during_an_upgrade_joins_it() {
+        use crate::helm::tests as helm;
+
+        let syncs = Syncs::default();
+        let mut releases = helm::listed(&syncs);
+        releases.collect(
+            Event::Apply(helm::secret(2, "pending-upgrade", &serde_json::json!({}))),
+            NOW,
+        );
+        let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1")]).joining(syncs);
+        let mut upgraded = named(deployment("payments:1.43", 3), "2");
+        let annotations = upgraded.metadata.annotations.get_or_insert_default();
+        annotations.insert("meta.helm.sh/release-name".into(), "payments".into());
+        annotations.insert("meta.helm.sh/release-namespace".into(), "shop".into());
+        upgraded.metadata.managed_fields = Some(vec![ManagedFieldsEntry {
+            time: Some(Time("2026-12-31T11:52:20Z".parse().unwrap())),
+            ..ManagedFieldsEntry::default()
+        }]);
+        let change = tracker.collect(Event::Apply(upgraded), NOW).pop().unwrap();
+        assert!(
+            change
+                .revisions
+                .contains(&"helm-release:prod/shop/payments/2".to_owned()),
+            "{:?}",
+            change.revisions
+        );
+    }
+
+    #[test]
     fn configmap_change_carries_no_values() {
         let mut tracker = Tracker::<ConfigMap>::new("kind".into(), hasher(), None);
         let mut old = configmap(&[("password", "hunter2hunter2")]);

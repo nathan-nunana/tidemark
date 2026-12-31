@@ -110,15 +110,17 @@ impl Revisions {
 /// One sync of one app, or one Flux reconcile, as long as it is the latest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Run {
-    /// The `argocd-sync:` or `flux-apply:` revision its changes share.
+    /// The `argocd-sync:`, `flux-apply:` or `helm-release:` revision its
+    /// changes share.
     pub(crate) revision: String,
     pub(crate) started: OffsetDateTime,
     pub(crate) finished: Option<OffsetDateTime>,
 }
 
-/// Each app's latest sync, by the names tracking gives it, and each Flux
-/// Kustomization's latest reconcile, as `flux:<namespace>/<name>`. Shared
-/// between the Application and Kustomization watchers and the workload
+/// Each app's latest sync, by the names tracking gives it, each Flux
+/// Kustomization's latest reconcile, as `flux:<namespace>/<name>`, and each
+/// Helm release's latest deploy, as `helm:<namespace>/<name>`. Shared between
+/// the Application, Kustomization and release watchers and the workload
 /// watchers.
 #[derive(Debug, Clone, Default)]
 pub struct Syncs(Arc<Mutex<HashMap<String, Run>>>);
@@ -134,13 +136,15 @@ impl Syncs {
         }
     }
 
-    /// The sync revision for an object Argo CD or Flux tracks, when the
-    /// object was written while that app's latest sync or reconcile ran.
+    /// The sync revision for an object Argo CD, Flux or Helm tracks, when the
+    /// object was written while that app's latest sync, reconcile or deploy
+    /// ran.
     pub fn revision_for(&self, meta: &ObjectMeta, written: OffsetDateTime) -> Option<String> {
         let runs = self.0.lock().expect("no panics while held");
         let run = tracked_by(meta)
             .and_then(|app| runs.get(app))
-            .or_else(|| runs.get(&crate::flux::applied_by(meta)?))?;
+            .or_else(|| runs.get(&crate::flux::applied_by(meta)?))
+            .or_else(|| runs.get(&crate::helm::released_by(meta)?))?;
         (run.started <= written && run.finished.is_none_or(|end| written <= end))
             .then(|| run.revision.clone())
     }

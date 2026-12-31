@@ -75,7 +75,7 @@ fn walk_object(
 }
 
 /// RFC 6901: `~` and `/` in a key are escaped.
-fn push_key(path: &mut String, key: &str) {
+pub(crate) fn push_key(path: &mut String, key: &str) {
     path.push('/');
     path.push_str(&key.replace('~', "~0").replace('/', "~1"));
 }

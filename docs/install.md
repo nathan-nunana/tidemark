@@ -248,13 +248,24 @@ Tidemark checks each delivery's signature, but it has to read the body first, so
 
 Check it: GitHub's ping on saving the hook shows a green tick under **Recent Deliveries**, and the Sources screen lists GitHub. Give teams their repositories with `github:` in the teams file, as `gitlab:` does for GitLab.
 
-## 7. Argo CD and Flux
+## 7. Argo CD, Flux and Helm
 
 The agent watches Argo CD's Applications on its own when the cluster serves them, and logs `Argo CD's Applications aren't served here` when it doesn't. A finished sync shows as a change in the namespace the app deploys to. Argo CD's tracking label or annotation on each resource it manages, which it adds by default, names the app, so a rollout that Argo CD wrote while a sync ran joins that sync. An agent started before Argo CD was installed finds it at its next restart.
 
 Check it: sync an app, and the Changes screen shows `Synced <app> to <commit>` with the rollout it caused in the same change.
 
 Flux works the same way: the agent watches Kustomizations when the cluster serves them, and logs `Flux's Kustomizations aren't served here` when it doesn't. A Kustomization that applies a new revision shows as `Applied <name> at <revision>` in its target namespace, with the rollouts it wrote and the GitHub or GitLab push of that commit in the same change. Flux labels what it applies, so nothing needs setting up.
+
+Helm values diffs are off by default, because Helm keeps each release's values in a Secret and values can hold credentials. To turn them on for releases in some namespaces, list them:
+
+```bash
+helm upgrade tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait --reuse-values \
+  --set 'helm.namespaces={payments,search}'
+```
+
+This grants the agent get, list and watch on Secrets in those namespaces only. Kubernetes can't narrow that to Helm's Secrets, so the agent could read any Secret there; it lists only Secrets of type `helm.sh/release.v1` and decodes nothing else. Pick namespaces where that is acceptable. A finished install, upgrade or rollback shows as `Upgraded <release> to revision <n> (<chart>)` in its namespace, and its diff shows the chart version and each values path that was added, removed or changed, never a value. Rollouts Helm wrote during it join it through Helm's annotations. Helm doesn't record who ran it, so the actor is `unknown`.
+
+Check it: `helm upgrade` a release in one of those namespaces with `--set` on any value, and the Changes screen shows the upgrade with that path marked changed.
 
 ## 8. Terraform
 

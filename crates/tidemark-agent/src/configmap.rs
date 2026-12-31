@@ -68,6 +68,37 @@ impl Hasher {
             .collect();
         json!({ "data": data, "binaryData": binary })
     }
+
+    /// `value` with every leaf replaced by its hash under its JSON Pointer, so
+    /// only its shape is left. Empty objects and lists stay as they are.
+    pub fn hash_leaves(&self, value: &Value) -> Value {
+        self.hash_at(&mut String::new(), value)
+    }
+
+    fn hash_at(&self, path: &mut String, value: &Value) -> Value {
+        let at = |path: &mut String, segment: &str, value: &Value| {
+            let len = path.len();
+            crate::diff::push_key(path, segment);
+            let hashed = self.hash_at(path, value);
+            path.truncate(len);
+            hashed
+        };
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), at(path, key, value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| at(path, &index.to_string(), value))
+                    .collect(),
+            ),
+            leaf => Value::String(self.hash(path, leaf.to_string().as_bytes())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +129,28 @@ pub(crate) mod tests {
         assert_eq!(hashes["data"]["a"], again["data"]["a"]);
         assert_ne!(hashes["data"]["a"], hashes["data"]["b"]);
         assert!(!hashes.to_string().contains("60s"));
+    }
+
+    #[test]
+    fn hash_leaves_keeps_the_shape_and_no_value() {
+        let values =
+            json!({"db": {"password": "hunter2hunter2", "port": 5432}, "hosts": ["a"], "tls": {}});
+        let hashed = hasher().hash_leaves(&values);
+        assert_eq!(hashed["tls"], json!({}));
+        assert!(
+            hashed["hosts"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("hmac-sha256:")
+        );
+        let text = hashed.to_string();
+        assert!(
+            !text.contains("hunter2") && !text.contains("5432"),
+            "{text}"
+        );
+        // The same value at another path hashes differently.
+        let moved = hasher().hash_leaves(&json!({"db": {"user": "hunter2hunter2"}}));
+        assert_ne!(moved["db"]["user"], hashed["db"]["password"]);
     }
 
     #[test]
