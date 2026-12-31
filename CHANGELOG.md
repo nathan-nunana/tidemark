@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- Slack posts and PagerDuty notes name each likely cause by its merge, with who merged it and when, as the screens do, instead of by its last event. With sign-in on, a Slack post ends with an **Open in Tidemark** link to Replay at the minute the alert started.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
