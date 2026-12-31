@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - User docs in `docs/guide`, built with mdBook by `just docs`: a quickstart that runs the demo in Docker and then watches a kind cluster, the EKS install, a page for each source and for explaining alerts, upgrading and troubleshooting, and a guide to each screen: how to read Replay, change sets and their labels, why an actor is `unknown`, the points and reasons of a likely cause, Sources and Ask an agent. They replace `docs/install.md`, which now points to them. CI builds them and checks every link.
+- A reference section in the docs: every server and agent flag, both charts' values, the four YAML files, every API endpoint and `tm`'s options. The README links to it instead of keeping its own tables, which had fallen behind: they lacked the CloudTrail flags, `--helm-namespaces` and eight endpoints.
 - The agent's chart can take audit events as the API server's audit webhook, with `auditWebhook` values: a Service at a fixed cluster IP, a TLS certificate from a Secret and the webhook's token. Clusters outside EKS can now name who made each change without running the agent by hand. The install guide shows the certificate, the webhook config and an audit policy.
 - The agent's chart has a readiness probe: the agent is ready once the server accepts its first heartbeat, so `helm install` or `helm upgrade --wait` fails when it can't reach the server or is refused. `--ready-file` and `--check-ready` on the agent back it.
 
