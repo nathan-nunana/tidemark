@@ -286,6 +286,34 @@ fn verifies_tls(url: &str) -> bool {
             ))
 }
 
+/// Fewest bytes a token or secret someone chooses may have, as
+/// `openssl rand -hex 32` gives twice over. Senders and agents send them in
+/// full, and the senders and teams files hold their unsalted SHA-256, so a
+/// short one could be guessed from the hash.
+const MIN_SECRET_BYTES: usize = 32;
+
+/// Refuses a token or secret shorter than [`MIN_SECRET_BYTES`], naming the
+/// flag but not the value. PagerDuty and the OIDC provider make their own
+/// secrets, so theirs aren't checked.
+fn check_secret_lengths(args: &Args) -> anyhow::Result<()> {
+    let chosen = [
+        ("--ingest-token", &args.ingest_token),
+        ("--alert-token", &args.alert_token),
+        ("--terraform-token", &args.terraform_token),
+        ("--gitlab-webhook-secret", &args.gitlab_webhook_secret),
+        ("--github-webhook-secret", &args.github_webhook_secret),
+    ];
+    for (flag, value) in chosen {
+        if value.as_ref().is_some_and(|v| v.len() < MIN_SECRET_BYTES) {
+            anyhow::bail!(
+                "{flag} must be at least {MIN_SECRET_BYTES} bytes; generate one with \
+                 `openssl rand -hex 32`"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Parses the command line, warning about each secret given on it.
 fn parse_args() -> Args {
     let command = Args::command();
@@ -465,6 +493,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let mut args = parse_args();
+    check_secret_lengths(&args)?;
     let oidc = args
         .oidc_issuer
         .as_deref()
@@ -734,6 +763,36 @@ mod tests {
         ] {
             assert_eq!(without_password(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn short_chosen_secrets_are_refused_without_showing_them() {
+        let long = "x".repeat(super::MIN_SECRET_BYTES);
+        let check = |argv: &[&str]| {
+            let args = <Args as clap::Parser>::try_parse_from(argv).unwrap();
+            super::check_secret_lengths(&args).map_err(|err| err.to_string())
+        };
+        let err = check(&["tidemark", "--alert-token", "short-alert"]).unwrap_err();
+        assert!(
+            err.starts_with("--alert-token must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("short-alert"), "{err}");
+        let intake = ["tidemark", "--intake-listen", "0.0.0.0:7801"];
+        let err = check(&[&intake[..], &["--github-webhook-secret", "s3"]].concat()).unwrap_err();
+        assert!(err.starts_with("--github-webhook-secret"), "{err}");
+        assert!(
+            check(&[
+                "tidemark",
+                "--ingest-token",
+                &long,
+                "--terraform-token",
+                &long
+            ])
+            .is_ok()
+        );
+        // PagerDuty makes its own signing secret.
+        assert!(check(&[&intake[..], &["--pagerduty-webhook-secret", "s3"]].concat()).is_ok());
     }
 
     #[test]

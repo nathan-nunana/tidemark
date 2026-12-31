@@ -14,8 +14,8 @@ cd "$(dirname "$0")/.."
 name=tidemark-kind-test
 port=7899
 audit_port=7900
-token=kind-test-ingest-token
-audit_token=kind-test-audit-token
+token=kind-test-ingest-token-0123456789ab
+audit_token=kind-test-audit-token-0123456789abc
 work=$(mktemp -d)
 pids=()
 

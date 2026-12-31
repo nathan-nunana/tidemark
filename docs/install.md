@@ -46,6 +46,8 @@ Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` 
 
 Each cluster's agent proves who it is to the server with its own ingest token, and hashes ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values. The server keeps only each token's SHA-256 hash, listed with the cluster it writes for, so a token taken from one cluster can't write changes for another:
 
+Make every token and secret you choose random, as `openssl rand -hex 32` does below. The hashes in the senders and teams files are unsalted and sit in a ConfigMap, so anyone who can read it could guess a short or memorable token from its hash. The server, the agent and `tm` refuse tokens and secrets you choose that are shorter than 32 bytes; PagerDuty's signing secret and the OIDC client secret come from those services and aren't checked.
+
 ```bash
 kubectl create namespace tidemark
 token=$(openssl rand -hex 32)

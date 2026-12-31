@@ -139,13 +139,9 @@ fn secrets_on_command_line(
         .collect()
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .json()
-        .init();
-
+/// Parses the command line, warning about each secret given on it, and
+/// checks what it can before connecting to anything.
+fn parse_args() -> anyhow::Result<Args> {
     let command = Args::command();
     let matches = command.clone().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
@@ -159,6 +155,36 @@ async fn main() -> anyhow::Result<()> {
         !args.cluster.trim().is_empty(),
         "--cluster must not be blank"
     );
+    check_token_lengths(&args)?;
+    Ok(args)
+}
+
+/// Refuses an ingest or audit token shorter than the HMAC key's minimum,
+/// naming the flag but not the value. The server's senders file holds the
+/// ingest token's unsalted SHA-256, so a short one could be guessed from it.
+fn check_token_lengths(args: &Args) -> anyhow::Result<()> {
+    let tokens = [
+        ("--ingest-token", Some(&args.ingest_token)),
+        ("--audit-token", args.audit_token.as_ref()),
+    ];
+    for (flag, token) in tokens {
+        anyhow::ensure!(
+            token.is_none_or(|t| t.len() >= configmap::MIN_KEY_BYTES),
+            "{flag} must be at least {} bytes; generate one with `openssl rand -hex 32`",
+            configmap::MIN_KEY_BYTES
+        );
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .json()
+        .init();
+
+    let args = parse_args()?;
     let hasher = Hasher::new(args.hmac_key.as_bytes())?;
     let audit_token: Option<Arc<str>> = args.audit_token.as_deref().map(Into::into);
     anyhow::ensure!(
@@ -428,6 +454,43 @@ fn watch_type<K: Watched>(w: Watch) -> std::pin::Pin<Box<dyn Future<Output = ()>
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn short_tokens_are_refused_without_showing_them() {
+        let long = "x".repeat(crate::configmap::MIN_KEY_BYTES);
+        let check = |extra: &[&str]| {
+            let base = [
+                "tidemark-agent",
+                "--server-url",
+                "https://tm.test",
+                "--cluster",
+                "prod",
+                "--hmac-key",
+                &long,
+            ];
+            let args = <Args as clap::Parser>::try_parse_from([&base[..], extra].concat()).unwrap();
+            super::check_token_lengths(&args).map_err(|err| err.to_string())
+        };
+        let err = check(&["--ingest-token", "short-ingest"]).unwrap_err();
+        assert!(
+            err.starts_with("--ingest-token must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("short-ingest"), "{err}");
+        let audit = [
+            "--ingest-token",
+            &long,
+            "--audit-listen",
+            "0.0.0.0:7900",
+            "--audit-tls-cert",
+            "cert.pem",
+            "--audit-tls-key",
+            "key.pem",
+        ];
+        let err = check(&[&audit[..], &["--audit-token", "a"]].concat()).unwrap_err();
+        assert!(err.starts_with("--audit-token"), "{err}");
+        assert!(check(&[&audit[..], &["--audit-token", &long]].concat()).is_ok());
+    }
 
     #[test]
     fn secrets_given_as_flags_are_named_with_their_variable() {

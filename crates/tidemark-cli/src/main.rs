@@ -51,6 +51,9 @@ struct Server {
     token: Option<String>,
 }
 
+/// Fewest bytes an agent token may have.
+const MIN_TOKEN_BYTES: usize = 32;
+
 /// Where `tm` looks without a token: a server without sign-in, as
 /// `just server` runs it.
 const LOCAL: &str = "http://127.0.0.1:7800";
@@ -98,6 +101,12 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     let token = cli.server.token.filter(|t| !t.trim().is_empty());
+    // The teams file holds the token's unsalted SHA-256, so a short one
+    // could be guessed from it.
+    anyhow::ensure!(
+        token.as_ref().is_none_or(|t| t.len() >= MIN_TOKEN_BYTES),
+        "the token must be at least {MIN_TOKEN_BYTES} bytes; generate one with `openssl rand -hex 32`"
+    );
     let url = match (cli.server.server_url, &token) {
         (Some(url), _) => url,
         (None, None) => LOCAL.to_owned(),
@@ -136,5 +145,24 @@ mod tests {
         }
         let matches = command.clone().try_get_matches_from(["tm", "mcp"]).unwrap();
         assert!(secrets_on_command_line(&command, &matches).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_short_token_is_refused_without_showing_it() {
+        let cli = Cli::try_parse_from([
+            "tm",
+            "--token",
+            "short-token",
+            "--server-url",
+            "https://tm.test",
+            "mcp",
+        ])
+        .unwrap();
+        let err = run(cli).await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("the token must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("short-token"), "{err}");
     }
 }
