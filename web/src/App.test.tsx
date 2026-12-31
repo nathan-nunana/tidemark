@@ -163,6 +163,7 @@ describe('App', () => {
             ],
           },
         ],
+        truncated: true,
       }),
     );
     render(<App />);
@@ -174,6 +175,7 @@ describe('App', () => {
     expect(screen.getByText('GET /v1/alerts/7/causes')).toBeInTheDocument();
     expect(screen.getByText('94 points')).toBeInTheDocument();
     expect(screen.getByText('A config change')).toBeInTheDocument();
+    expect(screen.getByText(/Older calls from the last 24 hours/)).toBeInTheDocument();
   });
 
   it('tells people who are not admins that only admins see agent calls', async () => {
@@ -186,7 +188,7 @@ describe('App', () => {
   });
 
   it('says how to connect an agent when none has asked anything', async () => {
-    stubAgentCalls(Response.json({ calls: [] }));
+    stubAgentCalls(Response.json({ calls: [], truncated: false }));
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
     expect(await screen.findByText(/No agent has asked anything/)).toBeInTheDocument();

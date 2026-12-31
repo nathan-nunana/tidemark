@@ -77,6 +77,9 @@ async fn audit(
 #[derive(Debug, Serialize)]
 struct CallList {
     calls: Vec<Call>,
+    /// More reads were in the window than were looked through, so older
+    /// calls are missing.
+    truncated: bool,
 }
 
 /// One MCP tool call: the reads it made, oldest first, and what each got.
@@ -104,6 +107,10 @@ struct AgentReadView {
 /// Reads to look through for `limit` calls. A tool call makes at most a
 /// few reads, so this rarely cuts a call short.
 const READS_PER_CALL: u32 = 4;
+/// One call id groups at most this many reads, made within `CALL_SPAN` of
+/// its newest, so an agent can't fold its other reads into one entry.
+const MAX_CALL_READS: usize = 10;
+const CALL_SPAN: time::Duration = time::Duration::minutes(1);
 
 async fn agent_calls(
     State(state): State<AppState>,
@@ -128,19 +135,28 @@ async fn agent_calls(
             "limit must be between 1 and {MAX_CALLS}"
         )));
     }
-    let reads = state
-        .store
-        .agent_reads(since, until, limit * READS_PER_CALL)
-        .await?;
+    let cap = limit * READS_PER_CALL;
+    let mut reads = state.store.agent_reads(since, until, cap + 1).await?;
+    let truncated = reads.len() > cap as usize;
+    reads.truncate(cap as usize);
+    let (calls, full) = group(reads, limit as usize);
     Ok(Json(CallList {
-        calls: group(reads, limit as usize),
+        calls,
+        truncated: truncated || full,
     }))
 }
 
-/// Reads grouped by agent and tool call, newest call first. A read with
-/// no call is a call of its own.
-fn group(reads: Vec<(Read, AgentRead)>, limit: usize) -> Vec<Call> {
-    let mut calls: Vec<(Option<(String, String)>, Call)> = Vec::new();
+/// Reads grouped by agent and tool call, newest call first, and whether
+/// older calls were left out to keep to `limit`. A read with no call is a
+/// call of its own.
+fn group(reads: Vec<(Read, AgentRead)>, limit: usize) -> (Vec<Call>, bool) {
+    struct Entry {
+        key: Option<(String, String)>,
+        newest: OffsetDateTime,
+        call: Call,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut full = false;
     for (read, agent) in reads {
         let key = agent.call.map(|call| (read.reader.clone(), call));
         let view = AgentReadView {
@@ -152,30 +168,36 @@ fn group(reads: Vec<(Read, AgentRead)>, limit: usize) -> Vec<Call> {
                 .and_then(|answer| serde_json::from_str(&answer).ok()),
             answer_bytes: agent.answer_bytes,
         };
-        if let Some((_, call)) = calls
-            .iter_mut()
-            .find(|(seen, _)| key.is_some() && *seen == key)
-        {
-            // Reads arrive newest first, so each earlier one goes in front.
-            call.at = view.at;
-            call.reads.insert(0, view);
+        // Reads arrive newest first, so each earlier one goes in front of
+        // the latest entry with its call id, while that entry has room.
+        let open = entries.iter_mut().rev().find(|entry| {
+            key.is_some()
+                && entry.key == key
+                && entry.call.reads.len() < MAX_CALL_READS
+                && entry.newest - view.at <= CALL_SPAN
+        });
+        if let Some(entry) = open {
+            entry.call.at = view.at;
+            entry.call.reads.insert(0, view);
             continue;
         }
-        if calls.len() == limit {
+        if entries.len() == limit {
+            full = true;
             continue;
         }
         let name = read.reader;
-        calls.push((
+        entries.push(Entry {
             key,
-            Call {
+            newest: view.at,
+            call: Call {
                 at: view.at,
                 agent: name.strip_prefix("agent:").unwrap_or(&name).to_owned(),
                 tool: agent.tool,
                 reads: vec![view],
             },
-        ));
+        });
     }
-    calls.into_iter().map(|(_, call)| call).collect()
+    (entries.into_iter().map(|entry| entry.call).collect(), full)
 }
 
 #[cfg(test)]
@@ -403,6 +425,41 @@ agents:
         request
     }
 
+    #[test]
+    fn one_call_id_cant_swallow_an_agents_other_reads() {
+        use time::macros::datetime;
+
+        use crate::store::{AgentRead, Read};
+        let read = |seconds: i64, call: &str| {
+            (
+                Read {
+                    at: datetime!(2026-12-30 12:00 UTC) - time::Duration::seconds(seconds),
+                    reader: "agent:holmes".into(),
+                    path: format!("/v1/changes?n={seconds}"),
+                    status: 200,
+                },
+                AgentRead {
+                    tool: Some("list_changes".into()),
+                    call: Some(call.into()),
+                    answer: None,
+                    answer_bytes: 0,
+                },
+            )
+        };
+        // Newest first: 12 reads under one id in 12 seconds, then the same
+        // id again 5 minutes earlier.
+        let mut reads: Vec<_> = (0..12).map(|s| read(s, "same")).collect();
+        reads.push(read(300, "same"));
+        let (calls, full) = super::group(reads.clone(), 10);
+        let sizes: Vec<usize> = calls.iter().map(|call| call.reads.len()).collect();
+        assert_eq!(sizes, [10, 2, 1]);
+        assert!(!full);
+
+        let (calls, full) = super::group(reads, 2);
+        assert_eq!(calls.len(), 2);
+        assert!(full, "older calls were left out");
+    }
+
     #[tokio::test]
     async fn admins_see_each_tool_call_an_agent_made_with_its_answers() {
         let state = signed_in_state().await;
@@ -430,6 +487,7 @@ agents:
         let admin = session_cookie(&state, "root@example.com", &["platform"]).await;
         let (status, body) = send(state, get("/v1/agent-calls", Some(&admin))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["truncated"], false);
         let calls = body["calls"].as_array().unwrap();
         let shape: Vec<(Value, Vec<&str>)> = calls
             .iter()

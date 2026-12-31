@@ -402,7 +402,8 @@ impl Store {
 
     /// Deletes changes that happened before their source's cutoff, and
     /// returns how many. Gaps and agents follow the Kubernetes cutoff, and the
-    /// read audit log the default one.
+    /// read audit log the default one; agents' answers in it go at the
+    /// earliest source's cutoff.
     pub async fn delete_older_than(&self, cutoffs: &Cutoffs) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         let mut deleted = 0;
@@ -439,6 +440,17 @@ impl Store {
             .await?;
         sqlx::query("DELETE FROM read_audit WHERE at < ?")
             .bind(unix_millis(cutoffs.default))
+            .execute(&mut *tx)
+            .await?;
+        // An agent's answer can quote changes from any source, so it goes
+        // with the source kept for the shortest time.
+        let answers = cutoffs
+            .by_source
+            .iter()
+            .map(|(_, cutoff)| *cutoff)
+            .fold(cutoffs.default, OffsetDateTime::max);
+        sqlx::query("UPDATE read_audit SET answer = NULL WHERE answer IS NOT NULL AND at < ?")
+            .bind(unix_millis(answers))
             .execute(&mut *tx)
             .await?;
         let kubernetes = unix_millis(cutoffs.of(Source::Kubernetes));
@@ -2128,6 +2140,49 @@ pub(crate) mod tests {
                 ("web".to_owned(), "healthy".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn agents_answers_go_with_the_shortest_kept_source() {
+        let store = memory_store().await;
+        let read = |hour: u8| Read {
+            at: datetime!(2026-12-30 00:00 UTC) + time::Duration::hours(hour.into()),
+            reader: "agent:holmes".into(),
+            path: "/v1/changes".into(),
+            status: 200,
+        };
+        let answer = AgentRead {
+            tool: Some("list_changes".into()),
+            call: Some("c1".into()),
+            answer: Some("{\"changes\":[]}".into()),
+            answer_bytes: 14,
+        };
+        for hour in [1, 3] {
+            store.record_read(&read(hour), Some(&answer)).await.unwrap();
+        }
+
+        // GitLab is kept from 02:00, the audit log from 00:00.
+        let cutoffs = Cutoffs {
+            default: datetime!(2026-12-30 00:00 UTC),
+            by_source: vec![(Source::Gitlab, datetime!(2026-12-30 02:00 UTC))],
+        };
+        store.delete_older_than(&cutoffs).await.unwrap();
+
+        let reads = store
+            .agent_reads(
+                datetime!(2026-12-30 00:00 UTC),
+                datetime!(2026-12-31 00:00 UTC),
+                10,
+            )
+            .await
+            .unwrap();
+        let answers: Vec<Option<&str>> = reads.iter().map(|(_, a)| a.answer.as_deref()).collect();
+        assert_eq!(
+            answers,
+            [Some("{\"changes\":[]}"), None],
+            "the read stays, its answer goes"
+        );
+        assert!(reads.iter().all(|(_, a)| a.answer_bytes == 14));
     }
 
     #[tokio::test]

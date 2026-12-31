@@ -7,7 +7,7 @@ const readSchema = z.object({
   at: z.iso.datetime({ offset: true }),
   path: z.string(),
   status: z.number(),
-  /** The JSON the agent got back, or null when it was too large to keep. */
+  /** The JSON the agent got back, or null when it was too large to keep or has expired. */
   answer: z.unknown().nullable(),
   answer_bytes: z.number(),
 });
@@ -26,7 +26,7 @@ export type AgentCall = z.infer<typeof callSchema>;
 
 export type AgentCallsState =
   | { state: 'loading' }
-  | { state: 'loaded'; calls: AgentCall[] }
+  | { state: 'loaded'; calls: AgentCall[]; truncated: boolean }
   | { state: 'admins-only' }
   | { state: 'failed'; reason: string };
 
@@ -35,8 +35,10 @@ export async function fetchAgentCalls(signal?: AbortSignal): Promise<AgentCallsS
     const response = await fetch('/v1/agent-calls?since=24h', signal ? { signal } : {});
     if (response.status === 403) return { state: 'admins-only' };
     if (!response.ok) throw new HttpError(response.status);
-    const body = z.object({ calls: z.array(callSchema) }).parse(await response.json());
-    return { state: 'loaded', calls: body.calls };
+    const body = z
+      .object({ calls: z.array(callSchema), truncated: z.boolean() })
+      .parse(await response.json());
+    return { state: 'loaded', calls: body.calls, truncated: body.truncated };
   } catch (error) {
     if (error instanceof HttpError) return { state: 'failed', reason: error.message };
     if (error instanceof z.ZodError) {
@@ -135,7 +137,7 @@ export function describeAnswer(read: AgentRead): string {
     return `Refused with ${String(read.status)}${reason === undefined ? '' : `: ${reason}`}`;
   }
   if (read.answer === null) {
-    return `${kilobytes(read.answer_bytes)}, too large to keep`;
+    return `${kilobytes(read.answer_bytes)} answer, not kept`;
   }
   const causes = list(read.answer, 'causes');
   if (causes !== undefined) {

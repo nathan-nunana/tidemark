@@ -34,7 +34,7 @@ export function AgentScreen() {
           </span>
         </Message>
       ) : (
-        <CallList calls={calls.calls} />
+        <CallList calls={calls.calls} truncated={calls.truncated} />
       );
   }
 }
@@ -47,7 +47,7 @@ function Message({ children }: { children: ReactNode }) {
   );
 }
 
-function CallList({ calls }: { calls: AgentCall[] }) {
+function CallList({ calls, truncated }: { calls: AgentCall[]; truncated: boolean }) {
   const [open, setOpen] = useState<number | null>(null);
   return (
     <div className="max-w-[1080px] px-6 pt-6 pb-10">
@@ -67,6 +67,12 @@ function CallList({ calls }: { calls: AgentCall[] }) {
           />
         ))}
       </ul>
+      {truncated && (
+        <p className="text-t3 mt-3 mb-0">
+          Older calls from the last 24 hours aren&apos;t shown. The read audit log at{' '}
+          <code>/v1/audit</code> has every read.
+        </p>
+      )}
     </div>
   );
 }

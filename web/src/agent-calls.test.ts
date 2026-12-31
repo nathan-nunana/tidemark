@@ -93,7 +93,7 @@ describe('agent calls', () => {
       ),
     ).toBe('Refused with 403: only admins can read the audit log');
     expect(describeAnswer(read({ answer: null, answer_bytes: 300_000 }))).toBe(
-      '293 KB, too large to keep',
+      '293 KB answer, not kept',
     );
   });
 
