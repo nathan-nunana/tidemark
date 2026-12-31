@@ -301,10 +301,25 @@ fn cause_list(body: &Value) -> String {
 /// string, so text from watched systems can't move the cursor, clear lines
 /// or reorder what the terminal shows.
 fn inert(value: &mut Value) {
+    inert_with(value, &clean);
+}
+
+/// Runs `clean` over every string in `value`, keys included. Two keys that
+/// clean to the same text are both kept, the later one marked.
+pub fn inert_with(value: &mut Value, clean: &impl Fn(&str) -> String) {
     match value {
         Value::String(text) => *text = clean(text),
-        Value::Array(items) => items.iter_mut().for_each(inert),
-        Value::Object(fields) => fields.values_mut().for_each(inert),
+        Value::Array(items) => items.iter_mut().for_each(|item| inert_with(item, clean)),
+        Value::Object(fields) => {
+            for (key, mut item) in std::mem::take(fields) {
+                inert_with(&mut item, clean);
+                let mut key = clean(&key);
+                while fields.contains_key(&key) {
+                    key.push('\u{FFFD}');
+                }
+                fields.insert(key, item);
+            }
+        }
         _ => {}
     }
 }
@@ -315,14 +330,25 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
-/// Control characters, C0 and C1, and the bidirectional marks, embeddings,
-/// overrides and isolates, which can hide or reorder text around them.
+/// Control characters, C0 and C1, the bidirectional marks, embeddings,
+/// overrides and isolates, which reorder text, and the invisible format
+/// characters a reader can't see but a model reads: soft hyphens, zero-width
+/// spaces and joiners, line and paragraph separators, word joiners and
+/// invisible operators, byte-order marks, interlinear annotations and tags.
 pub fn hides(c: char) -> bool {
-    let bidi = matches!(
+    let invisible = matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
     );
-    c.is_control() || bidi
+    c.is_control() || invisible
 }
 
 fn str_of(value: &Value) -> &str {

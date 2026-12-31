@@ -10,7 +10,10 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{api::Api, cli::hides};
+use crate::{
+    api::Api,
+    cli::{hides, inert_with},
+};
 
 /// Changes a list returns unless asked for more.
 const DEFAULT_LIMIT: u32 = 50;
@@ -309,27 +312,19 @@ pub(crate) fn newest_first(mut changes: Vec<Value>) -> Vec<Value> {
 /// A result as JSON beside `NOTICE`, with characters that could hide or
 /// reorder text replaced. Line breaks and tabs stay: they hide nothing.
 fn pretty(value: &Value) -> String {
-    fn inert(value: &mut Value) {
-        match value {
-            Value::String(text) => {
-                *text = text
-                    .chars()
-                    .map(|c| {
-                        if hides(c) && c != '\n' && c != '\t' {
-                            '\u{FFFD}'
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-            }
-            Value::Array(items) => items.iter_mut().for_each(inert),
-            Value::Object(fields) => fields.values_mut().for_each(inert),
-            _ => {}
-        }
-    }
+    let clean = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if hides(c) && c != '\n' && c != '\t' {
+                    '\u{FFFD}'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
     let mut result = value.clone();
-    inert(&mut result);
+    inert_with(&mut result, &clean);
     serde_json::to_string_pretty(&json!({ "notice": NOTICE, "result": result })).unwrap_or_default()
 }
 
@@ -438,7 +433,13 @@ mod tests {
         let out = parse(&pretty(&json!({
             "summary": "scaled \u{202E}nimda\u{2066} \u{85}\u{1b}[2Jweb",
             "diff": ["a\nb\tc"],
+            "labels": {"te\u{202E}am": "pay\u{E0069}\u{E0067}ments", "te\u{200B}am": "x"},
         })));
+        assert_eq!(
+            out["labels"],
+            json!({"te\u{FFFD}am": "x", "te\u{FFFD}am\u{FFFD}": "pay\u{FFFD}\u{FFFD}ments"}),
+            "keys are cleaned too, and both survive, in key order"
+        );
         assert_eq!(
             out["summary"],
             "scaled \u{FFFD}nimda\u{FFFD} \u{FFFD}\u{FFFD}[2Jweb"
