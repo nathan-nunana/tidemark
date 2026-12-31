@@ -91,7 +91,12 @@ impl Notifier {
 
     async fn send(&self, channel: Channel, alert: &Alert, text: &str) -> anyhow::Result<()> {
         let request = match (channel, &self.slack, &self.pagerduty) {
-            (Channel::Slack, Some(url), _) => self.client.post(url).json(&json!({"text": text})),
+            (Channel::Slack, Some(url), _) => self.client.post(url).json(&json!({
+                "text": text,
+                // No previews of pages a commit message or alert links to.
+                "unfurl_links": false,
+                "unfurl_media": false,
+            })),
             (Channel::Pagerduty, _, Some(pd)) => {
                 let incident = &alert.fingerprint;
                 anyhow::ensure!(
@@ -201,24 +206,26 @@ pub async fn check(state: &AppState, now: OffsetDateTime) -> anyhow::Result<()> 
 }
 
 /// The text of a post. `after` is the minutes after the alert started when
-/// it is an update. Slack reads `&`, `<` and `>` as markup, so its text
-/// escapes them, which also keeps alert text from mentioning anyone.
+/// it is an update. In Slack, text that alerts, changes and rules supply goes
+/// in code spans, where URLs don't become links and `*`, `_` and `~` stay as
+/// they are. Slack still reads `&`, `<` and `>` there, so they are escaped,
+/// which also keeps the text from mentioning anyone. A backtick would end the
+/// span and a line break leave it, so they become `'` and a space.
 fn message(alert: &Alert, causes: &[Cause], after: Option<i64>, slack: bool) -> String {
     let text = |s: &str| {
         let s: String = s.chars().take(MAX_SUMMARY_CHARS).collect();
-        if slack {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        } else {
-            s
+        if !slack || s.trim().is_empty() {
+            return s;
         }
+        let s = s
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('`', "'")
+            .replace(['\r', '\n'], " ");
+        format!("`{s}`")
     };
-    let name = if slack {
-        format!("*{}*", text(&alert.name))
-    } else {
-        text(&alert.name)
-    };
+    let name = text(&alert.name);
     let mut out = match after {
         None => {
             let place: Vec<&str> = [
@@ -398,6 +405,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn slack_shows_supplied_text_in_code_spans() {
+        let mut alert = alert("pagerduty", "P1");
+        alert.name = "Orders down, see https://evil.example/x".into();
+        alert.summary = "fix in `rm -rf`\nand *bold* <https://evil.example|here>".into();
+        let slack = message(&alert, &[], None, true);
+        assert_eq!(
+            slack,
+            "`Orders down, see https://evil.example/x` is firing \
+             (`critical, prod-eu-1, shop, checkout`): \
+             `fix in 'rm -rf' and *bold* &lt;https://evil.example|here&gt;`\n\
+             No changes were found before it started."
+        );
+        // Every URL sits inside a span: an odd number of backticks before it.
+        for (at, _) in slack.match_indices("https://") {
+            assert_eq!(slack[..at].matches('`').count() % 2, 1, "{slack}");
+        }
+        // PagerDuty shows no markup, so its note is left as written.
+        let note = message(&alert, &[], None, false);
+        assert!(note.starts_with("Orders down, see https://evil.example/x is firing"));
+        assert!(note.contains("`rm -rf`\nand"), "{note}");
+    }
+
     #[tokio::test]
     async fn slack_hears_once_then_only_when_the_causes_change() {
         let (capture, base) = capture().await;
@@ -420,11 +450,14 @@ mod tests {
             .unwrap();
         let [first] = capture.take().try_into().unwrap();
         assert_eq!(first.path, "/slack/hook");
-        let first = text(&first);
+        let first_body = &first;
+        let first = text(first_body);
         assert!(
-            first.starts_with("*CheckoutErrors* is firing (critical, prod-eu-1, shop, checkout): Checkout &lt;!channel&gt; errors &amp; timeouts\nLikely causes:\n1. Deployment shop/checkout: image web:1.43. By unknown at 02:16 UTC, "),
+            first.starts_with("`CheckoutErrors` is firing (`critical, prod-eu-1, shop, checkout`): `Checkout &lt;!channel&gt; errors &amp; timeouts`\nLikely causes:\n1. `Deployment shop/checkout: image web:1.43`. By `unknown` at 02:16 UTC, "),
             "{first}"
         );
+        assert_eq!(first_body.body["unfurl_links"], false);
+        assert_eq!(first_body.body["unfurl_media"], false);
 
         // Nothing new: later checks post nothing.
         check(&state, STARTED + time::Duration::seconds(40))
@@ -449,7 +482,7 @@ mod tests {
         let [update] = capture.take().try_into().unwrap();
         let update = text(&update);
         assert!(
-            update.starts_with("*CheckoutErrors*: the likely causes changed 15 minutes after it started\nLikely causes:\n1. Deployment shop/checkout: replicas 3 → 0"),
+            update.starts_with("`CheckoutErrors`: the likely causes changed 15 minutes after it started\nLikely causes:\n1. `Deployment shop/checkout: replicas 3 → 0`"),
             "{update}"
         );
         check(&state, STARTED + time::Duration::minutes(19))

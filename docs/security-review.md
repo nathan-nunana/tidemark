@@ -357,6 +357,8 @@ Fix: Send `unfurl_links: false` and `unfurl_media: false`, and put summaries in 
 
 Verify: A test that URLs in the message are inside backticks.
 
+Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_links: false` and `unfurl_media: false`, and every piece of text that an alert, a change or a rule supplies goes in its own code span, with `&`, `<` and `>` still escaped. A backtick in the text becomes `'` and a line break a space, since either would let the rest out of the span. `slack_shows_supplied_text_in_code_spans` checks that every URL sits inside a span and that a `<url|label>` link stays escaped text. PagerDuty notes are plain text and unchanged.
+
 ## 7. Hardening suggestions
 
 - Write `Debug` by hand for `AppState` and `OidcSettings`, which derive it over raw tokens and the client secret.
@@ -409,7 +411,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L8 unpinned actions | Fixed | Maintainers | Done |
 | L9 PagerDuty replays | Fixed | Maintainers | Done |
 | L10 NUL in ARN | Fixed | Maintainers | Done |
-| L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L11 Slack links | Fixed | Maintainers | Done |
+| Hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 

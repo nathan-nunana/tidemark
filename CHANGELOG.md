@@ -35,6 +35,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`, plus HSTS when the public URL is HTTPS.
 - A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
 - A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
+- Slack showed a URL in a commit message or alert as a link, with a preview. Posts now turn previews off and put text from alerts and changes in code spans.
 - On Postgres, a change whose AWS ARN held a NUL character got its whole batch refused. The NUL is now replaced, as in every other field.
 - One crafted Helm release Secret could take the agent past its 256 MiB memory limit and keep it restarting: 32 MiB of small values took 560 MiB as a tree. Values are now counted while reading, before a tree is built, and the same release peaks at 50 MiB. The first list of release Secrets fetches 16 a page instead of 500.
 - A captured PagerDuty webhook could be sent again at any time. Events that occurred more than 49 hours ago, past PagerDuty's retries, are now accepted and ignored.
