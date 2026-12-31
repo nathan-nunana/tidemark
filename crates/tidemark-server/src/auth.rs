@@ -115,6 +115,9 @@ pub struct Oidc {
     pub teams: Teams,
     /// HTTPS public URLs get a `Secure` cookie with the `__Host-` prefix.
     secure: bool,
+    /// The public URL's origin, such as `https://tidemark.example.com`, which
+    /// a browser's own form posts carry in `Origin`.
+    origin: String,
 }
 
 /// Who a read runs as.
@@ -187,6 +190,7 @@ impl Oidc {
             scopes: settings.scopes,
             teams: settings.teams,
             secure: settings.public_url.scheme() == "https",
+            origin: settings.public_url.origin().ascii_serialization(),
         })
     }
 
@@ -199,6 +203,19 @@ impl Oidc {
             "__Host-tidemark_login"
         } else {
             "tidemark_login"
+        }
+    }
+
+    /// Whether a browser sent this POST from Tidemark's own pages: its
+    /// `Origin` is the public URL's, or without one, `Sec-Fetch-Site` says
+    /// same-origin. A client that sends neither isn't a browser, and can't
+    /// carry a user's cookie from another site.
+    fn posted_from_here(&self, headers: &HeaderMap) -> bool {
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        match (header("origin"), header("sec-fetch-site")) {
+            (Some(origin), _) => origin == self.origin,
+            (None, Some(site)) => site == "same-origin",
+            (None, None) => true,
         }
     }
 
@@ -450,6 +467,12 @@ fn person_name(verified_email: Option<&str>, username: Option<&str>, subject: &s
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let oidc = oidc(&state)?;
+    if !oidc.posted_from_here(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "sign out from Tidemark's own page",
+        ));
+    }
     if let Some(token) = cookie(&headers, oidc.session_cookie()) {
         state.store.delete_session(&token_hash(token)).await?;
     }
@@ -795,6 +818,55 @@ pub(crate) mod tests {
             person_name(None, Some("agent:holmes"), "s1"),
             "user:agent:holmes"
         );
+    }
+
+    #[tokio::test]
+    async fn only_tidemarks_own_page_can_sign_a_user_out() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.oidc = Some(Arc::new(offline(
+            Teams::default(),
+            "https://tm.example.com/",
+        )));
+        let session = session_cookie(&state, "ana@example.com", &[]).await;
+        let headers = |extra: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+            for &(name, value) in extra {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        let signed_in = |headers| {
+            let state = state.clone();
+            async move { signed_in(&state, &headers).await.unwrap().is_some() }
+        };
+        for foreign in [
+            &[("origin", "https://evil.example.com")][..],
+            &[("origin", "https://tm.example.com.evil.test")],
+            &[("origin", "null")],
+            &[("sec-fetch-site", "same-site")],
+        ] {
+            let refused = logout(State(state.clone()), headers(foreign))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.into_response().status(),
+                StatusCode::FORBIDDEN,
+                "{foreign:?}"
+            );
+            assert!(
+                signed_in(headers(&[])).await,
+                "{foreign:?} kept the session"
+            );
+        }
+        let response = logout(
+            State(state.clone()),
+            headers(&[("origin", "https://tm.example.com")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!signed_in(headers(&[])).await, "signed out");
     }
 
     #[test]

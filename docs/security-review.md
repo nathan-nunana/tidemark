@@ -90,7 +90,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | A read that can't be recorded answers 503 | Fixed: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read; the server instructions and every result say the text is data, never instructions; characters that hide text are replaced | Reduced: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
-| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, escaping | Low: L1, L3 to L5 (L2 fixed) |
+| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, logout Origin check, escaping | Low: L4, L5 (L1 to L3 fixed) |
 | T12 | TB7 object authors | S, T | Argo's `initiatedBy` names someone else, Warning Events mark a workload failing | None beyond Kubernetes RBAC | Low: L6 |
 | T13 | TB7 Helm Secrets | E, D | `helm.namespaces` includes kube-system, or release Secrets exhaust memory | Name and namespace checks, 32 MiB per release, node and path caps | Low: L7 |
 | T14 | CI | T | A moved action tag in the job that pushes images | Job-level permissions | Low: L8 |
@@ -261,6 +261,8 @@ Fix: Refuse a POST whose `Origin` isn't the public URL.
 
 Verify: A logout with a foreign `Origin` expects 403 and the session stays valid.
 
+Status: fixed on the `fix/audit-reader-names` branch. `POST /auth/logout` answers 403 unless its `Origin` is the public URL's origin, or, when a browser sends no `Origin`, its `Sec-Fetch-Site` is `same-origin` (`auth.rs` `Oidc::posted_from_here`). A request with neither isn't from a browser, so it can't ride a user's cookie and is let through. The test `only_tidemarks_own_page_can_sign_a_user_out` covers a foreign origin, a lookalike, `null` and a same-site fetch, each keeping the session, then signs out from the public URL's origin.
+
 ### [LOW] L4: The callback page shows text from the query string
 
 Location: `crates/tidemark-server/src/auth.rs:278`.
@@ -383,7 +385,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M7 untrusted text to models | Fixed in `tm mcp`; a model can still be steered by what it reads | Agent owners | Limit agents' other tools |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 audit names | Fixed | Maintainers | Done |
-| L3 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L3 logout origin | Fixed | Maintainers | Done |
+| L4 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 
