@@ -115,19 +115,22 @@ print(",".join(rows[0].get("extra_permissions", ["unchecked"])) if rows else "no
 [[ -z $(extra) ]] || fail "the chart's agent reports permissions beyond reading: $(extra)"
 echo "PASS: the agent reports no permissions beyond reading, Helm's Secrets in shop included"
 
-# A Role that lets the agent read Secrets in one namespace only.
+# A Role that lets the agent read Secrets and change Deployments in one
+# namespace only.
 kubectl create namespace ledger
 kubectl -n ledger create role secret-reader --verb=get --resource=secrets
+kubectl -n ledger create role deployer --verb=patch --resource=deployments.apps
 kubectl -n ledger create rolebinding tidemark-agent-secrets --role=secret-reader --serviceaccount="$ns:tidemark-agent"
+kubectl -n ledger create rolebinding tidemark-agent-deploy --role=deployer --serviceaccount="$ns:tidemark-agent"
 kubectl -n "$ns" rollout restart deployment/tidemark-agent
 kubectl -n "$ns" rollout status deployment/tidemark-agent --timeout=2m || fail "the agent did not restart"
 for _ in $(seq 30); do
-  [[ $(extra) == "read secrets in ledger" ]] && break
+  [[ $(extra) == "write deployments in ledger,read secrets in ledger" ]] && break
   sleep 1
 done
-[[ $(extra) == "read secrets in ledger" ]] ||
-  fail "the Sources list doesn't show Secret access in one namespace: $(extra)"
-echo "PASS: the Sources list shows Secret access a Role grants in one namespace"
+[[ $(extra) == "write deployments in ledger,read secrets in ledger" ]] ||
+  fail "the Sources list doesn't show what a Role grants in one namespace: $(extra)"
+echo "PASS: the Sources list shows the writes and Secret access a Role grants in one namespace"
 
 # Grant more than the agent needs: after a restart it must say so.
 kubectl create clusterrolebinding tidemark-agent-edit --clusterrole=edit --serviceaccount="$ns:tidemark-agent"

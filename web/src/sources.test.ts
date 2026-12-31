@@ -59,6 +59,33 @@ describe('sources', () => {
     );
   });
 
+  it('keeps namespaces, counts and incomplete checks in what it names', () => {
+    expect(
+      describeExtraPermissions(
+        row({
+          extra_permissions: [
+            'patch nodes',
+            'read secrets in ledger',
+            'write deployments in shop',
+            'and 3 more',
+          ],
+        }),
+      ),
+    ).toBe(
+      'Agent can also patch nodes; read secrets in ledger, write deployments in shop, and 3 more. It only needs to read; remove these from its service account.',
+    );
+    expect(
+      describeExtraPermissions(
+        row({ extra_permissions: ['read secrets in ledger', 'could not check every namespace'] }),
+      ),
+    ).toBe(
+      "Agent can also read secrets in ledger. It only needs to read; remove these from its service account. Agent couldn't check its access in every namespace; see its log.",
+    );
+    expect(
+      describeExtraPermissions(row({ extra_permissions: ['could not check every namespace'] })),
+    ).toBe("Agent couldn't check its access in every namespace; see its log.");
+  });
+
   it('adds the date to times before today', () => {
     const now = new Date(2026, 11, 30, 12, 0);
     expect(formatWhen(new Date(2026, 11, 30, 9, 5).toISOString(), now)).toBe('09:05');

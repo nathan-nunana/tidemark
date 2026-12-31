@@ -82,6 +82,15 @@ async fn list(
     let mut sources = rows(&activity, &agents, configured, OffsetDateTime::now_utc());
     for row in &mut sources {
         row.retention_days = state.retention.days(row.source);
+        if let (Some(cluster), Some(extra)) = (&row.name, &mut row.extra_permissions) {
+            // Such as `read secrets in ledger`: a namespace outside the
+            // reader's teams isn't named to them.
+            extra.retain(|entry| {
+                entry
+                    .rsplit_once(" in ")
+                    .is_none_or(|(_, namespace)| scope.sees_namespace(cluster, namespace))
+            });
+        }
     }
     Ok(Json(SourceList { sources }))
 }
@@ -473,7 +482,13 @@ mod tests {
         )
         .unwrap();
         state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
-        let extra = json!(["patch deployments.apps", "get secrets"]);
+        let extra = json!([
+            "patch deployments.apps",
+            "get secrets",
+            "read secrets in payments",
+            "write deployments in ledger",
+            "could not check every namespace"
+        ]);
         for (cluster, audit) in [("prod", json!(["webhook"])), ("staging", json!([]))] {
             let beat = Request::post("/v1/heartbeat")
                 .header(header::AUTHORIZATION, "Bearer dev")
@@ -499,7 +514,16 @@ mod tests {
         assert_eq!(sources[0]["names_who"], true);
         assert_eq!(sources[0]["how"], "Audit log webhook");
         assert_eq!(sources[0]["offline"], false);
-        assert_eq!(sources[0]["extra_permissions"], extra);
+        assert_eq!(
+            sources[0]["extra_permissions"],
+            json!([
+                "patch deployments.apps",
+                "get secrets",
+                "read secrets in payments",
+                "could not check every namespace"
+            ]),
+            "ledger is outside the team"
+        );
         assert_eq!(sources[0]["retention_days"], 90);
     }
 }
