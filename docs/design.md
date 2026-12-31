@@ -261,7 +261,7 @@ All four interfaces sit on the same REST API, so nothing is UI-only.
 
 ## Product design
 
-The web UI stays quiet until something is wrong: surfaces and icons are grey, and red or amber marks only what is failing or affected. The clickable mock replays a made-up 30-minute checkout outage.
+The web UI stays quiet until something is wrong: surfaces and icons are grey, and red or amber marks only what is failing or affected. It is drawn like a desktop app: a sidebar grouped into Now, History and Setup, a slim bar naming the screen, and Replay's map as resource cards on a dotted canvas. Each card has an icon for its kind, its name, and its state in words, with a cross or bang badge when it is failing or affected. The cards inside the cluster sit in a dashed box. The map fits the panel, and buttons zoom in, out and back to fit. The time slider is docked under the map. Play runs a minute of the incident each second at 1×, or 2× or 5×. It pauses at each change, alert and health change unless that is turned off, and buttons step to the previous or next one. The clickable mock replays a made-up 30-minute checkout outage.
 
 | Screen | What it answers |
 | --- | --- |
@@ -275,15 +275,16 @@ The web UI stays quiet until something is wrong: surfaces and icons are grey, an
 - **One accent:** teal marks the selected item, links and the main action. Each screen has at most one solid teal button in view.
 - **Status in words:** every red or amber mark comes with text such as “Unreachable”, so color is never the only signal.
 - **Mac-sized text:** system font at 13 px for body text, 11 px for secondary text, and 15 and 17 px for titles.
-- **Dark and light:** both themes ship, and controls grow to 44 px on phones.
+- **Dark and light:** both themes ship and follow the system setting, and controls grow to 44 px on phones.
 
 | Color | Dark theme | Light theme |
 | --- | --- | --- |
-| Accent | #4FD6DF | #0A6B77 |
-| Page | #111113 | #F0F0F4 |
-| Panel | #19191C | #FFFFFF |
-| Failing | #FF8A80 | #B8251B |
-| Affected | #FFC061 | #8A4B00 |
+| Accent | #2DD4BF | #0F766E |
+| Page | #131518 | #FFFFFF |
+| Sidebar | #1A1D21 | #F1F3F5 |
+| Card | #22262B | #FFFFFF |
+| Failing | #F87171 | #B91C1C |
+| Affected | #FBBF24 | #92400E |
 
 ### Logo
 

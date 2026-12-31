@@ -376,6 +376,17 @@ describe('Replay screen', () => {
     expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
   });
 
+  it('steps back to the event before the alert', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole<HTMLInputElement>('slider', {
+      name: 'Time in the incident',
+    });
+    const before = Number(slider.value);
+    fireEvent.click(screen.getByRole('button', { name: 'Previous event' }));
+    expect(Number(slider.value)).toBeLessThan(before);
+  });
+
   it('shows failing services and the alert when the slider moves into the outage', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);

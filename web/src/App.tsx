@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { AgentScreen } from './AgentScreen.tsx';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
@@ -8,11 +8,19 @@ import { useServerHealth, type ServerHealth } from './server-health.ts';
 import { SourcesScreen } from './SourcesScreen.tsx';
 
 const screens = [
-  { id: 'replay', label: 'Replay' },
-  { id: 'changes', label: 'Changes' },
-  { id: 'agent', label: 'Ask an agent' },
-  { id: 'sources', label: 'Sources' },
+  { id: 'replay', label: 'Replay', section: 'Now' },
+  { id: 'changes', label: 'Changes', section: 'History' },
+  { id: 'agent', label: 'Ask an agent', section: 'History' },
+  { id: 'sources', label: 'Sources', section: 'Setup' },
 ] as const;
+
+/** Sidebar icons, drawn on a 20 px grid. */
+const ICONS: Record<ScreenId, string> = {
+  replay: 'M3 4.5h5v4H3zM12 4.5h5v4h-5zM7.5 12.5h5v4h-5zM5.5 8.5v2h9v-2M10 10.5v2',
+  changes: 'M4 5h12M4 10h12M4 15h8',
+  agent: 'M4 4h12v9H9l-4 3v-3H4z',
+  sources: 'M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v2',
+};
 
 type ScreenId = (typeof screens)[number]['id'];
 
@@ -44,15 +52,47 @@ export function App() {
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
   return (
-    <div className="grid h-dvh grid-cols-1 grid-rows-[52px_minmax(0,1fr)_auto] gap-x-2.5 px-2.5 md:grid-cols-[190px_minmax(0,1fr)] md:grid-rows-[60px_minmax(0,1fr)] md:pb-2.5">
-      <div className="flex items-center gap-2.5 px-2 max-md:hidden">
-        <Logo size={28} />
-        <span className="text-title font-semibold">Tidemark</span>
-      </div>
-      <header className="flex min-w-0 items-center justify-between gap-3">
-        <h1 className="text-heading m-0 flex items-center gap-2 font-semibold">
+    <div className="grid h-dvh grid-cols-1 grid-rows-[52px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[52px_minmax(0,1fr)]">
+      <aside className="bg-side border-line flex min-h-0 flex-col gap-3 px-2.5 py-3 max-md:row-start-3 max-md:border-t max-md:p-1 md:row-span-2 md:border-r">
+        <div className="flex items-center gap-2.5 px-2 max-md:hidden">
+          <Logo size={24} />
+          <span className="text-title font-semibold">Tidemark</span>
+        </div>
+        <nav aria-label="Screens" className="flex flex-col gap-px max-md:flex-row">
+          {screens.map((s, i) => (
+            <Fragment key={s.id}>
+              {s.section !== screens[i - 1]?.section && (
+                <p className="text-t3 m-0 px-2.5 pt-3 pb-1 text-[11px] font-semibold max-md:hidden">
+                  {s.section}
+                </p>
+              )}
+              <button
+                type="button"
+                aria-current={s.id === screen ? 'page' : undefined}
+                onClick={() => {
+                  open(s.id);
+                }}
+                className="hover:bg-hover aria-[current=page]:bg-tint group flex min-h-8 items-center gap-2.5 rounded-lg px-2.5 text-left max-md:min-h-11 max-md:flex-1 max-md:justify-center max-md:px-1"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  className="stroke-t3 group-aria-[current=page]:stroke-accent size-[17px] shrink-0 fill-none stroke-[1.5] max-md:hidden"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d={ICONS[s.id]} />
+                </svg>
+                {s.label}
+              </button>
+            </Fragment>
+          ))}
+        </nav>
+      </aside>
+      <header className="border-line flex min-w-0 items-center justify-between gap-3 border-b px-4">
+        <h1 className="text-title m-0 flex items-center gap-2 font-semibold">
           <span className="md:hidden">
-            <Logo size={24} />
+            <Logo size={22} />
           </span>
           {current.label}
         </h1>
@@ -62,27 +102,8 @@ export function App() {
         </div>
       </header>
 
-      <nav
-        aria-label="Screens"
-        className="flex flex-col gap-1 max-md:row-start-3 max-md:flex-row max-md:py-1.5"
-      >
-        {screens.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            aria-current={s.id === screen ? 'page' : undefined}
-            onClick={() => {
-              open(s.id);
-            }}
-            className="hover:bg-hover aria-[current=page]:bg-tint aria-[current=page]:text-accent min-h-9 rounded-lg px-3 text-left max-md:min-h-11 max-md:flex-1 max-md:px-1 max-md:text-center"
-          >
-            {s.label}
-          </button>
-        ))}
-      </nav>
-
       {me && !me.admin && me.teams.length === 0 ? (
-        <main className="bg-panel text-t3 flex min-h-0 items-center justify-center rounded-2xl p-6 max-md:row-start-2">
+        <main className="text-t3 flex min-h-0 items-center justify-center p-6 max-md:row-start-2">
           <p role="status" className="max-w-md text-center">
             No team gives you access yet. Ask an admin to add one of your groups to the teams file.
           </p>
@@ -92,7 +113,7 @@ export function App() {
           <ReplayScreen key={replayStart.key} start={replayStart.start} />
         </main>
       ) : (
-        <main className="bg-panel min-h-0 overflow-auto rounded-2xl max-md:row-start-2">
+        <main className="min-h-0 overflow-auto max-md:row-start-2">
           {screen === 'changes' ? (
             <ChangesScreen
               onReplay={(start) => {

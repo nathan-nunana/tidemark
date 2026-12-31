@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useState } from 'react';
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   type Change,
   type Gap,
@@ -35,7 +35,7 @@ export interface ReplayStart {
   node?: string;
 }
 
-/** Incident time per playback tick: 30 minutes play in 30 seconds. */
+/** Incident time per playback tick at 1×: a minute plays in a second. */
 const TICK_MS = 100;
 const STEP_MS = 6000;
 /** A node shows a change in teal for this long after it lands. */
@@ -43,15 +43,15 @@ const RECENT_MS = 3 * 60 * 1000;
 
 /** Map geometry in pixels: cards in columns, read left to right. Cards
  * widen or narrow with the panel, between these widths. */
-const CARD_MIN = 136;
-const CARD_MAX = 200;
-const CARD_H = 68;
+const CARD_MIN = 150;
+const CARD_MAX = 210;
+const CARD_H = 60;
 /** The gap between columns, where links turn. */
 const GAP = 64;
 const ROW_H = CARD_H + 24;
 const PAD = 24;
 /** Room above the first row for the column headings. */
-const TOP = 52;
+const TOP = 60;
 
 const n = (v: number) => String(Math.round(v));
 
@@ -169,11 +169,7 @@ export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
 const capitalise = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 function Message({ children }: { children: ReactNode }) {
-  return (
-    <div className="bg-panel text-t3 flex h-full items-center justify-center rounded-2xl p-6">
-      {children}
-    </div>
-  );
+  return <div className="text-t3 flex h-full items-center justify-center p-6">{children}</div>;
 }
 
 function Replayer({
@@ -227,16 +223,41 @@ function Replayer({
   /** The change the panel shows, when one was picked rather than the latest. */
   const [focus, setFocus] = useState(start?.change?.id);
   const running = playing && t < end;
+  const [speed, setSpeed] = useState(2);
+  /** Playback stops at each change, alert and health change, so none flies past. */
+  const [stopAtEvents, setStopAtEvents] = useState(true);
+  const marks = useMemo(
+    () =>
+      [
+        ...new Set([
+          ...groupChangeSets(changes).map((set) => ms(set.startedAt)),
+          ...replay.alerts.map((a) => ms(a.fired_at)),
+          ...replay.health.map((h) => ms(h.from)),
+        ]),
+      ]
+        .filter((at) => at >= begin && at <= end)
+        .sort((a, b) => a - b),
+    [changes, replay, begin, end],
+  );
+  const now = useRef(t);
+  useEffect(() => {
+    now.current = t;
+  }, [t]);
 
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => {
-      setT((now) => Math.min(end, now + STEP_MS));
+      const from = now.current;
+      const next = Math.min(end, from + STEP_MS * speed);
+      const hit = stopAtEvents ? marks.find((at) => at > from && at <= next) : undefined;
+      now.current = hit ?? next;
+      setT(hit ?? next);
+      if (hit !== undefined) setPlaying(false);
     }, TICK_MS);
     return () => {
       clearInterval(timer);
     };
-  }, [running, end]);
+  }, [running, end, speed, stopAtEvents, marks]);
 
   const firing = alertAt(replay, t);
   const incident = incidentAt(replay, t);
@@ -271,9 +292,13 @@ function Replayer({
   };
 
   const node = replay.services.find((s) => s.id === selected);
+  const stepTo = (dir: 1 | -1) => {
+    const at = dir > 0 ? marks.find((m) => m > t) : marks.findLast((m) => m < t);
+    if (at !== undefined) jump(at);
+  };
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2.5 max-md:h-auto">
+    <div className="flex h-full min-h-0 flex-col max-md:h-auto">
       <Banner
         replay={replay}
         t={t}
@@ -286,7 +311,7 @@ function Replayer({
           node: selected,
         }).toString()}`}
       />
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_360px] gap-2.5 max-md:flex-none max-md:grid-cols-1 xl:grid-cols-[minmax(0,1fr)_400px]">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_340px] max-md:flex-none max-md:grid-cols-1 xl:grid-cols-[minmax(0,1fr)_380px]">
         <ServiceMap
           replay={replay}
           changes={changes}
@@ -297,13 +322,7 @@ function Replayer({
             pick(id);
           }}
         />
-        <div
-          className={`flex min-h-0 min-w-0 flex-col gap-2.5 md:grid ${
-            incident
-              ? 'md:grid-rows-[auto_minmax(0,auto)_minmax(6rem,1fr)]'
-              : 'md:grid-rows-[minmax(0,1fr)]'
-          }`}
-        >
+        <div className="bg-side border-line flex min-h-0 min-w-0 flex-col gap-3 overflow-auto border-l p-3 max-md:border-t max-md:border-l-0">
           {incident && (
             <LikelyCauses
               replay={replay}
@@ -336,6 +355,11 @@ function Replayer({
         focus={focus}
         running={running}
         fromStart={untouched && !running}
+        speed={speed}
+        stopAtEvents={stopAtEvents}
+        onSpeed={setSpeed}
+        onStopAtEvents={setStopAtEvents}
+        onStep={stepTo}
         onPlay={() => {
           if (running) {
             setPlaying(false);
@@ -427,7 +451,7 @@ function Banner({
   }
 
   return (
-    <div className="bg-panel flex min-h-[54px] items-center gap-x-4 gap-y-2 rounded-2xl px-5 py-2.5 max-md:flex-col max-md:items-start max-md:px-4">
+    <div className="border-line flex min-h-[54px] items-center gap-x-4 gap-y-2 border-b px-4 py-2.5 max-md:flex-col max-md:items-start">
       <div className="min-w-0 flex-1">
         <h2 aria-live="polite" className="text-title m-0 leading-tight font-semibold">
           {title}
@@ -448,7 +472,7 @@ function Banner({
             },
           );
         }}
-        className="bg-surface hover:bg-hover text-secondary min-h-9 shrink-0 rounded-full px-3.5 font-semibold max-md:min-h-11"
+        className="bg-tile hover:bg-hover text-secondary min-h-8 shrink-0 rounded-lg px-3 font-semibold max-md:min-h-11"
       >
         <span aria-live="polite">
           {copied === link ? 'Link copied' : 'Copy link to this moment'}
@@ -465,10 +489,49 @@ const statusWord: Record<HealthStatus, string> = {
 };
 
 const cardBorder: Record<HealthStatus, string> = {
-  healthy: 'border-transparent hover:border-edge',
-  affected: 'border-affected',
-  failing: 'border-failing',
+  healthy: 'border-card-line hover:border-edge',
+  affected: 'border-affected border-[1.5px]',
+  failing: 'border-failing border-[1.5px]',
 };
+
+const tileTone: Record<HealthStatus, string> = {
+  healthy: 'bg-tile stroke-t1',
+  affected: 'bg-affected-bg stroke-affected',
+  failing: 'bg-failing-bg stroke-failing',
+};
+
+/** An icon for a card, from what its kind names, on a 16 px grid. */
+const KIND_ICONS: [RegExp, string][] = [
+  [/security group|firewall/i, 'M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z'],
+  [
+    /rds|database|\bdb\b/i,
+    'M3 4c0-2.7 10-2.7 10 0v8c0 2.7-10 2.7-10 0zM3 4c0 2.7 10 2.7 10 0M3 8c0 2.7 10 2.7 10 0',
+  ],
+  [/s3|bucket/i, 'M2.5 4h11l-1.5 9h-8zM2.5 4c0-1.3 11-1.3 11 0'],
+  [/iam|role/i, 'M8 3a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5M3 14c0-3 2.2-4.5 5-4.5s5 1.5 5 4.5'],
+  [/cronjob|job/i, 'M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M8 5v3l2 1.5'],
+  [/git(hub|lab)/i, 'M5 3v10M5 13a2 2 0 1 0 0 .1M11 5a2 2 0 1 0 0-.1M11 7c0 3-6 2-6 5'],
+  [/argo|flux/i, 'M3 8a5 5 0 0 1 9-3l1-2v4H9M13 8a5 5 0 0 1-9 3l-1 2V9h4'],
+  [/helm/i, 'M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4M8 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6'],
+  [/terraform/i, 'M2 4l4 2.3v4.6L2 8.6zM7 6.3l4-2.3v4.6l-4 2.3zM7 11.6l4-2.3v4.6l-4 2.3z'],
+  [/alert/i, 'M8 2.5a4 4 0 0 0-4 4v2.5L3 11h10l-1-2V6.5a4 4 0 0 0-4-4zM6.5 13a1.5 1.5 0 0 0 3 0'],
+  [
+    /services file/i,
+    'M6.5 9.5l3-3M5 8l-1.5 1.5a2.1 2.1 0 0 0 3 3L8 11M8 5l1.5-1.5a2.1 2.1 0 0 1 3 3L11 8',
+  ],
+  [/aws/i, 'M4.5 12.5a3 3 0 0 1 0-6a4 4 0 0 1 7.6-1A3.5 3.5 0 0 1 11.5 12.5z'],
+];
+const WORKLOAD_ICON = 'M8 2l5.5 3v6L8 14l-5.5-3V5zM2.5 5L8 8l5.5-3M8 8v6';
+const kindIcon = (kind: string) =>
+  KIND_ICONS.find(([test]) => test.test(kind))?.[1] ?? WORKLOAD_ICON;
+
+/** The badge on an unhealthy card: a cross for failing, a bang for affected. */
+const BADGE: Record<Exclude<HealthStatus, 'healthy'>, string> = {
+  failing: 'M5.4 5.4l5.2 5.2M10.6 5.4l-5.2 5.2',
+  affected: 'M8 4.6v3.8M8 11v.4',
+};
+
+const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5];
 
 function ServiceMap({
   replay,
@@ -489,6 +552,8 @@ function ServiceMap({
   // Marker ids go in url(#…), where useId's punctuation doesn't parse.
   const markers = `map${useId().replace(/[^\w-]/g, '')}`;
   const [measure, available] = useWidth();
+  /** 1 fits the map to the panel; the buttons step above and below it. */
+  const [zoom, setZoom] = useState(1);
   const byId = new Map(replay.services.map((s) => [s.id, s]));
   const status = (s: MapService) => statusAt(replay, s, t);
   const recent = (s: MapService) =>
@@ -500,12 +565,12 @@ function ServiceMap({
       .sort((a, b) => ms(b.occurred_at) - ms(a.occurred_at))[0];
   // Without anything outside the cluster, its column isn't drawn.
   const first = replay.services.some((s) => s.column === 0) ? 0 : 1;
-  const columns = Math.max(first, ...replay.services.map((s) => s.column)) - first + 1;
+  const last = Math.max(first, ...replay.services.map((s) => s.column));
+  const columns = last - first + 1;
   const rows = Math.max(1, ...replay.services.map((s) => s.row + 1));
   const fit = (available - PAD * 2 - (columns - 1) * GAP) / columns;
   const cardW = Math.round(Math.min(CARD_MAX, Math.max(CARD_MIN, available ? fit : CARD_MAX)));
   const columnW = cardW + GAP;
-  const narrow = cardW < 176;
   const geometry: Geometry = {
     cardW,
     x: (s) => PAD + (s.column - first) * columnW,
@@ -517,6 +582,9 @@ function ServiceMap({
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
     alerted === undefined ? new Set<string>() : chainBetween(replay.links, selected, alerted);
+  // The cluster is a dashed box round the columns inside it.
+  const clusterX = PAD + (1 - first) * columnW - 14;
+  const clusterW = PAD + (last - first) * columnW + cardW + 14 - clusterX;
 
   const links = replay.links.flatMap(([from, to]) => {
     const a = byId.get(from);
@@ -537,128 +605,222 @@ function ServiceMap({
     (p, q) =>
       Number(p.onChain) - Number(q.onChain) || TONES.indexOf(p.tone) - TONES.indexOf(q.tone),
   );
+  const step = (dir: number) => {
+    const at = ZOOM_STEPS.indexOf(zoom);
+    setZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, Math.max(0, at + dir))] ?? 1);
+  };
 
   return (
-    <section
-      ref={measure}
-      aria-label="Service map"
-      className="bg-panel min-w-0 overflow-auto rounded-2xl max-md:max-h-[60dvh]"
-    >
-      <div
-        className="relative mx-auto"
-        style={{ width: `${String(width)}px`, height: `${String(height)}px` }}
-      >
-        {first === 0 && (
-          <div
-            className="text-secondary text-t3 absolute top-4"
-            style={{ left: `${String(PAD)}px` }}
-          >
-            Outside the cluster
-          </div>
-        )}
+    <section aria-label="Service map" className="relative min-h-0 min-w-0 max-md:h-[60dvh]">
+      <div ref={measure} className="dotted bg-page absolute inset-0 overflow-auto">
         <div
-          className="text-secondary text-t3 absolute top-4"
-          style={{ left: `${String(PAD + (1 - first) * columnW)}px` }}
+          className="relative mx-auto"
+          style={{ width: `${String(width * zoom)}px`, height: `${String(height * zoom)}px` }}
         >
-          Kubernetes
-        </div>
-        <svg
-          aria-hidden="true"
-          width={width}
-          height={height}
-          className="absolute inset-0 overflow-visible"
-        >
-          <defs>
-            {TONES.map((tone) => (
-              <marker
-                key={tone}
-                id={`${markers}-${tone}`}
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="7"
-                markerHeight="7"
-                orient="auto"
+          <div
+            className="absolute top-0 left-0 origin-top-left"
+            style={{
+              width: `${String(width)}px`,
+              height: `${String(height)}px`,
+              transform: zoom === 1 ? undefined : `scale(${String(zoom)})`,
+            }}
+          >
+            {first === 0 && (
+              <div
+                className="text-secondary text-t3 absolute top-4 font-semibold"
+                style={{ left: `${String(PAD)}px` }}
               >
-                <path d="M0,1 L9,5 L0,9 z" fill={TONE_COLOR[tone]} />
-              </marker>
-            ))}
-          </defs>
-          {links.map((link) => {
-            const unhealthy = link.tone === 'failing' || link.tone === 'affected';
-            return (
-              <g
-                key={`${link.from}-${link.to}`}
-                opacity={chain.size > 0 && !link.onChain ? 0.4 : 1}
-              >
-                <path
-                  d={link.d}
-                  fill="none"
-                  stroke={TONE_COLOR[link.tone]}
-                  strokeWidth={link.onChain ? 2.75 : link.tone === 'edge' ? 1.5 : 2}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeDasharray={unhealthy ? '6 6' : undefined}
-                  className={
-                    unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
-                  }
-                  markerEnd={arrow(link.tone)}
-                />
-                <circle cx={link.x1} cy={link.y1} r={3} fill={TONE_COLOR[link.tone]} />
-              </g>
-            );
-          })}
-        </svg>
-        {replay.services.map((s) => {
-          const now = status(s);
-          const change = recent(s);
-          return (
-            <button
-              key={s.id}
-              type="button"
-              aria-pressed={s.id === selected}
-              title={change ? `${clock(ms(change.occurred_at))} ${change.summary}` : undefined}
-              onClick={() => {
-                onSelect(s.id);
-              }}
-              style={{
-                left: `${String(x(s))}px`,
-                top: `${String(y(s))}px`,
-                width: `${String(cardW)}px`,
-                height: `${String(CARD_H)}px`,
-              }}
-              className={`bg-surface aria-pressed:ring-accent aria-pressed:ring-offset-panel absolute flex flex-col rounded-[11px] border-2 px-2.5 py-1.5 text-left aria-pressed:ring-2 aria-pressed:ring-offset-2 ${cardBorder[now.status]}`}
+                Outside the cluster
+              </div>
+            )}
+            {last >= 1 && (
+              <div
+                aria-hidden="true"
+                className="border-card-line absolute rounded-xl border border-dashed"
+                style={{
+                  left: `${String(clusterX)}px`,
+                  width: `${String(clusterW)}px`,
+                  top: `${String(TOP - 38)}px`,
+                  bottom: `${String(PAD - 12)}px`,
+                }}
+              />
+            )}
+            <div
+              className="text-secondary text-t3 absolute top-4 font-semibold"
+              style={{ left: `${String(clusterX + 12)}px` }}
             >
-              <span className="flex min-w-0 items-baseline gap-1.5">
-                <span className="truncate leading-tight font-semibold">{s.name}</span>
-                {now.status !== 'healthy' && !narrow && (
-                  <span
-                    className={`text-secondary ml-auto shrink-0 font-semibold ${statusText[now.status]}`}
+              Kubernetes
+            </div>
+            <svg
+              aria-hidden="true"
+              width={width}
+              height={height}
+              className="absolute inset-0 overflow-visible"
+            >
+              <defs>
+                {TONES.map((tone) => (
+                  <marker
+                    key={tone}
+                    id={`${markers}-${tone}`}
+                    viewBox="0 0 10 10"
+                    refX="9"
+                    refY="5"
+                    markerWidth="7"
+                    markerHeight="7"
+                    orient="auto"
                   >
-                    {statusWord[now.status]}
+                    <path d="M0,1 L9,5 L0,9 z" fill={TONE_COLOR[tone]} />
+                  </marker>
+                ))}
+              </defs>
+              {links.map((link) => {
+                const unhealthy = link.tone === 'failing' || link.tone === 'affected';
+                return (
+                  <g
+                    key={`${link.from}-${link.to}`}
+                    opacity={chain.size > 0 && !link.onChain ? 0.4 : 1}
+                  >
+                    <path
+                      d={link.d}
+                      fill="none"
+                      stroke={TONE_COLOR[link.tone]}
+                      strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.5 : 2}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeDasharray={unhealthy ? '6 6' : undefined}
+                      className={
+                        unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
+                      }
+                      markerEnd={arrow(link.tone)}
+                    />
+                    <circle cx={link.x1} cy={link.y1} r={2.5} fill={TONE_COLOR[link.tone]} />
+                  </g>
+                );
+              })}
+            </svg>
+            {replay.services.map((s) => {
+              const now = status(s);
+              const change = recent(s);
+              const fresh = change !== undefined && now.status === 'healthy';
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-pressed={s.id === selected}
+                  title={change ? `${clock(ms(change.occurred_at))} ${change.summary}` : s.kind}
+                  onClick={() => {
+                    onSelect(s.id);
+                  }}
+                  style={{
+                    left: `${String(x(s))}px`,
+                    top: `${String(y(s))}px`,
+                    width: `${String(cardW)}px`,
+                    height: `${String(CARD_H)}px`,
+                  }}
+                  className={`bg-surface aria-pressed:ring-accent aria-pressed:ring-offset-page absolute flex items-center gap-2.5 rounded-[10px] border px-2.5 text-left aria-pressed:ring-2 aria-pressed:ring-offset-2 ${
+                    fresh ? 'border-accent' : cardBorder[now.status]
+                  }`}
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 16 16"
+                    className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-1.5 ${
+                      fresh ? 'bg-tint stroke-accent' : tileTone[now.status]
+                    }`}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d={kindIcon(s.kind)} />
+                  </svg>
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate leading-tight font-semibold">
+                      {s.name}
+                      {now.status !== 'healthy' && (
+                        <span className="sr-only">, {statusWord[now.status]}:</span>
+                      )}
+                    </span>
+                    {/* Two lines at most, so cards keep their size; the panel has it all. */}
+                    <span
+                      className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
+                        fresh
+                          ? 'text-accent'
+                          : now.status === 'healthy'
+                            ? 'text-t3'
+                            : `font-semibold ${statusText[now.status]}`
+                      }`}
+                    >
+                      {fresh ? `Changed at ${clock(ms(change.occurred_at))}` : now.text}
+                    </span>
                   </span>
-                )}
-              </span>
-              {/* Two lines at most, so cards keep their size; the panel has it all.
-                  A narrow card puts the status word here, so the name keeps its room. */}
-              <span
-                className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
-                  now.status === 'healthy' ? 'text-t2' : statusText[now.status]
-                }`}
-              >
-                {now.status !== 'healthy' && narrow && (
-                  <span className="font-semibold">{statusWord[now.status]}: </span>
-                )}
-                {now.text}
-              </span>
-              {change && (
-                <span className="text-secondary bg-panel border-accent text-accent absolute -top-2.5 right-2 rounded-full border px-1.5 leading-4 font-semibold tabular-nums">
-                  Changed {clock(ms(change.occurred_at))}
-                </span>
-              )}
-            </button>
-          );
-        })}
+                  {now.status !== 'healthy' && (
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 16 16"
+                      className={`ring-page absolute -top-2 -right-2 size-[18px] rounded-full ring-2 ${
+                        now.status === 'failing'
+                          ? 'bg-lane-failing stroke-white'
+                          : 'bg-lane-affected stroke-black'
+                      } fill-none stroke-2`}
+                      strokeLinecap="round"
+                    >
+                      <path d={BADGE[now.status]} />
+                    </svg>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+      <div
+        role="group"
+        aria-label="Zoom"
+        className="bg-surface border-card-line absolute right-3 bottom-3 flex flex-col overflow-hidden rounded-lg border shadow-lg"
+      >
+        {(
+          [
+            [
+              'Zoom in',
+              'M8 3v10M3 8h10',
+              () => {
+                step(1);
+              },
+            ],
+            [
+              'Zoom out',
+              'M3 8h10',
+              () => {
+                step(-1);
+              },
+            ],
+            [
+              'Fit to panel',
+              'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
+              () => {
+                setZoom(1);
+              },
+            ],
+          ] as const
+        ).map(([label, d, act]) => (
+          <button
+            key={label}
+            type="button"
+            aria-label={label}
+            title={label}
+            onClick={act}
+            className="hover:bg-hover border-line grid size-8 place-items-center border-b last:border-b-0 max-md:size-11"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              className="stroke-t1 size-3.5 fill-none stroke-[1.5]"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d={d} />
+            </svg>
+          </button>
+        ))}
       </div>
     </section>
   );
@@ -710,7 +872,7 @@ function LikelyCauses({
                 onClick={() => {
                   if (node && last) onPick(node.id, last.id);
                 }}
-                className="bg-surface enabled:hover:bg-hover aria-pressed:ring-accent flex w-full gap-2.5 rounded-[11px] px-3 py-1.5 text-left aria-pressed:ring-2"
+                className="bg-tile enabled:hover:bg-hover aria-pressed:ring-accent flex w-full gap-2.5 rounded-lg px-3 py-1.5 text-left aria-pressed:ring-2"
               >
                 <span className="text-accent font-semibold tabular-nums">{index + 1}</span>
                 <span className="flex min-w-0 flex-1 flex-col">
@@ -738,7 +900,7 @@ function LikelyCauses({
       </ol>
     );
     why = open && (
-      <div className="text-secondary text-t2 min-h-0 overflow-auto leading-snug">
+      <div className="text-secondary text-t2 leading-snug">
         <p className="text-t1 m-0 mb-1 font-semibold">
           Why cause {openIndex + 1} scored {open.score} points
         </p>
@@ -762,7 +924,7 @@ function LikelyCauses({
   return (
     <section
       aria-label="Likely causes"
-      className="bg-panel flex min-h-0 flex-col gap-2 rounded-2xl px-4 py-3.5 md:row-span-2 md:grid md:grid-rows-subgrid"
+      className="bg-panel border-line flex flex-col gap-2 rounded-xl border px-3.5 py-3"
     >
       <div className="flex min-w-0 flex-col gap-2">
         <div>
@@ -823,7 +985,7 @@ function ThenAndNow({
   return (
     <aside
       aria-label="Then and now"
-      className="bg-panel flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-auto rounded-2xl px-4 py-3.5"
+      className="bg-panel border-line flex min-w-0 flex-col gap-4 rounded-xl border px-3.5 py-3"
     >
       <div>
         <h3 className="text-title m-0 leading-tight font-semibold">{node.name}</h3>
@@ -898,7 +1060,7 @@ function ThenAndNow({
                   onClick={() => {
                     onPick(at.id, change.id);
                   }}
-                  className="bg-surface hover:bg-hover flex w-full flex-col gap-0.5 rounded-[11px] px-3 py-2 text-left"
+                  className="bg-tile hover:bg-hover flex w-full flex-col gap-0.5 rounded-lg px-3 py-2 text-left"
                 >
                   <span className="leading-tight">
                     <span className="text-t2 tabular-nums">{formatClock(change.occurred_at)}</span>{' '}
@@ -943,6 +1105,11 @@ function TimeSlider({
   focus,
   running,
   fromStart,
+  speed,
+  stopAtEvents,
+  onSpeed,
+  onStopAtEvents,
+  onStep,
   onPlay,
   onJump,
 }: {
@@ -958,6 +1125,13 @@ function TimeSlider({
   running: boolean;
   /** Play starts from the beginning rather than from `t`. */
   fromStart: boolean;
+  /** Minutes of incident per second of playback. */
+  speed: number;
+  stopAtEvents: boolean;
+  onSpeed: (speed: number) => void;
+  onStopAtEvents: (stop: boolean) => void;
+  /** Go to the next or previous change, alert or health change. */
+  onStep: (dir: 1 | -1) => void;
   onPlay: () => void;
   onJump: (at: number, node?: string, change?: string) => void;
 }) {
@@ -998,25 +1172,36 @@ function TimeSlider({
   return (
     <section
       aria-label="Time slider"
-      className="bg-panel rounded-2xl pt-3 pr-6 pb-2.5 pl-4 max-md:pr-4 max-md:pl-3"
+      className="bg-side border-line border-t pt-2.5 pr-5 pb-2 pl-4 max-md:pr-4 max-md:pl-3"
     >
-      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
-        <button
-          type="button"
-          onClick={onPlay}
-          className="bg-surface hover:bg-hover flex min-h-9 min-w-20 items-center justify-center gap-2 rounded-full px-3.5 font-semibold max-md:min-h-11"
-        >
-          <svg
-            aria-hidden="true"
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="var(--color-accent)"
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="flex gap-1">
+          <TransportButton
+            label="Previous event"
+            d="M4 3v10M13 3L6 8l7 5z"
+            onClick={() => {
+              onStep(-1);
+            }}
+          />
+          <button
+            type="button"
+            aria-label={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
+            title={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
+            onClick={onPlay}
+            className="bg-accent grid h-8 w-10 place-items-center rounded-lg hover:opacity-90 max-md:h-11 max-md:w-12"
           >
-            <path d={running ? 'M5 3h5v18H5zM14 3h5v18h-5z' : 'M6 3l15 9-15 9z'} />
-          </svg>
-          {running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
-        </button>
+            <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-on-accent size-3.5">
+              <path d={running ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} />
+            </svg>
+          </button>
+          <TransportButton
+            label="Next event"
+            d="M12 3v10M3 3l7 5-7 5z"
+            onClick={() => {
+              onStep(1);
+            }}
+          />
+        </div>
         <div className="text-heading min-w-12 leading-none font-semibold tabular-nums">
           {clock(t)}
         </div>
@@ -1027,6 +1212,32 @@ function TimeSlider({
               ? `Latest change: ${latest.title}`
               : 'No changes yet.'}
         </div>
+        <div role="group" aria-label="Replay speed" className="bg-tile flex rounded-lg p-0.5">
+          {[1, 2, 5].map((v) => (
+            <button
+              key={v}
+              type="button"
+              aria-pressed={v === speed}
+              onClick={() => {
+                onSpeed(v);
+              }}
+              className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+            >
+              {v}×
+            </button>
+          ))}
+        </div>
+        <label className="text-secondary text-t2 flex items-center gap-1.5">
+          <input
+            type="checkbox"
+            checked={stopAtEvents}
+            onChange={(e) => {
+              onStopAtEvents(e.target.checked);
+            }}
+            className="accent-accent size-3.5"
+          />
+          Pause at each event
+        </label>
         <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
@@ -1082,7 +1293,7 @@ function TimeSlider({
             );
           })}
           <div
-            className="bg-panel/60 pointer-events-none absolute top-6 right-0 bottom-5"
+            className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
           {placed.map(({ set, at, tag, row }) => {
@@ -1145,6 +1356,22 @@ function TimeSlider({
         </div>
       </div>
     </section>
+  );
+}
+
+function TransportButton({ label, d, onClick }: { label: string; d: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className="bg-tile hover:bg-hover grid size-8 place-items-center rounded-lg max-md:size-11"
+    >
+      <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-t1 size-3">
+        <path d={d} />
+      </svg>
+    </button>
   );
 }
 
