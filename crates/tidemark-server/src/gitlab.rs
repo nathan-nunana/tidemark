@@ -137,7 +137,11 @@ impl Project {
     fn owns_link(&self, link: &str) -> bool {
         let base = self.web_url.trim().trim_end_matches('/');
         let path = link.split(['?', '#']).next().unwrap_or(link);
-        let wanders = path.contains('\\')
+        // Browsers drop tabs and newlines from a URL, so `.\t.` is `..`.
+        let wanders = link
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+            || path.contains('\\')
             || path.to_ascii_lowercase().contains("%2e")
             || path
                 .split('/')
@@ -475,6 +479,9 @@ pub(crate) mod tests {
             "https://gitlab.example.com:8443/shop/payments/-/../../../search/api/-/jobs/1",
             "https://gitlab.example.com:8443/shop/payments/-/%2e%2e/%2E%2E/search/api",
             "https://gitlab.example.com:8443/shop/payments/-/..\\..\\search",
+            "https://gitlab.example.com:8443/shop/payments/-/.\t./.\n./search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/%\t2e%2\re/search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/a b",
             "javascript:alert(1)",
         ] {
             let mut hook = merge_hook();
