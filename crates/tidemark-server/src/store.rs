@@ -1380,7 +1380,8 @@ fn normalise(change: &mut IncomingChange) {
     .chain(&mut target.resource_type)
     .chain(&mut target.name)
     .chain(&mut target.aws_account)
-    .chain(&mut target.region);
+    .chain(&mut target.region)
+    .chain(&mut target.arn);
     text.for_each(without_nul);
     change.revisions.retain(|r| r.len() <= MAX_KEY_BYTES);
     if let Some(service) = &mut change.service {
@@ -1706,6 +1707,7 @@ pub(crate) mod tests {
         let mut change = incoming(Source::Kubernetes, "k8s:nul", Some("rev-1"));
         change.summary = "data.a: x\0y".into();
         change.target.name = Some("web\0".into());
+        change.target.arn = Some("arn:aws:s3:::web\0".into());
         change.revisions.push("r".repeat(MAX_KEY_BYTES + 1));
         change.service = Some("é".repeat(MAX_KEY_BYTES));
         store
@@ -1715,6 +1717,10 @@ pub(crate) mod tests {
         let stored = stored_by_ref(&store, "k8s:nul").await;
         assert_eq!(stored.summary, "data.a: x\u{fffd}y");
         assert_eq!(stored.target.name.as_deref(), Some("web\u{fffd}"));
+        assert_eq!(
+            stored.target.arn.as_deref(),
+            Some("arn:aws:s3:::web\u{fffd}")
+        );
         assert_eq!(stored.revisions, ["rev-1"]);
         assert_eq!(
             stored.service.as_ref().map(String::len),
