@@ -3,7 +3,7 @@
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::Body,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -24,7 +24,7 @@ use crate::{
 use std::time::Duration;
 
 use tidemark_core::IncomingChange;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// GitLab sends the webhook's secret token in this header.
 const TOKEN_HEADER: &str = "x-gitlab-token";
@@ -42,30 +42,26 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(
             Router::new()
                 .route("/v1/webhooks/github", post(github))
-                .route_layer(middleware::from_fn_with_state(state.clone(), guard_github))
-                .layer(DefaultBodyLimit::max(MAX_GITHUB_BODY_BYTES)),
+                .route_layer(middleware::from_fn_with_state(state.clone(), guard_github)),
         )
 }
 
-/// GitHub deliveries read at once. The signature covers the whole body, so
-/// each is buffered before it can be checked; this bounds that memory.
-const GITHUB_AT_ONCE: usize = 4;
-/// GitHub gives up on a delivery after 10 seconds, so a slower sender isn't
-/// GitHub and loses its turn.
-const GITHUB_DELIVERY_TIME: Duration = Duration::from_secs(20);
+/// Bytes of GitHub deliveries held at once, unchecked ones included. The
+/// signature covers the whole body, so each is held until it has all
+/// arrived; this bounds that memory by what senders really sent.
+const GITHUB_BUDGET_BYTES: u32 = 64 * 1024 * 1024;
+/// GitHub gives up on a delivery after 10 seconds, so a slower one isn't
+/// GitHub's.
+const GITHUB_DELIVERY_TIME: Duration = Duration::from_secs(10);
 
 /// Checks what it can before the body is read: GitHub webhooks are on and
 /// the signature header is well formed. Anyone can forge a well-formed
-/// header, so deliveries also take turns, at most [`GITHUB_AT_ONCE`] at a
-/// time and each within [`GITHUB_DELIVERY_TIME`]; the handler checks the
-/// signature itself. A delivery waits for its turn rather than being
-/// refused, because GitHub doesn't resend a refused one.
+/// header; the handler checks the signature itself.
 async fn guard_github(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    static TURNS: Semaphore = Semaphore::const_new(GITHUB_AT_ONCE);
     if state.github_secret.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -78,22 +74,49 @@ async fn guard_github(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("sha256="))
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if !well_formed {
-        return Err(ApiError::new(
+    if well_formed {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "missing or wrong X-Hub-Signature-256",
-        ));
+        ))
     }
-    let _turn = TURNS
-        .acquire()
-        .await
-        .expect("the semaphore is never closed");
-    tokio::time::timeout(GITHUB_DELIVERY_TIME, next.run(request))
-        .await
-        .map_err(|_| {
-            tracing::warn!("a GitHub delivery took too long to arrive; refused it");
-            ApiError::new(StatusCode::REQUEST_TIMEOUT, "the delivery took too long")
-        })
+}
+
+/// Reads a GitHub body, taking its bytes from the shared budget as they
+/// arrive, so a slow sender holds only what it has sent. The permit returns
+/// the bytes when dropped.
+async fn read_github_body(mut body: Body) -> Result<(Vec<u8>, SemaphorePermit<'static>), ApiError> {
+    use axum::body::HttpBody;
+    static BUDGET: Semaphore = Semaphore::const_new(GITHUB_BUDGET_BYTES as usize);
+    let busy = || {
+        tracing::warn!("GitHub deliveries are over their memory budget; refused one");
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many deliveries at once; redeliver this one from GitHub",
+        )
+    };
+    let mut held = BUDGET.try_acquire_many(0).map_err(|_| busy())?;
+    let mut bytes = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let frame = frame.map_err(|err| ApiError::bad_request(err.to_string()))?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if bytes.len() + chunk.len() > MAX_GITHUB_BODY_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "longer than GitHub's 25 MB",
+            ));
+        }
+        let size = u32::try_from(chunk.len()).map_err(|_| busy())?;
+        held.merge(BUDGET.try_acquire_many(size).map_err(|_| busy())?);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, held))
 }
 
 fn gitlab_routes(state: &AppState) -> Router<AppState> {
@@ -149,8 +172,11 @@ async fn gitlab(
 async fn github(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
+    let (body, _held) = tokio::time::timeout(GITHUB_DELIVERY_TIME, read_github_body(body))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "the delivery took too long"))??;
     let Some(secret) = &state.github_secret else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -493,5 +519,19 @@ mod tests {
             !polled.load(Ordering::SeqCst),
             "body was read before the checks"
         );
+    }
+
+    #[tokio::test]
+    async fn github_bodies_over_githubs_limit_are_refused() {
+        let chunk = axum::body::Bytes::from(vec![b' '; 1024 * 1024]);
+        let chunks =
+            futures_util::stream::iter(std::iter::repeat_n(chunk, 26).map(Ok::<_, std::io::Error>));
+        let request = Request::post("/v1/webhooks/github")
+            .header("X-GitHub-Event", "push")
+            .header("X-Hub-Signature-256", format!("sha256={}", "0".repeat(64)))
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        let (status, _) = deliver(&github_state().await, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
