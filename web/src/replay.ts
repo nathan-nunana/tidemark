@@ -380,7 +380,7 @@ async function fetchLinks(
 }
 
 /** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
-async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
+export async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
   const response = await fetch('/v1/alerts?since=2h', init);
   if (!response.ok) return [];
   return alertListSchema.parse(await response.json()).alerts;
@@ -734,35 +734,51 @@ export type CausesState =
   { state: 'loading' } | { state: 'loaded'; causes: Cause[] } | { state: 'failed'; reason: string };
 
 /** The change sets most likely to have caused an alert, best first. */
+export async function fetchCauses(alertId: number, signal?: AbortSignal): Promise<CausesState> {
+  try {
+    const response = await fetch(`/v1/alerts/${String(alertId)}/causes`, signal ? { signal } : {});
+    if (!response.ok) {
+      return { state: 'failed', reason: `The server answered ${String(response.status)}` };
+    }
+    return { state: 'loaded', causes: causesSchema.parse(await response.json()).causes };
+  } catch (err) {
+    return { state: 'failed', reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export function useCauses(alertId: number | undefined): CausesState {
   const [causes, setCauses] = useState<{ id: number; result: CausesState }>();
 
   useEffect(() => {
     if (alertId === undefined) return;
     const controller = new AbortController();
-    const load = async (): Promise<CausesState> => {
-      const response = await fetch(`/v1/alerts/${String(alertId)}/causes`, {
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        return { state: 'failed', reason: `The server answered ${String(response.status)}` };
-      }
-      return { state: 'loaded', causes: causesSchema.parse(await response.json()).causes };
-    };
-    void load()
-      .catch((err: unknown): CausesState => ({
-        state: 'failed',
-        reason: err instanceof Error ? err.message : String(err),
-      }))
-      .then((result) => {
-        if (!controller.signal.aborted) setCauses({ id: alertId, result });
-      });
+    void fetchCauses(alertId, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setCauses({ id: alertId, result });
+    });
     return () => {
       controller.abort();
     };
   }, [alertId]);
 
   return causes?.id === alertId && causes ? causes.result : { state: 'loading' };
+}
+
+/** The ranked causes of every stored alert, by alert id, as each arrives. */
+export function useAllCauses(alertIds: readonly number[]): ReadonlyMap<number, CausesState> {
+  const [all, setAll] = useState<ReadonlyMap<number, CausesState>>(new Map());
+  const key = alertIds.join(',');
+  useEffect(() => {
+    const controller = new AbortController();
+    for (const id of key === '' ? [] : key.split(',').map(Number)) {
+      void fetchCauses(id, controller.signal).then((result) => {
+        if (!controller.signal.aborted) setAll((prev) => new Map(prev).set(id, result));
+      });
+    }
+    return () => {
+      controller.abort();
+    };
+  }, [key]);
+  return all;
 }
 
 export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {

@@ -1,14 +1,17 @@
 import { Fragment, useState } from 'react';
 import { AgentScreen } from './AgentScreen.tsx';
+import { AlertsScreen } from './AlertsScreen.tsx';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { Logo } from './Logo.tsx';
 import { type Me, useMe } from './me.ts';
 import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
+import { type Sidebar, useSidebar } from './sidebar.ts';
 import { SourcesScreen } from './SourcesScreen.tsx';
 
 const screens = [
   { id: 'replay', label: 'Replay', section: 'Now' },
+  { id: 'alerts', label: 'Alerts', section: 'Now' },
   { id: 'changes', label: 'Changes', section: 'History' },
   { id: 'agent', label: 'Ask an agent', section: 'History' },
   { id: 'sources', label: 'Sources', section: 'Setup' },
@@ -17,6 +20,7 @@ const screens = [
 /** Sidebar icons, drawn on a 20 px grid. */
 const ICONS: Record<ScreenId, string> = {
   replay: 'M3 4.5h5v4H3zM12 4.5h5v4h-5zM7.5 12.5h5v4h-5zM5.5 8.5v2h9v-2M10 10.5v2',
+  alerts: 'M10 3a5 5 0 0 0-5 5v3l-1.5 3h13L15 11V8a5 5 0 0 0-5-5zM8 16a2 2 0 0 0 4 0',
   changes: 'M4 5h12M4 10h12M4 15h8',
   agent: 'M4 4h12v9H9l-4 3v-3H4z',
   sources: 'M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v2',
@@ -49,6 +53,7 @@ export function App() {
   };
   const health = useServerHealth();
   const me = useMe();
+  const sidebar = useSidebar();
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
   return (
@@ -84,10 +89,12 @@ export function App() {
                   <path d={ICONS[s.id]} />
                 </svg>
                 {s.label}
+                <Count sidebar={sidebar} screen={s.id} />
               </button>
             </Fragment>
           ))}
         </nav>
+        <Clusters sidebar={sidebar} health={health} />
       </aside>
       <header className="border-line flex min-w-0 items-center justify-between gap-3 border-b px-4">
         <h1 className="text-title m-0 flex items-center gap-2 font-semibold">
@@ -112,6 +119,15 @@ export function App() {
         <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">
           <ReplayScreen key={replayStart.key} start={replayStart.start} />
         </main>
+      ) : screen === 'alerts' ? (
+        <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">
+          <AlertsScreen
+            onOpen={(start) => {
+              setReplayStart(({ key }) => ({ start, key: key + 1 }));
+              open('replay');
+            }}
+          />
+        </main>
       ) : (
         <main className="min-h-0 overflow-auto max-md:row-start-2">
           {screen === 'changes' ? (
@@ -129,6 +145,59 @@ export function App() {
         </main>
       )}
     </div>
+  );
+}
+
+/** How many alerts, changes or sources the last 2 hours hold. */
+function Count({ sidebar, screen }: { sidebar: Sidebar; screen: ScreenId }) {
+  const count =
+    screen === 'alerts'
+      ? sidebar.alerts
+      : screen === 'changes'
+        ? sidebar.changes
+        : screen === 'sources'
+          ? sidebar.sources
+          : undefined;
+  if (count === undefined) return null;
+  return (
+    <span className="text-t3 ml-auto text-[11px] font-semibold tabular-nums max-md:hidden">
+      {count}
+    </span>
+  );
+}
+
+/** Each watched cluster and how its agent is, then the server's version. */
+function Clusters({ sidebar, health }: { sidebar: Sidebar; health: ServerHealth }) {
+  return (
+    <section
+      aria-label="Clusters"
+      className="text-secondary mt-auto grid gap-1 px-2.5 max-md:hidden"
+    >
+      {sidebar.clusters.length > 0 && (
+        <>
+          <h2 className="text-t3 m-0 pb-0.5 text-[11px] font-semibold">Clusters</h2>
+          <ul className="m-0 grid list-none gap-1 p-0">
+            {sidebar.clusters.map((c) => (
+              <li key={c.name} className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className={`size-[7px] shrink-0 rounded-full ${c.offline ? 'bg-failing' : 'bg-accent'}`}
+                />
+                <span className="truncate">{c.name}</span>
+                <span className={`ml-auto shrink-0 ${c.offline ? 'text-failing' : 'text-t3'}`}>
+                  {c.status}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {health.state === 'reachable' && (
+        <p className="text-t3 m-0 pt-1">
+          {health.demo && 'Sample data. '}Server {health.version}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -150,7 +219,8 @@ function HealthBadge({ health }: { health: ServerHealth }) {
       return <span className="text-secondary text-t3">Checking server</span>;
     case 'reachable':
       return (
-        <span className="text-secondary text-t3">
+        // The sidebar names the version; on a phone it is hidden, so the bar does.
+        <span className="text-secondary text-t3 md:hidden">
           {health.demo && 'Sample data · '}Server v{health.version}
         </span>
       );

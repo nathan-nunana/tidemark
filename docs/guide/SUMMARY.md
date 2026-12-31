@@ -7,6 +7,7 @@
 # Use Tidemark
 
 - [Replay](use/replay.md)
+- [Alerts](use/alerts.md)
 - [Changes](use/changes.md)
 - [Likely causes](use/causes.md)
 - [Sources](use/sources.md)

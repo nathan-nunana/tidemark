@@ -1,0 +1,667 @@
+import { type ReactNode, useEffect, useState } from 'react';
+import { type Change, formatClock, shortActor, sourceLabels } from './changes.ts';
+import {
+  type Alert,
+  type Cause,
+  type CausesState,
+  type Replay,
+  type ReplayEvent,
+  eventsOf,
+  fitWindow,
+  ms,
+  nodeFor,
+  statusAt,
+  useAllCauses,
+  useReplay,
+} from './replay.ts';
+import { EventGlyph, type ReplayStart, ServiceMap, kindIcon } from './ReplayScreen.tsx';
+
+/** Every alert in the window with its likely causes, the answer first. */
+export function AlertsScreen({ onOpen }: { onOpen: (start: ReplayStart) => void }) {
+  const loaded = useReplay();
+  switch (loaded.state) {
+    case 'loading':
+      return <Message>Loading alerts</Message>;
+    case 'failed':
+      return (
+        <Message>
+          <span role="status" className="text-failing">
+            Could not load alerts: {loaded.reason}
+          </span>
+        </Message>
+      );
+    case 'unavailable':
+      return <Message>No alerts in the last 2 hours.</Message>;
+    case 'loaded':
+      return loaded.replay.alerts.length === 0 ? (
+        <Message>
+          No alerts in the last 2 hours. Point Alertmanager, Grafana or PagerDuty at Tidemark and
+          they show up here with their likely causes.
+        </Message>
+      ) : (
+        <Alerts replay={loaded.replay} changes={loaded.changes} onOpen={onOpen} />
+      );
+  }
+}
+
+function Message({ children }: { children: ReactNode }) {
+  return (
+    <div className="text-t3 flex h-full items-center justify-center p-6 text-center">
+      {children}
+    </div>
+  );
+}
+
+const minutes = (from: number, to: number) => Math.max(0, Math.round((to - from) / 60000));
+
+/** The change of a cause the map and the words name: its latest. */
+const lead = (cause: Cause | undefined): Change | undefined => cause?.changes.at(-1);
+
+const changeIcon = (change: Change) => kindIcon(`${change.kind} ${sourceLabels[change.source]}`);
+
+function Alerts({
+  replay,
+  changes,
+  onOpen,
+}: {
+  replay: Replay;
+  changes: Change[];
+  onOpen: (start: ReplayStart) => void;
+}) {
+  const alerts = [...replay.alerts].sort((a, b) => ms(b.fired_at) - ms(a.fired_at));
+  const [pickedKey, setPicked] = useState(() => keyOf(alerts[0]));
+  const alert = alerts.find((a) => keyOf(a) === pickedKey) ?? alerts[0];
+  const all = useAllCauses(alerts.flatMap((a) => (a.id === undefined ? [] : [a.id])));
+  const causesOf = (a: Alert | undefined): CausesState | undefined =>
+    a?.id === undefined ? undefined : all.get(a.id);
+
+  return (
+    <div className="grid h-full min-h-0 grid-cols-1 md:grid-cols-[300px_minmax(0,1fr)]">
+      <section
+        aria-label="Alerts"
+        className="bg-side border-line min-h-0 overflow-auto border-r max-md:border-r-0 max-md:border-b"
+      >
+        <p className="text-t3 m-0 px-4 pt-3 pb-2">Last 2 hours</p>
+        <ul className="m-0 grid list-none gap-1 px-2 pb-3">
+          {alerts.map((a) => {
+            const causes = causesOf(a);
+            const top = causes?.state === 'loaded' ? lead(causes.causes[0]) : undefined;
+            return (
+              <li key={keyOf(a)}>
+                <button
+                  type="button"
+                  aria-current={a === alert ? 'true' : undefined}
+                  onClick={() => {
+                    setPicked(keyOf(a));
+                  }}
+                  className="hover:bg-hover aria-[current=true]:bg-tint grid w-full gap-1 rounded-lg px-3 py-2.5 text-left"
+                >
+                  <span className="flex items-baseline gap-2">
+                    <b className="min-w-0 flex-1 truncate font-semibold">{a.title}</b>
+                    <time className="text-t3 tabular-nums">{formatClock(a.fired_at)}</time>
+                  </span>
+                  {top && (
+                    <span className="text-t2 flex min-w-0 items-center gap-1.5">
+                      <Icon d={changeIcon(top)} />
+                      <span className="truncate">{top.summary}</span>
+                    </span>
+                  )}
+                  <span className="text-t3">
+                    {a.service},{' '}
+                    {a.resolved_at === undefined ? (
+                      <span className="text-failing">firing</span>
+                    ) : (
+                      `resolved ${formatClock(a.resolved_at)}`
+                    )}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+      {alert && (
+        <AlertDetail
+          key={keyOf(alert)}
+          replay={replay}
+          changes={changes}
+          alert={alert}
+          causes={causesOf(alert)}
+          onOpen={onOpen}
+        />
+      )}
+    </div>
+  );
+}
+
+const keyOf = (a: Alert | undefined) => (a ? `${a.service}@${a.fired_at}` : '');
+
+function Icon({ d, className = 'size-4' }: { d: string; className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      className={`stroke-t2 shrink-0 fill-none stroke-[1.4] ${className}`}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={d} />
+    </svg>
+  );
+}
+
+function AlertDetail({
+  replay,
+  changes,
+  alert,
+  causes,
+  onOpen,
+}: {
+  replay: Replay;
+  changes: Change[];
+  alert: Alert;
+  causes: CausesState | undefined;
+  onOpen: (start: ReplayStart) => void;
+}) {
+  const ranked = causes?.state === 'loaded' ? causes.causes.slice(0, 3) : [];
+  const [picked, setPicked] = useState(0);
+  const cause = ranked[picked] ?? ranked[0];
+  const top = lead(ranked[0]);
+  const fired = ms(alert.fired_at);
+  const events = eventsOf(replay, changes);
+
+  return (
+    <div className="min-h-0 overflow-auto">
+      <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-6 pt-5 pb-10">
+        <header className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-heading m-0 font-semibold">{alert.title}</h2>
+              {alert.resolved_at === undefined ? (
+                <span className="bg-failing-bg text-failing rounded-full px-2.5 leading-6 font-semibold">
+                  Firing
+                </span>
+              ) : (
+                <span className="bg-tile text-t2 rounded-full px-2.5 leading-6">
+                  Resolved {formatClock(alert.resolved_at)}
+                </span>
+              )}
+            </div>
+            <p className="text-t3 mt-1 mb-0">
+              {alert.service}. Fired {formatClock(alert.fired_at)}.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const change = lead(cause);
+              onOpen(
+                change
+                  ? { at: alert.fired_at, change }
+                  : { at: alert.fired_at, node: alert.service },
+              );
+            }}
+            className="border-line hover:bg-hover min-h-8 rounded-lg border px-3 font-medium"
+          >
+            Open in Replay
+          </button>
+        </header>
+
+        <Answer alert={alert} causes={causes} />
+
+        <Spread
+          events={events}
+          names={new Map(replay.services.map((s) => [s.id, s.name]))}
+          alert={alert}
+          cause={ranked[0]}
+        />
+
+        <MapPanel
+          replay={replay}
+          changes={changes}
+          events={events}
+          alert={alert}
+          cause={cause}
+          causeIndex={ranked.indexOf(cause ?? ranked[0] ?? ({} as Cause))}
+        />
+
+        {ranked.length > 0 && top && (
+          <section aria-labelledby="ranked-causes">
+            <h3 id="ranked-causes" className="text-title m-0 mb-2 font-semibold">
+              Likely causes, ranked
+            </h3>
+            <ol aria-labelledby="ranked-causes" className="m-0 grid list-none gap-2 p-0">
+              {ranked.map((c, i) => (
+                <li key={c.change_set_id}>
+                  <CauseRow
+                    replay={replay}
+                    alert={alert}
+                    cause={c}
+                    rank={i + 1}
+                    pressed={c === cause}
+                    fired={fired}
+                    onPick={() => {
+                      setPicked(i);
+                    }}
+                  />
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** The most likely cause, in one card, with its score out of 100. */
+function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefined }) {
+  let body: ReactNode;
+  if (alert.id === undefined) {
+    body = (
+      <p className="text-t3 m-0">
+        This alert wasn&apos;t stored, so its causes can&apos;t be ranked.
+      </p>
+    );
+  } else if (causes === undefined || causes.state === 'loading') {
+    body = <p className="text-t3 m-0">Ranking the changes before the alert</p>;
+  } else if (causes.state === 'failed') {
+    body = <p className="text-t3 m-0">Could not rank the changes: {causes.reason}</p>;
+  } else {
+    const top = causes.causes[0];
+    const change = lead(top);
+    if (!top || !change) {
+      body = <p className="text-t3 m-0">No changes you can see came before the alert.</p>;
+    } else {
+      const before = minutes(ms(change.occurred_at), ms(alert.fired_at));
+      body = (
+        <div className="flex items-center gap-4">
+          <span className="bg-tint grid size-11 shrink-0 place-items-center rounded-xl">
+            <Icon d={changeIcon(change)} className="stroke-accent size-5" />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="text-t3">Most likely cause</span>
+            <b className="text-title font-semibold">{change.summary}</b>
+            <span className="text-t2">
+              {ms(change.occurred_at) > ms(alert.fired_at)
+                ? 'Just after the alert'
+                : `${String(before)} min before the alert`}
+              ,{' '}
+              {change.actor === 'unknown'
+                ? 'by someone the source does not record'
+                : `by ${shortActor(change.actor)}`}
+            </span>
+          </span>
+          <span
+            className="flex shrink-0 flex-col items-end"
+            aria-label={`${String(top.score)} points out of 100`}
+          >
+            <b className="text-accent text-[28px] leading-none font-semibold tabular-nums">
+              {top.score}
+            </b>
+            <span className="text-t3">of 100</span>
+          </span>
+        </div>
+      );
+    }
+  }
+  return (
+    <section
+      aria-label="Most likely cause"
+      className="bg-panel border-line rounded-2xl border px-5 py-4"
+    >
+      {body}
+    </section>
+  );
+}
+
+/**
+ * The few events that tell how the alert came about: the likely cause,
+ * services going failing or affected, the alert, what was done before it
+ * resolved, and the resolve.
+ */
+export function spreadOf(
+  events: readonly ReplayEvent[],
+  alert: Alert,
+  cause: Cause | undefined,
+): ReplayEvent[] {
+  const fired = ms(alert.fired_at);
+  const end = alert.resolved_at === undefined ? Infinity : ms(alert.resolved_at);
+  const ids = new Set(cause?.changes.map((c) => c.id) ?? []);
+  // Without a ranked cause, what went wrong in the 15 minutes before tells it.
+  const causeAt = cause
+    ? Math.min(...cause.changes.map((c) => ms(c.occurred_at)))
+    : fired - 15 * 60000;
+  const begin = Math.min(causeAt, fired);
+  const chain = events.filter((e) => {
+    if (e.at < begin || e.at > end) return false;
+    if (e.kind === 'change') return (e.change !== undefined && ids.has(e.change)) || e.at > fired;
+    if (e.kind === 'alert' || e.kind === 'resolved')
+      return e.node === alert.service && e.text === alert.title;
+    return e.kind === 'failing' || e.kind === 'affected';
+  });
+  // Keep the first time each node turned bad, so the chain stays short.
+  const seen = new Set<string>();
+  return chain
+    .filter((e) => {
+      if (e.kind !== 'failing' && e.kind !== 'affected') return true;
+      const key = e.node ?? e.text;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 8);
+}
+
+/** A step's name in bold, and what happened, as the mock's chain reads. */
+function stepWords(e: ReplayEvent, names: ReadonlyMap<string, string>): [string, string] {
+  const name = e.node === undefined ? 'Change' : (names.get(e.node) ?? e.node);
+  switch (e.kind) {
+    case 'alert':
+      return ['Alert', e.text];
+    case 'resolved':
+      return ['Alert', `Resolved: ${e.text}`];
+    case 'change':
+      return [
+        name,
+        `${e.text}, ${e.who === undefined || e.who === 'unknown' ? 'who is unknown' : `by ${shortActor(e.who)}`}`,
+      ];
+    default:
+      return [name, e.text.startsWith(`${name}: `) ? e.text.slice(name.length + 2) : e.text];
+  }
+}
+
+function Spread({
+  events,
+  names,
+  alert,
+  cause,
+}: {
+  events: readonly ReplayEvent[];
+  names: ReadonlyMap<string, string>;
+  alert: Alert;
+  cause: Cause | undefined;
+}) {
+  const chain = spreadOf(events, alert, cause);
+  if (chain.length === 0) return null;
+  return (
+    <section aria-labelledby="how-it-spread">
+      <h3 id="how-it-spread" className="text-title m-0 mb-2 font-semibold">
+        How it spread
+      </h3>
+      <ol className="m-0 flex list-none items-stretch gap-2 overflow-x-auto p-0 pb-1">
+        {chain.map((e, i) => (
+          <li
+            key={`${String(e.at)}-${e.kind}-${e.text}`}
+            className="flex shrink-0 items-center gap-2"
+          >
+            {i > 0 && (
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 12"
+                className="stroke-t3 w-5 fill-none stroke-[1.5]"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M0 6h20M16 2l4 4-4 4" />
+              </svg>
+            )}
+            <span
+              className={`bg-panel flex h-full w-[190px] flex-col gap-0.5 rounded-xl border px-3 py-2 ${
+                e.kind === 'failing' || e.kind === 'alert'
+                  ? 'border-failing/50'
+                  : e.kind === 'affected'
+                    ? 'border-affected/50'
+                    : 'border-line'
+              }`}
+            >
+              <span className="text-t3 flex items-center gap-1.5 tabular-nums">
+                <EventGlyph kind={e.kind} />
+                {formatClock(new Date(e.at).toISOString())}
+              </span>
+              <b className="truncate font-semibold">{stepWords(e, names)[0]}</b>
+              <span className="text-t2 line-clamp-2 leading-snug" title={stepWords(e, names)[1]}>
+                {stepWords(e, names)[1]}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+const TICK_MS = 100;
+/** Replay time per second of playing: a minute, as Replay plays at 1×. */
+const SPEED = 60;
+
+/**
+ * The map cut down to the alerting service's app and the cause's, at a
+ * moment a small player moves through the incident.
+ */
+function MapPanel({
+  replay,
+  changes,
+  events,
+  alert,
+  cause,
+  causeIndex,
+}: {
+  replay: Replay;
+  changes: Change[];
+  events: ReplayEvent[];
+  alert: Alert;
+  cause: Cause | undefined;
+  causeIndex: number;
+}) {
+  const fired = ms(alert.fired_at);
+  const change = lead(cause);
+  const causeNode = change ? nodeFor(replay, change) : undefined;
+  const alerted = replay.services.find((s) => s.id === alert.service);
+  const apps = new Set([alerted?.project, causeNode?.project].filter((p) => p !== undefined));
+  const crop: Replay =
+    apps.size === 0
+      ? replay
+      : (() => {
+          const kept = replay.services.filter(
+            (s) => s.project !== undefined && apps.has(s.project),
+          );
+          const ids = new Set(kept.map((s) => s.id));
+          return {
+            ...replay,
+            services: kept,
+            links: replay.links.filter(([a, b]) => ids.has(a) && ids.has(b)),
+          };
+        })();
+  const near = events.filter(
+    (e) => e.at >= fired - 30 * 60000 && e.at <= ms(alert.resolved_at ?? replay.end),
+  );
+  const { from, to } = fitWindow(replay, near);
+  const [t, setT] = useState(fired);
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    if (!playing) return;
+    const timer = setInterval(() => {
+      setT((now) => {
+        const next = now + SPEED * TICK_MS;
+        if (next >= to) {
+          setPlaying(false);
+          return to;
+        }
+        return next;
+      });
+    }, TICK_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [playing, to]);
+  const [selected, setSelected] = useState(alert.service);
+  const now = alerted ? statusAt(replay, alerted, t).status : 'healthy';
+  const offApp =
+    causeNode?.project !== undefined && causeNode.project !== alerted?.project
+      ? `Cause ${String(causeIndex + 1)} is in ${causeNode.project}.`
+      : '';
+  const step = (dir: 1 | -1) => {
+    const next =
+      dir > 0 ? near.find((e) => e.at > t + 500) : [...near].reverse().find((e) => e.at < t - 500);
+    if (next) setT(next.at);
+  };
+
+  return (
+    <section
+      aria-label="What happened"
+      className="bg-panel border-line flex flex-col overflow-hidden rounded-2xl border"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+        <h3 className="m-0 font-semibold">
+          {alert.service} is {now === 'healthy' ? 'healthy' : now} at{' '}
+          {formatClock(new Date(t).toISOString())}
+        </h3>
+        <span className="text-t3">{offApp}</span>
+      </div>
+      <div className="border-line flex h-[380px] min-h-0 flex-col border-y">
+        <ServiceMap
+          replay={crop}
+          changes={changes}
+          t={t}
+          selected={selected}
+          alerted={alert.service}
+          cause={causeNode?.id}
+          events={events}
+          onSelect={setSelected}
+          bare
+        />
+      </div>
+      <div className="flex items-center gap-2 px-3 py-2">
+        <button
+          type="button"
+          aria-label="Previous event"
+          onClick={() => {
+            step(-1);
+          }}
+          className="hover:bg-hover grid size-8 place-items-center rounded-lg"
+        >
+          <Icon d="M4 3v10M13 3L6 8l7 5z" />
+        </button>
+        <button
+          type="button"
+          aria-label={playing ? 'Pause' : 'Play'}
+          onClick={() => {
+            if (!playing && t >= to) setT(from);
+            setPlaying(!playing);
+          }}
+          className="bg-accent text-on-accent grid size-8 place-items-center rounded-lg"
+        >
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4 fill-current">
+            <path d={playing ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} />
+          </svg>
+        </button>
+        <button
+          type="button"
+          aria-label="Next event"
+          onClick={() => {
+            step(1);
+          }}
+          className="hover:bg-hover grid size-8 place-items-center rounded-lg"
+        >
+          <Icon d="M12 3v10M3 3l7 5-7 5z" />
+        </button>
+        <input
+          type="range"
+          aria-label="Time"
+          aria-valuetext={formatClock(new Date(t).toISOString())}
+          min={from}
+          max={to}
+          step={1000}
+          value={Math.min(to, Math.max(from, t))}
+          onChange={(e) => {
+            setPlaying(false);
+            setT(Number(e.target.value));
+          }}
+          className="accent-accent min-w-0 flex-1"
+        />
+        <span className="text-t3 tabular-nums">{formatClock(new Date(t).toISOString())}</span>
+      </div>
+    </section>
+  );
+}
+
+/** One ranked cause: its points as a bar of reasons, and each reason as a chip. */
+function CauseRow({
+  replay,
+  alert,
+  cause,
+  rank,
+  pressed,
+  fired,
+  onPick,
+}: {
+  replay: Replay;
+  alert: Alert;
+  cause: Cause;
+  rank: number;
+  pressed: boolean;
+  fired: number;
+  onPick: () => void;
+}) {
+  const change = lead(cause);
+  if (!change) return null;
+  const node = nodeFor(replay, change);
+  const alerted = replay.services.find((s) => s.id === alert.service);
+  const elsewhere =
+    node?.project !== undefined && node.project !== alerted?.project ? `, in ${node.project}` : '';
+  const positive = cause.reasons.filter((r) => r.points > 0);
+  const before = minutes(ms(change.occurred_at), fired);
+  return (
+    <button
+      type="button"
+      aria-pressed={pressed}
+      onClick={onPick}
+      className="bg-panel border-line hover:bg-hover aria-pressed:ring-accent grid w-full gap-2 rounded-xl border px-4 py-3 text-left aria-pressed:ring-2"
+    >
+      <span className="flex min-w-0 items-center gap-2.5">
+        <span className="text-accent font-semibold tabular-nums">{rank}</span>
+        <Icon d={changeIcon(change)} />
+        <b className="min-w-0 flex-1 truncate font-semibold">{change.summary}</b>
+      </span>
+      <span
+        className="flex items-center gap-3"
+        aria-label={`${String(cause.score)} points out of 100`}
+      >
+        <span aria-hidden="true" className="bg-tile flex h-2 flex-1 overflow-hidden rounded-full">
+          {positive.map((r, i) => (
+            <i
+              key={r.rule}
+              className="bg-accent block h-full"
+              style={{ width: `${String(r.points)}%`, opacity: Math.max(0.35, 1 - i * 0.2) }}
+            />
+          ))}
+        </span>
+        <span aria-hidden="true" className="w-8 text-right font-semibold tabular-nums">
+          {cause.score}
+        </span>
+      </span>
+      <span className="flex flex-wrap gap-1.5">
+        {cause.reasons.map((r) => (
+          <span key={r.rule} className="bg-tile text-t2 rounded-full px-2.5 leading-6">
+            {r.text}{' '}
+            <b className="text-t1 tabular-nums">
+              {r.points > 0 ? '+' : ''}
+              {r.points}
+            </b>
+          </span>
+        ))}
+        {cause.late && (
+          <span className="border-line text-t2 rounded-full border px-2.5 leading-6">
+            Arrived late
+          </span>
+        )}
+      </span>
+      <span className="text-t3">
+        {formatClock(change.occurred_at)}, {before > 0 ? `${String(before)} min before, ` : ''}
+        {change.actor === 'unknown' ? 'who is unknown' : `by ${shortActor(change.actor)}`}
+        {elsewhere}
+      </span>
+    </button>
+  );
+}

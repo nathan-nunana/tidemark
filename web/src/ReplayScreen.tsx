@@ -6,12 +6,10 @@ import {
   formatClock,
   groupChangeSets,
   shortActor,
-  sourceLabels,
 } from './changes.ts';
 import {
   type Alert,
   type Cause,
-  type CausesState,
   type HealthStatus,
   type MapService,
   type ReplayEvent,
@@ -230,6 +228,10 @@ function Replayer({
   );
   /** The change the panel shows, when one was picked rather than the latest. */
   const [focus, setFocus] = useState(start?.change?.id);
+  /** Whether the picked card's details float over the map. A link that names one opens them. */
+  const [inspecting, setInspecting] = useState(
+    start?.change !== undefined || start?.node !== undefined,
+  );
   const running = playing && t < end;
   const [speed, setSpeed] = useState(2);
   const frame = useRef<HTMLDivElement>(null);
@@ -291,7 +293,10 @@ function Replayer({
     setPlaying(false);
     setUntouched(false);
     setT(at);
-    if (node !== undefined) setSelected(node);
+    if (node !== undefined) {
+      setSelected(node);
+      setInspecting(true);
+    }
     setFocus(change);
   };
   const pick = (node: string, change?: string) => {
@@ -332,7 +337,7 @@ function Replayer({
           node: selected,
         }).toString()}`}
       />
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_340px] max-md:flex-none max-md:grid-cols-1 xl:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="flex min-h-0 flex-1 flex-col max-md:flex-none">
         <ServiceMap
           replay={replay}
           changes={changes}
@@ -341,32 +346,35 @@ function Replayer({
           alerted={firing?.service}
           cause={incident ? causeNode : undefined}
           events={events}
-          onSelect={(id) => {
+          onSelect={(id, open) => {
+            // Clicking the open card again closes its details, as in the mock.
+            if (id === selected && inspecting && !open) {
+              setInspecting(false);
+              return;
+            }
             pick(id);
+            setInspecting(true);
           }}
+          panel={
+            node && inspecting ? (
+              <Inspector
+                replay={replay}
+                changes={changes}
+                node={node}
+                t={t}
+                health={health}
+                focus={focus}
+                onPick={(id, change) => {
+                  pick(id, change);
+                  setInspecting(true);
+                }}
+                onClose={() => {
+                  setInspecting(false);
+                }}
+              />
+            ) : undefined
+          }
         />
-        <div className="bg-side border-line flex min-h-0 min-w-0 flex-col gap-3 overflow-auto border-l p-3 max-md:border-t max-md:border-l-0">
-          {incident && (
-            <LikelyCauses
-              replay={replay}
-              incident={incident}
-              causes={causes}
-              focus={focus}
-              onPick={pick}
-            />
-          )}
-          {node && (
-            <ThenAndNow
-              replay={replay}
-              changes={changes}
-              node={node}
-              t={t}
-              health={health}
-              focus={focus}
-              onPick={pick}
-            />
-          )}
-        </div>
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
@@ -547,7 +555,7 @@ const KIND_ICONS: [RegExp, string][] = [
   [/aws/i, 'M4.5 12.5a3 3 0 0 1 0-6a4 4 0 0 1 7.6-1A3.5 3.5 0 0 1 11.5 12.5z'],
 ];
 const WORKLOAD_ICON = 'M8 2l5.5 3v6L8 14l-5.5-3V5zM2.5 5L8 8l5.5-3M8 8v6';
-const kindIcon = (kind: string) =>
+export const kindIcon = (kind: string) =>
   KIND_ICONS.find(([test]) => test.test(kind))?.[1] ?? WORKLOAD_ICON;
 
 /** The badge on an unhealthy card: a cross for failing, a bang for affected. */
@@ -587,7 +595,7 @@ function useReducedMotion(): boolean {
 
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5];
 
-function ServiceMap({
+export function ServiceMap({
   replay,
   changes,
   t,
@@ -596,6 +604,8 @@ function ServiceMap({
   cause,
   events,
   onSelect,
+  panel,
+  bare = false,
 }: {
   replay: Replay;
   changes: Change[];
@@ -606,7 +616,12 @@ function ServiceMap({
   /** The node of the incident's most likely cause. */
   cause: string | undefined;
   events: ReplayEvent[];
-  onSelect: (id: string) => void;
+  /** A card was picked; `open` keeps its details open rather than toggling them. */
+  onSelect: (id: string, open?: boolean) => void;
+  /** Details of the picked card, floating over the map's corner. */
+  panel?: ReactNode;
+  /** A small map in another screen, without the bar of apps and the key. */
+  bare?: boolean;
 }) {
   const still = useReducedMotion();
   /** What just happened to each node, which makes its card pulse. */
@@ -742,24 +757,29 @@ function ServiceMap({
   };
 
   return (
-    <section aria-label="Service map" className="flex min-h-0 min-w-0 flex-col max-md:h-[60dvh]">
-      <MapBar
-        apps={
-          grouped
-            ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
-            : []
-        }
-        focus={focusApp}
-        failing={unhealthy.filter((u) => u.status === 'failing').length}
-        affected={unhealthy.filter((u) => u.status === 'affected').length}
-        open={attention}
-        onOpen={setAttention}
-        onFocus={(name) => {
-          setFocusApp(name);
-          const band = bands.find((b) => b.name === name);
-          if (band) scroller.current?.scrollTo({ top: band.top * zoom - 12, behavior: 'smooth' });
-        }}
-      />
+    <section
+      aria-label="Service map"
+      className="flex min-h-0 min-w-0 flex-1 flex-col max-md:h-[60dvh]"
+    >
+      {!bare && (
+        <MapBar
+          apps={
+            grouped
+              ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
+              : []
+          }
+          focus={focusApp}
+          failing={unhealthy.filter((u) => u.status === 'failing').length}
+          affected={unhealthy.filter((u) => u.status === 'affected').length}
+          open={attention}
+          onOpen={setAttention}
+          onFocus={(name) => {
+            setFocusApp(name);
+            const band = bands.find((b) => b.name === name);
+            if (band) scroller.current?.scrollTo({ top: band.top * zoom - 12, behavior: 'smooth' });
+          }}
+        />
+      )}
       <div className="relative min-h-0 flex-1">
         {attention && (
           <Attention
@@ -772,13 +792,15 @@ function ServiceMap({
               .slice(-3)
               .reverse()}
             onPick={(id) => {
-              onSelect(id);
+              setAttention(false);
+              onSelect(id, true);
             }}
             onClose={() => {
               setAttention(false);
             }}
           />
         )}
+        {!attention && panel}
         <div
           ref={(el) => {
             measure(el);
@@ -956,6 +978,7 @@ function ServiceMap({
                     aria-pressed={s.id === selected}
                     title={change ? `${clock(ms(change.occurred_at))} ${change.summary}` : s.kind}
                     onClick={() => {
+                      setAttention(false);
                       onSelect(s.id);
                     }}
                     style={{
@@ -1317,124 +1340,12 @@ function Attention({
   );
 }
 
-/** The top causes the server ranked for the latest alert, with why. They
- * stay after it resolves, so the story of the incident is still there. */
-function LikelyCauses({
-  replay,
-  incident,
-  causes,
-  focus,
-  onPick,
-}: {
-  replay: Replay;
-  incident: Alert;
-  causes: CausesState;
-  focus: string | undefined;
-  onPick: (node: string, change: string) => void;
-}) {
-  let body: ReactNode;
-  let why: ReactNode;
-  if (incident.id === undefined) {
-    body = <p className="text-t3 m-0">This alert wasn't stored, so its causes can't be ranked.</p>;
-  } else if (causes.state === 'loading') {
-    body = <p className="text-t3 m-0">Ranking the changes before the alert</p>;
-  } else if (causes.state === 'failed') {
-    body = <p className="text-t3 m-0">Could not rank the changes: {causes.reason}</p>;
-  } else if (causes.causes.length === 0) {
-    body = <p className="text-t3 m-0">No changes you can see came before the alert.</p>;
-  } else {
-    const shown = causes.causes.slice(0, 3);
-    // Reasons show for the cause picked, or the first when none is.
-    const pickedIndex = shown.findIndex((c) => c.changes.at(-1)?.id === focus);
-    const openIndex = Math.max(0, pickedIndex);
-    const open = shown[openIndex];
-    body = (
-      <ol className="m-0 flex list-none flex-col gap-1 p-0">
-        {shown.map((cause, index) => {
-          const last = cause.changes.at(-1);
-          const node = last ? nodeFor(replay, last) : undefined;
-          const actor = last?.actor ?? 'unknown';
-          return (
-            <li key={cause.change_set_id}>
-              <button
-                type="button"
-                disabled={!node}
-                aria-pressed={index === openIndex}
-                onClick={() => {
-                  if (node && last) onPick(node.id, last.id);
-                }}
-                className="bg-tile enabled:hover:bg-hover aria-pressed:ring-accent flex w-full gap-2.5 rounded-lg px-3 py-1.5 text-left aria-pressed:ring-2"
-              >
-                <span className="text-accent font-semibold tabular-nums">{index + 1}</span>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span
-                    className={`${index === openIndex ? 'line-clamp-2' : 'truncate'} leading-tight font-semibold`}
-                    title={last?.summary}
-                  >
-                    {last?.summary}
-                  </span>
-                  {last && index === openIndex && (
-                    <span className="text-secondary text-t2 truncate tabular-nums" title={actor}>
-                      {formatClock(last.occurred_at)} ·{' '}
-                      {actor === 'unknown' ? 'who is unknown' : shortActor(actor)} ·{' '}
-                      {sourceLabels[last.source]}
-                    </span>
-                  )}
-                </span>
-                <span className="text-secondary text-t2 shrink-0 tabular-nums">
-                  {cause.score} pts
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ol>
-    );
-    why = open && (
-      <div className="text-secondary text-t2 leading-snug">
-        <p className="text-t1 m-0 mb-1 font-semibold">
-          Why cause {openIndex + 1} scored {open.score} points
-        </p>
-        {open.reasons.map((reason) => (
-          <div key={reason.rule} className="flex gap-1">
-            <span className="text-t3 w-8 shrink-0 tabular-nums">
-              {reason.points > 0 ? '+' : ''}
-              {reason.points}
-            </span>
-            <span className="min-w-0 break-words">{reason.text}</span>
-          </div>
-        ))}
-        {open.late && (
-          <p className="text-t3 m-0 mt-1">
-            Arrived after the alert fired, so a ranking at the time would have missed it
-          </p>
-        )}
-      </div>
-    );
-  }
-  return (
-    <section
-      aria-label="Likely causes"
-      className="bg-panel border-line flex flex-col gap-2 rounded-xl border px-3.5 py-3"
-    >
-      <div className="flex min-w-0 flex-col gap-2">
-        <div>
-          <h3 className="text-title m-0 leading-tight font-semibold">Likely causes</h3>
-          <div className="text-secondary text-t3">
-            Of “{incident.title}”, fired at {formatClock(incident.fired_at)}
-            {incident.resolved_at === undefined
-              ? ''
-              : `, resolved at ${formatClock(incident.resolved_at)}`}
-          </div>
-        </div>
-        {body}
-      </div>
-      {why}
-    </section>
-  );
-}
-
-function ThenAndNow({
+/**
+ * The picked card's details, floating over the map: what it is, how it is
+ * at the moment shown (and now, when that differs), every change to it in
+ * the window, and changes upstream of it.
+ */
+function Inspector({
   replay,
   changes,
   node,
@@ -1442,6 +1353,7 @@ function ThenAndNow({
   health,
   focus,
   onPick,
+  onClose,
 }: {
   replay: Replay;
   changes: Change[];
@@ -1450,17 +1362,17 @@ function ThenAndNow({
   health: boolean;
   focus: string | undefined;
   onPick: (node: string, change: string) => void;
+  onClose: () => void;
 }) {
   const end = ms(replay.end);
   const then = statusAt(replay, node, t);
   const now = statusAt(replay, node, end);
   const newest = (a: Change, b: Change) => ms(b.occurred_at) - ms(a.occurred_at);
-  const picked = changes.find((c) => c.id === focus && nodeFor(replay, c)?.id === node.id);
-  const last =
-    picked ??
-    changes
-      .filter((c) => ms(c.occurred_at) <= t && nodeFor(replay, c)?.id === node.id)
-      .sort(newest)[0];
+  /** Every change to this node in the window, oldest first. */
+  const mine = changes
+    .filter((c) => nodeFor(replay, c)?.id === node.id)
+    .sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at));
+  const picked = mine.find((c) => c.id === focus);
   const upstream = upstreamOf(replay.links, node.id);
   const above = changes
     .filter((c) => ms(c.occurred_at) <= t)
@@ -1472,100 +1384,83 @@ function ThenAndNow({
     .sort((a, b) => newest(a.change, b.change))
     .slice(0, 3);
   const names = new Map(replay.services.map((s) => [s.id, s.name]));
-  /** Every change to this node in the window, oldest first. */
-  const mine = changes
-    .filter((c) => nodeFor(replay, c)?.id === node.id)
-    .sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at));
+  const where = node.project === undefined ? node.kind : `${node.kind} in ${node.project}`;
 
   return (
     <aside
-      aria-label="Then and now"
-      className="bg-panel border-line flex min-w-0 flex-col gap-4 rounded-xl border px-3.5 py-3"
+      aria-label={`Details of ${node.name}`}
+      className="bg-panel/95 border-card-line absolute top-3 right-3 z-20 grid max-h-[calc(100%-24px)] w-[290px] content-start gap-2.5 overflow-auto rounded-xl border p-3.5 shadow-xl backdrop-blur-md max-md:static max-md:m-3 max-md:w-auto max-md:shadow-none"
     >
-      <div>
-        <h3 className="text-title m-0 leading-tight font-semibold">{node.name}</h3>
-        <div className="text-t3">{node.kind}</div>
-      </div>
+      <header className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5">
+        <span className="bg-tile grid size-[34px] place-items-center rounded-lg">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            className="stroke-t1 size-[18px] fill-none stroke-[1.4]"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d={kindIcon(node.kind)} />
+          </svg>
+        </span>
+        <div className="min-w-0">
+          <h3 className="text-title m-0 leading-tight font-semibold break-words">{node.name}</h3>
+          <p className="text-secondary text-t3 m-0">{where}</p>
+        </div>
+        <button
+          type="button"
+          aria-label="Close"
+          onClick={onClose}
+          className="hover:bg-hover text-t3 grid size-7 place-items-center rounded-md"
+        >
+          ×
+        </button>
+      </header>
       {health && (
-        <table className="w-full border-separate border-spacing-0">
-          <thead>
-            <tr className="text-t3 text-left">
-              <th scope="col" className="border-line w-[30%] border-b pr-2 pb-1.5 font-medium">
-                State
-              </th>
-              <th scope="col" className="border-line w-[35%] border-b pr-2 pb-1.5 font-medium">
-                At {clock(t)}
-              </th>
-              <th scope="col" className="border-line w-[35%] border-b pb-1.5 font-medium">
-                Latest, {clock(end)}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td className="border-line text-t2 border-b py-2 pr-2 align-top">Status</td>
-              <td
-                className={`border-line border-b py-2 pr-2 align-top font-semibold ${
-                  then.status === 'healthy' ? '' : statusText[then.status]
-                }`}
-              >
-                {then.text}
-              </td>
-              <td
-                className={`border-line border-b py-2 align-top ${
-                  now.status === 'healthy' ? '' : statusText[now.status]
-                }`}
-              >
-                {now.text}
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      )}
-      {last ? (
-        <div className="flex flex-col gap-2">
-          <div className="font-semibold">Changed at {formatClock(last.occurred_at)}</div>
-          <div className="text-t2">{last.summary}</div>
-          {diffLines(last.diff).length > 0 && (
-            <div className="border-line bg-well rounded-[10px] border px-3 py-2.5 font-mono text-xs leading-relaxed break-all">
-              {diffLines(last.diff).map((line, i) => (
-                <div key={i}>
-                  <span className="text-t3">{line.sign}</span> {line.text}
-                </div>
-              ))}
-            </div>
+        <div className="flex flex-col gap-0.5">
+          <p
+            className={`m-0 flex items-start gap-2 font-semibold ${
+              then.status === 'healthy' ? '' : statusText[then.status]
+            }`}
+          >
+            {then.status !== 'healthy' && <EventGlyph kind={then.status} />}
+            <span className="line-clamp-3" title={then.text}>
+              {then.status === 'healthy' ? 'Healthy' : statusWord[then.status]}: {then.text}
+            </span>
+          </p>
+          {(now.status !== then.status || now.text !== then.text) && (
+            <p className="text-secondary text-t3 m-0">
+              Latest, {clock(end)}:{' '}
+              {now.status === 'healthy' ? 'healthy' : statusWord[now.status].toLowerCase()},{' '}
+              {now.text}
+            </p>
           )}
-          <div className="text-t2 break-all">
-            {last.actor === 'unknown' ? 'Who made it is unknown' : `By ${last.actor}`}
-          </div>
-        </div>
-      ) : (
-        <div className="text-t3">
-          No changes to {node.name} up to {clock(t)}.
         </div>
       )}
-      <section aria-label={`Changes to ${node.name}`} className="flex flex-col gap-1.5">
-        <h4 className="m-0 font-semibold">Changes to {node.name}</h4>
+      <section aria-label={`Changes to ${node.name}`} className="flex flex-col gap-1">
+        <h4 className="text-secondary text-t3 m-0 font-semibold">Changes</h4>
         {mine.length ? (
           <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
             {mine.map((change) => {
               const later = ms(change.occurred_at) > t;
+              const open = change.id === picked?.id;
+              const lines = open ? diffLines(change.diff) : [];
               return (
                 <li key={change.id}>
                   <button
                     type="button"
-                    aria-pressed={change.id === last?.id}
+                    aria-pressed={open}
                     onClick={() => {
                       onPick(node.id, change.id);
                     }}
-                    className={`hover:bg-hover aria-pressed:bg-tint flex w-full gap-2 rounded-md px-2 py-1 text-left ${
+                    className={`hover:bg-hover aria-pressed:bg-tint flex w-full gap-2.5 rounded-md px-1.5 py-1 text-left ${
                       later ? 'opacity-50' : ''
                     }`}
                   >
                     <span className="text-t3 tabular-nums">{formatClock(change.occurred_at)}</span>
                     <span className="min-w-0">
                       <span className="line-clamp-2">{change.summary}</span>
-                      <span className="text-secondary text-t3">
+                      <span className="text-secondary text-t3 block">
                         {change.actor === 'unknown'
                           ? 'who is unknown'
                           : `by ${shortActor(change.actor)}`}
@@ -1573,21 +1468,27 @@ function ThenAndNow({
                       </span>
                     </span>
                   </button>
+                  {lines.length > 0 && (
+                    <div className="border-line bg-well mt-1 rounded-lg border px-2.5 py-2 font-mono text-xs leading-relaxed break-all">
+                      {lines.map((line, i) => (
+                        <div key={i}>
+                          <span className="text-t3">{line.sign}</span> {line.text}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </li>
               );
             })}
           </ol>
         ) : (
-          <p className="text-t3 m-0">No changes in this window.</p>
+          <p className="text-t3 m-0">No changes in the last 2 hours.</p>
         )}
-        <a href="?screen=changes" className="text-accent self-start font-semibold hover:underline">
-          Open in Changes
-        </a>
       </section>
       {above.length > 0 && (
-        <section aria-label="Upstream changes" className="flex flex-col gap-1.5">
-          <h4 className="m-0 font-semibold">Upstream changes</h4>
-          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+        <section aria-label="Upstream changes" className="flex flex-col gap-1">
+          <h4 className="text-secondary text-t3 m-0 font-semibold">Upstream</h4>
+          <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
             {above.map(({ change, node: at, path }) => (
               <li key={change.id}>
                 <button
@@ -1595,21 +1496,24 @@ function ThenAndNow({
                   onClick={() => {
                     onPick(at.id, change.id);
                   }}
-                  className="bg-tile hover:bg-hover flex w-full flex-col gap-0.5 rounded-lg px-3 py-2 text-left"
+                  className="hover:bg-hover flex w-full gap-2.5 rounded-md px-1.5 py-1 text-left"
                 >
-                  <span className="leading-tight">
-                    <span className="text-t2 tabular-nums">{formatClock(change.occurred_at)}</span>{' '}
-                    {change.summary}
-                  </span>
-                  <span className="text-secondary text-t3">
-                    {path.map((id) => names.get(id) ?? id).join(' → ')}
+                  <span className="text-t3 tabular-nums">{formatClock(change.occurred_at)}</span>
+                  <span className="min-w-0">
+                    <span className="line-clamp-2">{change.summary}</span>
+                    <span className="text-secondary text-t3 block">
+                      {path.map((id) => names.get(id) ?? id).join(' → ')}
+                    </span>
                   </span>
                 </button>
               </li>
             ))}
-          </ul>
+          </ol>
         </section>
       )}
+      <a href="?screen=changes" className="text-accent self-start font-semibold hover:underline">
+        Open in Changes
+      </a>
     </aside>
   );
 }
@@ -1982,7 +1886,7 @@ function Shortcuts({ onPlay, onStep }: { onPlay: () => void; onStep: (dir: 1 | -
 }
 
 /** An event in words, with who made it when it was a change. */
-function describeEvent(event: ReplayEvent): string {
+export function describeEvent(event: ReplayEvent): string {
   switch (event.kind) {
     case 'alert':
       return `Alert fired: ${event.text}`;
@@ -2009,7 +1913,7 @@ const EVENT_GLYPH: Record<EventKind, { d: string; tone: string }> = {
 };
 
 /** A small round mark for the kind of an event; the words beside it say the same. */
-function EventGlyph({ kind }: { kind: EventKind }) {
+export function EventGlyph({ kind }: { kind: EventKind }) {
   const { d, tone } = EVENT_GLYPH[kind];
   return (
     <svg

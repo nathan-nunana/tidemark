@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
 import { type Gap, formatClock } from './changes.ts';
@@ -419,9 +419,10 @@ describe('Replay screen', () => {
     stubReplay(Response.json(testReplay), [revoke]);
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: /^orders-db-sg/ }));
-    const list = screen.getByRole('region', { name: 'Changes to orders-db-sg' });
+    const details = screen.getByRole('complementary', { name: 'Details of orders-db-sg' });
+    const list = within(details).getByRole('region', { name: 'Changes to orders-db-sg' });
     expect(list).toHaveTextContent('RevokeSecurityGroupIngress');
-    expect(within(list).getByRole('link', { name: 'Open in Changes' })).toHaveAttribute(
+    expect(within(details).getByRole('link', { name: 'Open in Changes' })).toHaveAttribute(
       'href',
       '?screen=changes',
     );
@@ -501,9 +502,9 @@ describe('Replay screen', () => {
       'aria-pressed',
       'true',
     );
-    const panel = screen.getByRole('complementary', { name: 'Then and now' });
+    const panel = screen.getByRole('complementary', { name: 'Details of orders-db-sg' });
     expect(panel).toHaveTextContent('- ingress.tcp-5432-cluster-nodes');
-    expect(panel).toHaveTextContent('By arn:aws:sts::111122223333:assumed-role/platform-admin');
+    expect(panel).toHaveTextContent('by platform-admin');
   });
 
   it('replays changes alone without the demo', async () => {
@@ -575,18 +576,25 @@ describe('Replay screen', () => {
       'Orders is failing its health check',
     );
     expect(screen.getByRole('button', { name: /^orders/ })).toHaveTextContent('Named in an alert');
-    const causes = screen.getByRole('region', { name: 'Likely causes' });
-    const first = await within(causes).findByRole('button', { name: /orders-config/ });
-    expect(first).toHaveAttribute('aria-pressed', 'true');
-    expect(causes).toHaveTextContent('Why cause 1 scored 71 points');
-    expect(causes).toHaveTextContent('+50Changed orders, the service that alerted');
-    expect(causes).toHaveTextContent('Arrived after the alert fired');
-    expect(screen.getByRole('heading', { level: 2 }).nextSibling).toHaveTextContent(
-      'Most likely: ConfigMap orders-config: pool 20 → 2',
-    );
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 2 }).nextSibling).toHaveTextContent(
+        'Most likely: ConfigMap orders-config: pool 20 → 2',
+      );
+    });
     expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
       'Alert fired: Orders is failing its health check',
     );
+
+    // The Alerts screen answers first, then ranks the causes with their points.
+    fireEvent.click(screen.getByRole('button', { name: /^Alerts/ }));
+    const answer = await screen.findByRole('region', { name: 'Most likely cause' });
+    expect(answer).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
+    expect(within(answer).getByLabelText('71 points out of 100')).toBeInTheDocument();
+    const ranked = screen.getByRole('list', { name: 'Likely causes, ranked' });
+    const first = within(ranked).getByRole('button', { name: /orders-config/ });
+    expect(first).toHaveAttribute('aria-pressed', 'true');
+    expect(first).toHaveTextContent('Changed orders, the service that alerted +50');
+    expect(first).toHaveTextContent('Arrived late');
   });
 
   it('shows a failing workload from the health an agent reported', async () => {
@@ -664,9 +672,41 @@ describe('Replay screen', () => {
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
       'Resolved: Checkout is failing',
     );
-    expect(screen.getByRole('region', { name: 'Likely causes' })).toHaveTextContent(
+    fireEvent.click(screen.getByRole('button', { name: /^Alerts/ }));
+    expect(await screen.findByRole('region', { name: 'Most likely cause' })).toHaveTextContent(
       "This alert wasn't stored",
     );
+  });
+
+  it("opens a card's details over the map, and closes them on a second click", async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const card = await screen.findByRole('button', { name: /^orders-db-sg/ });
+    fireEvent.click(card);
+    const details = screen.getByRole('complementary', { name: 'Details of orders-db-sg' });
+    expect(details).toHaveTextContent('Failing: Port 5432 closed');
+    fireEvent.click(card);
+    expect(
+      screen.queryByRole('complementary', { name: 'Details of orders-db-sg' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('counts changes in the sidebar and tells how an alert spread', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const nav = screen.getByRole('navigation', { name: 'Screens' });
+    await waitFor(() => {
+      expect(within(nav).getByRole('button', { name: /^Changes/ })).toHaveTextContent('Changes1');
+    });
+    fireEvent.click(within(nav).getByRole('button', { name: /^Alerts/ }));
+    const spread = await screen.findByRole('region', { name: 'How it spread' });
+    const steps = within(spread)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(steps[0]).toContain('orders-db-sg');
+    expect(steps[0]).toContain('Port 5432 closed');
+    expect(steps.some((step) => step.includes('AlertCheckout is failing'))).toBe(true);
+    expect(steps.at(-1)).toContain('Resolved: Checkout is failing');
   });
 
   it('opens at a change from "Replay from here" on the Changes screen', async () => {

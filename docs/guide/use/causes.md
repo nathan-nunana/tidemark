@@ -1,6 +1,6 @@
 # Likely causes
 
-While an alert fires, Replay lists the changes most likely to have caused it, best first. Each entry shows the change's latest event, its source and time, who made it, and its score in points. The first one, or the one you click, also lists the rules it met. Clicking an entry selects the service it changed.
+The [Alerts](alerts.md) screen lists the changes most likely to have caused each alert, best first. Each entry shows the change's latest event, its time, who made it, its score in points, and a chip for each rule it met. Replay names the first in its banner and tags its card on the map.
 
 In the demo the first cause reads:
 

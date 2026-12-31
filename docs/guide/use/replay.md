@@ -31,15 +31,15 @@ The banner says, at the slider's time:
 
 If no agent reports health yet, it says so, and Replay shows changes without colours.
 
-## Then and now
+## A card's details
 
-Click a card to see that service on the right. The table compares its status at the slider's time with its latest status, so you can tell whether something you're looking at is still broken. Under it is the last change to the service up to that time, with its diff and who made it. When a source can't say who made it, it reads "Who made it is unknown"; see [why the actor is unknown](changes.md#who-made-it).
+Click a card to open its details over the corner of the map; click it again, or **×**, to close them. They name the card and its app, then its status at the slider's time, with its latest status under it when that differs, so you can tell whether something you're looking at is still broken.
 
-**Changes to** lists every change to the service in the window, with changes after the slider's time faded; click one to see it, or **Open in Changes** for the full list. **Upstream changes** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. Click one to select it.
+**Changes** lists every change to it in the window, with who made it and changes after the slider's time faded. Click one to see its diff. When a source can't say who made it, it reads "who is unknown"; see [why the actor is unknown](changes.md#who-made-it). **Upstream** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. **Open in Changes** goes to the full list.
 
 ## Likely causes
 
-While an alert fires, the panel above the map ranks the changes before it. The top 3 show, numbered, and the same numbers appear on the timeline markers. See [Likely causes](causes.md) for how to read them.
+While an alert fires, the banner names its most likely cause and the map tags that card. The top 3 are numbered on the timeline markers, and the [Alerts](alerts.md) screen ranks them with their points. See [Likely causes](causes.md) for how to read them.
 
 ## Share a moment
 
