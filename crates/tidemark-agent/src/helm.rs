@@ -412,8 +412,12 @@ fn name_and_version(secret: &Secret) -> Option<(String, u32)> {
 /// [`MAX_NODES`] objects, lists and leaves, whose paths take at most
 /// [`MAX_PATH_BYTES`] in all. Reads the text and stops once either is passed.
 fn small_enough(config: &RawValue) -> bool {
+    small_text(config.get())
+}
+
+fn small_text(config: &str) -> bool {
     let mut budget = Budget::default();
-    let mut reader = serde_json::Deserializer::from_str(config.get());
+    let mut reader = serde_json::Deserializer::from_str(config);
     Counter {
         budget: &mut budget,
         path: 0,
@@ -527,7 +531,13 @@ impl Visitor<'_> for KeyLength {
         f.write_str("a key")
     }
 
-    fn visit_str<E>(self, key: &str) -> Result<usize, E> {
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<usize, E> {
+        // serde_json's `Value` reads the string under such a key as JSON,
+        // which this count would not see. serde_json refuses the key in raw
+        // values too, but the cap shouldn't rest on that.
+        if key.starts_with("$serde_json::private::") {
+            return Err(E::custom("serde_json's private key"));
+        }
         Ok(key.len())
     }
 }
@@ -799,7 +809,7 @@ pub(crate) mod tests {
     }
 
     fn small(values: &Value) -> bool {
-        small_enough(&serde_json::value::to_raw_value(values).unwrap())
+        small_enough(&RawValue::from_string(values.to_string()).unwrap())
     }
 
     #[test]
@@ -815,6 +825,17 @@ pub(crate) mod tests {
             deep = json!({ long.clone(): deep });
         }
         assert!(!small(&deep));
+        // serde_json's `Value` parses the string under its private key as
+        // JSON, which the count would not see. Its reader refuses the key
+        // in a release, escaped or not, and so does the count.
+        let hidden = format!(
+            r#"{{"\u0024serde_json::private::RawValue": "[{}0]"}}"#,
+            "0,".repeat(20_000)
+        );
+        assert!(serde_json::from_str::<Value>(&hidden).unwrap().is_array());
+        assert!(RawValue::from_string(hidden.clone()).is_err());
+        assert!(!small_text(&hidden));
+        assert!(small(&json!({ "$serde_json": 1 })));
         // Control characters count at their escaped size.
         let control = "\u{1}".repeat(1 << 16);
         assert!(!small(&json!({ control.clone(): { control: 1 } })));
