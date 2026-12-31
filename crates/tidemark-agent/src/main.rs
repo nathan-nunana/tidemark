@@ -57,8 +57,9 @@ struct Args {
     #[arg(long, env = "TIDEMARK_CLUSTER")]
     cluster: String,
 
-    /// Key for the keyed hashes of `ConfigMap` values, at least 32 bytes. Use
-    /// the same key across restarts, or every `ConfigMap` looks changed.
+    /// Key for the keyed hashes of `ConfigMap` values, at least 32 bytes. The
+    /// hashes stay in memory, so a new key takes effect at the next restart
+    /// without marking anything changed.
     #[arg(long, env = "TIDEMARK_HMAC_KEY", hide_env_values = true)]
     hmac_key: String,
 
