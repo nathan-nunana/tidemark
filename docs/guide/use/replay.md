@@ -12,7 +12,7 @@ Teal marks what you selected and what changed. Red and amber mark trouble, and t
 
 The card's text gives the counts and the first Warning Event that explains them, such as `0 of 1 ready: Failed to pull image …`.
 
-When your services name the app they belong to, each app gets a box with its own cluster box inside, and the apps with trouble in the window come first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
+When your services name the app they belong to, each app gets a box with its own cluster box inside, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
 
 A card that changed in the last 3 minutes of replay time gets a teal **Changed** tag with the time. Links between services come from the [services file](../alerts/service-links.md). A link is teal when it touches the selected card, and dashed red or amber when both ends are unhealthy, moving the way the failure spreads. While an alert fires, the links from the selected card to the alerting service are drawn thicker and the others fade.
 

@@ -106,29 +106,22 @@ function linkPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
   };
 }
 
-/** The space between the boxes and the first lane a link between apps
- * takes outside them, and between lanes. */
-const CROSS_TURN = 12;
-const CROSS_LANE = 6;
-
 /**
- * A link between two apps' boxes, routed round the boxes in between. It
- * drops from the bottom of its card into the gap below the row, runs out
- * past the right edge of the boxes, along its own lane there to the other
- * app, back in along the gap above the other card's row, and down into
- * the top of that card.
+ * A link between two apps' boxes: a curve straight from one card to the
+ * other, leaving the side that faces it and arriving at the other's. It
+ * may cross a box on the way, which reads better than a detour round it.
  */
-function crossPath(a: MapService, b: MapService, lane: number, { cardW, x, y }: Geometry) {
-  // Nearer the card than the middle of the gap, so a run along the first
-  // or last row doesn't sit on the cluster box's dashed edge.
-  const off = 8;
+function crossPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
+  const down = y(b) > y(a);
   const x1 = x(a) + cardW / 2;
-  const y1 = y(a) + CARD_H;
+  const y1 = down ? y(a) + CARD_H : y(a);
   const x2 = x(b) + cardW / 2;
+  const y2 = down ? y(b) - 2 : y(b) + CARD_H + 2;
+  const bend = Math.max(40, Math.abs(y2 - y1) / 2) * (down ? 1 : -1);
   return {
     x1,
     y1,
-    d: `M ${n(x1)} ${n(y1)} V ${n(y1 + off)} H ${n(lane)} V ${n(y(b) - off)} H ${n(x2)} V ${n(y(b) - 2)}`,
+    d: `M ${n(x1)} ${n(y1)} C ${n(x1)} ${n(y1 + bend)} ${n(x2)} ${n(y2 - bend)} ${n(x2)} ${n(y2)}`,
   };
 }
 
@@ -605,7 +598,9 @@ function ServiceMap({
   // One band per app, stacked; without apps, one band and no box.
   const names = [...new Set(replay.services.flatMap((s) => (s.project ? [s.project] : [])))];
   const grouped = names.length > 0;
-  // Apps with trouble anywhere in the window come first. The order holds
+  // Apps linked to other apps come first, with trouble anywhere in the
+  // window first among them, then the shared group they lean on, then apps
+  // that stand alone, so links between apps stay short. The order holds
   // while the replay plays, so boxes don't move under the reader.
   const troubled = new Set(
     [...replay.health, ...replay.alerts].flatMap((e) => {
@@ -613,7 +608,15 @@ function ServiceMap({
       return project ? [project] : [];
     }),
   );
-  const rank = (name: string) => (troubled.has(name) ? 0 : name === SHARED ? 2 : 1);
+  const linked = new Set(
+    replay.links.flatMap(([from, to]) => {
+      const a = byId.get(from)?.project;
+      const b = byId.get(to)?.project;
+      return a && b && a !== b ? [a, b] : [];
+    }),
+  );
+  const rank = (name: string) =>
+    name === SHARED ? 2 : (linked.has(name) ? 0 : 3) + (troubled.has(name) ? 0 : 1);
   names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   let next = TOP;
   const bands = (grouped ? names : [undefined]).map((name) => {
@@ -635,21 +638,12 @@ function ServiceMap({
     y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
   };
   const { x, y } = geometry;
-  // The boxes' width; links between apps take lanes to the right of it.
-  const inner = PAD * 2 + (columns - 1) * columnW + cardW;
-  const crossing = replay.links.filter(([from, to]) => {
+  const width = PAD * 2 + (columns - 1) * columnW + cardW;
+  const across = (from: string, to: string) => {
     const a = bandOf.get(from);
     const b = bandOf.get(to);
     return grouped && a !== undefined && b !== undefined && a !== b;
-  });
-  // Short hops take the lanes nearest the boxes, so lanes cross less.
-  const span = ([from, to]: readonly [string, string]) =>
-    Math.abs((bandOf.get(from)?.top ?? 0) - (bandOf.get(to)?.top ?? 0));
-  crossing.sort((p, q) => span(p) - span(q));
-  const laneOf = new Map(
-    crossing.map(([from, to], i) => [`${from}>${to}`, inner + CROSS_TURN + i * CROSS_LANE]),
-  );
-  const width = inner + (crossing.length ? CROSS_TURN + crossing.length * CROSS_LANE : 0);
+  };
   const height = next - (grouped ? GROUP_GAP : 0) + PAD;
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
@@ -671,8 +665,7 @@ function ServiceMap({
         ? 'selected'
         : 'edge';
     const onChain = chain.has(`${from}>${to}`);
-    const lane = laneOf.get(`${from}>${to}`);
-    const path = lane === undefined ? linkPath(a, b, geometry) : crossPath(a, b, lane, geometry);
+    const path = across(from, to) ? crossPath(a, b, geometry) : linkPath(a, b, geometry);
     return [{ from, to, tone, onChain, ...path }];
   });
   links.sort(
@@ -735,7 +728,7 @@ function ServiceMap({
                     className="border-card-line bg-side/60 absolute rounded-2xl border"
                     style={{
                       left: `${String(PAD - 20)}px`,
-                      width: `${String(inner - 2 * (PAD - 20))}px`,
+                      width: `${String(width - 2 * (PAD - 20))}px`,
                       top: `${String(band.top)}px`,
                       height: `${String(band.h)}px`,
                     }}

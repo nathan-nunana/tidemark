@@ -377,7 +377,7 @@ describe('Replay screen', () => {
     expect(app).toHaveTextContent('Failing');
   });
 
-  it('routes a link between apps outside their boxes', async () => {
+  it('draws a link between apps as a direct curve', async () => {
     stubReplay(
       Response.json({
         ...testReplay,
@@ -388,16 +388,13 @@ describe('Replay screen', () => {
       }),
     );
     render(<App />);
-    const app = await screen.findByRole('region', { name: 'App store' });
-    const right = parseFloat(app.style.left) + parseFloat(app.style.width);
+    await screen.findByRole('region', { name: 'App store' });
     const map = screen.getByRole('region', { name: 'Service map' });
-    const paths = Array.from(map.querySelectorAll<SVGPathElement>('path[marker-end]'));
-    const reach = paths.map((path) => {
-      const values = (path.getAttribute('d') ?? '').split(' ');
-      return Math.max(...values.filter((v) => /^\d/.test(v)).map(Number));
-    });
-    // orders-db (data) to checkout (store) runs past the boxes' right edge.
-    expect(Math.max(...reach)).toBeGreaterThan(right);
+    const curves = Array.from(map.querySelectorAll('path[marker-end]')).filter((path) =>
+      (path.getAttribute('d') ?? '').includes(' C '),
+    );
+    // orders-db (data) to checkout (store) is the one link between apps.
+    expect(curves).toHaveLength(1);
   });
 
   it('plays from the start of the incident when opened at the alert', async () => {
