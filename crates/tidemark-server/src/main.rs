@@ -629,8 +629,7 @@ async fn expire_old_changes(store: store::Store, retention: Arc<retention::Reten
         if let Err(err) = store.expire_pending_actors(day_ago).await {
             tracing::error!(error = format!("{err:#}"), "could not expire held actors");
         }
-        let now = time::OffsetDateTime::now_utc();
-        if let Err(err) = store.expire_sign_ins(now, now - auth::LOGIN_LIFETIME).await {
+        if let Err(err) = store.expire_sessions(time::OffsetDateTime::now_utc()).await {
             tracing::error!(error = format!("{err:#}"), "could not expire sessions");
         }
     }

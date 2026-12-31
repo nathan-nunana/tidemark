@@ -66,7 +66,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | --- | --- | --- | --- | --- |
 | TB1 | Browser to read listener | Session cookie: 32 random bytes, stored as SHA-256, 12 hours, `__Host-`, Secure, HttpOnly, SameSite=Lax over HTTPS | `require_reader` on every read route, team scope in SQL with bound values or in Rust filters, 404 outside scope | Without OIDC the listener must be loopback and the Host header a loopback name. TLS is the Ingress's job |
 | TB2 | `tm` and `tm mcp` to read listener | Agent token, looked up by SHA-256 in the teams file | Union of the agent's teams, never admin | `tm` refuses plain HTTP off loopback and doesn't follow redirects |
-| TB3 | Server to OIDC provider | PKCE S256, single-use state tied to a cookie, nonce, `at_hash` | Groups claim maps to teams | Redirects not followed. Callback always lands on `/` |
+| TB3 | Server to OIDC provider | PKCE S256, state, nonce and verifier held in the browser's login cookie, `at_hash` | Groups claim maps to teams | Redirects not followed. Callback always lands on `/` |
 | TB4 | Agent to intake | Each cluster's own ingest token, known to the server by its hash (`--senders-file`); the older shared `--ingest-token` still works | A cluster's token writes only its own cluster's changes, actors, heartbeats and health, from agent sources only. The actor of a Kubernetes change is still whatever its own agent says | H2 fixed; see M1 |
 | TB5 | Webhooks and CI to intake | GitHub and PagerDuty: HMAC. Alertmanager, Grafana: shared bearer secrets, compared in constant time. GitLab and Terraform: a secret per hook or CI job from the senders file, or the older shared one | With the senders file, a GitLab secret sends only for its paths and a Terraform token only for its AWS accounts. The actor inside them is still what the sender says | Body limits per route. Intake serves no read routes |
 | TB6 | SQS to server | IAM on the queue, queue policy pinned to the rule's ARN | The rule and the server accept only an `aws.` source, which `PutEvents` can't send | Request parameters are never stored. M2 fixed |
@@ -86,7 +86,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN; `aws.` source required by the rule and the server | Fixed: M2 |
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Secrets bound to paths and accounts in the senders file | Fixed: M3, unless the shared secrets are still set; actors within a sender's own part are as claimed |
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | 31-day window on every read, row limits on alerts and health, no query for a reader in no team | Fixed: M4 |
-| T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Rows expire after 10 minutes | Yes: M5 |
+| T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Pending sign-ins live in the browser's login cookie; nothing is written | Fixed: M5 |
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | Error logged | Yes: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read | Yes: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
@@ -188,6 +188,8 @@ Scenario: With sign-in on and the read listener reachable, each unauthenticated 
 Fix: Keep state, nonce and the PKCE verifier in a signed, encrypted login cookie instead of the database, or cap pending logins and rate-limit per client.
 
 Verify: A test calling `login` past the cap expects 429, or expects the row count to stay at the cap.
+
+Status: fixed on the `docs/security-review` branch. `login` writes nothing: the state, nonce and PKCE verifier go into the `tidemark_login` cookie (HttpOnly, SameSite=Lax, Secure over HTTPS, 10 minutes), and the callback reads them back from it and clears it (`auth.rs` `Login`). Migration 0015 drops the `logins` table. I chose this over a cap, because anyone could fill a cap and lock real users out of sign-in for 10 minutes. The cookie is neither signed nor encrypted, which needs a server key and a new crate. A forged value only affects the browser that holds it. Tidemark is a confidential client with a client secret, so the verifier is defence in depth. Signing in someone else's browser still needs cookie tossing, as before (L2). The state is no longer single-use on the server: the provider's codes are single-use, and the callback clears the cookie. Tests cover the cookie round-trip, forged and short cookies, and a cookie from another sign-in.
 
 ### [MEDIUM] M6: The read audit log fails open
 
@@ -368,7 +370,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M2 forged CloudTrail events | Fixed | Maintainers | Done |
 | M3 shared GitLab and Terraform secrets | Fixed with the senders file; claimed actors within a sender's own part remain | Maintainers | CI OIDC tokens if teams ask |
 | M4 unbounded reads | Fixed | Maintainers | Done |
-| M5 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M5 | Fixed | Maintainers | v0.3.0 |
+| M6, M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 

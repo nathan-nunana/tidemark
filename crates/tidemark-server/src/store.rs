@@ -249,14 +249,6 @@ pub struct Alert {
     pub ended_at: Option<OffsetDateTime>,
 }
 
-/// A sign-in that is waiting for the identity provider's answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Login {
-    pub state: String,
-    pub nonce: String,
-    pub pkce_verifier: String,
-}
-
 /// A signed-in user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -1013,42 +1005,6 @@ impl Store {
             .collect()
     }
 
-    /// Remembers a sign-in until the identity provider sends the user back.
-    pub async fn start_login(&self, login: &Login, now: OffsetDateTime) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO logins (state, nonce, pkce_verifier, created_at) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(&login.state)
-        .bind(&login.nonce)
-        .bind(&login.pkce_verifier)
-        .bind(unix_millis(now))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Takes the sign-in that `state` names, if it started after `started_after`.
-    /// It can only be taken once.
-    pub async fn take_login(
-        &self,
-        state: &str,
-        started_after: OffsetDateTime,
-    ) -> anyhow::Result<Option<Login>> {
-        let row: Option<(String, String, i64)> = sqlx::query_as(
-            "DELETE FROM logins WHERE state = $1 RETURNING nonce, pkce_verifier, created_at",
-        )
-        .bind(state)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row
-            .filter(|(_, _, created_at)| *created_at > unix_millis(started_after))
-            .map(|(nonce, pkce_verifier, _)| Login {
-                state: state.to_owned(),
-                nonce,
-                pkce_verifier,
-            }))
-    }
-
     pub async fn create_session(
         &self,
         token_hash: &str,
@@ -1100,18 +1056,9 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes expired sessions and sign-ins that started before `logins_before`.
-    pub async fn expire_sign_ins(
-        &self,
-        now: OffsetDateTime,
-        logins_before: OffsetDateTime,
-    ) -> anyhow::Result<()> {
+    pub async fn expire_sessions(&self, now: OffsetDateTime) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
             .bind(unix_millis(now))
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM logins WHERE created_at <= $1")
-            .bind(unix_millis(logins_before))
             .execute(&self.pool)
             .await?;
         Ok(())
