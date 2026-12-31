@@ -5,7 +5,7 @@
 //! only what their teams cover, and every request under `/v1` is recorded in
 //! the read audit log.
 
-use std::{future::Future, pin::Pin};
+use std::{fmt, future::Future, pin::Pin};
 
 use anyhow::Context;
 use axum::{
@@ -96,7 +96,6 @@ type GroupsIdToken =
     IdToken<Groups, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
 
 /// Settings for signing in, from the command line.
-#[derive(Debug)]
 pub struct OidcSettings {
     pub issuer: String,
     pub client_id: String,
@@ -104,6 +103,20 @@ pub struct OidcSettings {
     pub public_url: Url,
     pub scopes: Vec<String>,
     pub teams: Teams,
+}
+
+// Written by hand so the client secret never reaches a log line.
+impl fmt::Debug for OidcSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcSettings")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***")
+            .field("public_url", &self.public_url)
+            .field("scopes", &self.scopes)
+            .field("teams", &self.teams)
+            .finish()
+    }
 }
 
 /// Sign-in through one OIDC provider.
@@ -733,6 +746,37 @@ pub(crate) mod tests {
 
     /// An `Oidc` built from fixed metadata, for tests that never reach the
     /// provider.
+    const CLIENT_SECRET: &str = "oidc-client-secret-7f3a";
+
+    #[tokio::test]
+    async fn debug_output_names_no_secret() {
+        let mut state = AppState::new(crate::store::tests::memory_store().await, None);
+        state.ingest_token = Some("ingest-token-7f3a".into());
+        state.alert_token = Some("alert-token-7f3a".into());
+        state.terraform_token = Some("terraform-token-7f3a".into());
+        state.gitlab_secret = Some("gitlab-secret-7f3a".into());
+        state.github_secret = Some("github-secret-7f3a".into());
+        state.pagerduty_secret = Some("pagerduty-secret-7f3a".into());
+        state.oidc = Some(Arc::new(offline(Teams::default(), "https://tm.test")));
+        let printed = format!("{state:?}");
+        assert!(!printed.contains("7f3a"), "{printed}");
+        assert!(
+            printed.contains(r#"ingest_token: Some("***")"#),
+            "{printed}"
+        );
+
+        let settings = OidcSettings {
+            issuer: "https://idp.test".into(),
+            client_id: "tidemark".into(),
+            client_secret: CLIENT_SECRET.into(),
+            public_url: Url::parse("https://tm.test").unwrap(),
+            scopes: Vec::new(),
+            teams: Teams::default(),
+        };
+        let printed = format!("{settings:?}");
+        assert!(!printed.contains("7f3a"), "{printed}");
+    }
+
     pub(crate) fn offline(teams: Teams, public_url: &str) -> Oidc {
         let metadata = CoreProviderMetadata::new(
             IssuerUrl::new("https://idp.test".into()).unwrap(),
@@ -746,7 +790,7 @@ pub(crate) mod tests {
         let settings = OidcSettings {
             issuer: "https://idp.test".into(),
             client_id: "tidemark".into(),
-            client_secret: "secret".into(),
+            client_secret: CLIENT_SECRET.into(),
             public_url: Url::parse(public_url).unwrap(),
             scopes: vec!["openid".into(), "email".into(), "groups".into()],
             teams,

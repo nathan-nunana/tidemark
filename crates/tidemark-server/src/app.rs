@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -16,7 +16,7 @@ use crate::{
     services::Services, store::Store, ui,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     pub store: Store,
     pub redactor: Arc<Redactor>,
@@ -50,6 +50,28 @@ pub struct AppState {
     pub ranking: Arc<Rules>,
     /// Where alerts' likely causes are posted. Off without a channel.
     pub notifier: Option<Arc<Notifier>>,
+}
+
+// Written by hand so no token or secret reaches a log line: each shows only
+// whether it is set.
+impl fmt::Debug for AppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = |secret: &Option<Arc<str>>| secret.as_ref().map(|_| "***");
+        f.debug_struct("AppState")
+            .field("store", &self.store)
+            .field("ingest_token", &set(&self.ingest_token))
+            .field("senders", &self.senders)
+            .field("alert_token", &set(&self.alert_token))
+            .field("terraform_token", &set(&self.terraform_token))
+            .field("gitlab_secret", &set(&self.gitlab_secret))
+            .field("github_secret", &set(&self.github_secret))
+            .field("pagerduty_secret", &set(&self.pagerduty_secret))
+            .field("demo", &self.demo.is_some())
+            .field("oidc", &self.oidc)
+            .field("cloudtrail", &self.cloudtrail)
+            .field("notifier", &self.notifier)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppState {

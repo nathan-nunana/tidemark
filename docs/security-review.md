@@ -361,7 +361,7 @@ Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_l
 
 ## 7. Hardening suggestions
 
-- Write `Debug` by hand for `AppState` and `OidcSettings`, which derive it over raw tokens and the client secret.
+- Write `Debug` by hand for `AppState` and `OidcSettings`, which derive it over raw tokens and the client secret. Done on the `fix/audit-reader-names` branch: secrets print as `***`, and `debug_output_names_no_secret` checks both, with sign-in on.
 - Add `--*-file` variants for every secret flag, since flags show in `ps`.
 - Refuse secrets and tokens shorter than 32 bytes, and document that agent tokens need high entropy because their unsalted SHA-256 sits in a ConfigMap.
 - Limit the length of actor, action, target fields, links and diff size on ingest, and run the redactor over `actor`.
