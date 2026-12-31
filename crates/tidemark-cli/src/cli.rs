@@ -305,17 +305,26 @@ fn inert(value: &mut Value) {
 }
 
 /// Runs `clean` over every string in `value`, keys included. Two keys that
-/// clean to the same text are both kept, the later one marked.
+/// clean to the same text are both kept, the later ones numbered (`a\u{FFFD}2`).
 pub fn inert_with(value: &mut Value, clean: &impl Fn(&str) -> String) {
     match value {
         Value::String(text) => *text = clean(text),
         Value::Array(items) => items.iter_mut().for_each(|item| inert_with(item, clean)),
         Value::Object(fields) => {
+            let mut last: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for (key, mut item) in std::mem::take(fields) {
                 inert_with(&mut item, clean);
                 let mut key = clean(&key);
-                while fields.contains_key(&key) {
-                    key.push('\u{FFFD}');
+                if fields.contains_key(&key) {
+                    let n = last.entry(key.clone()).or_insert(1);
+                    key = loop {
+                        *n += 1;
+                        let numbered = format!("{key}\u{FFFD}{n}");
+                        if !fields.contains_key(&numbered) {
+                            break numbered;
+                        }
+                    };
                 }
                 fields.insert(key, item);
             }
@@ -325,27 +334,59 @@ pub fn inert_with(value: &mut Value, clean: &impl Fn(&str) -> String) {
 }
 
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if hides(c) { '\u{FFFD}' } else { c })
-        .collect()
+    clean_keeping(text, |_| false)
 }
 
-/// Control characters, C0 and C1, the bidirectional marks, embeddings,
-/// overrides and isolates, which reorder text, and the invisible format
-/// characters a reader can't see but a model reads: soft hyphens, zero-width
-/// spaces and joiners, line and paragraph separators, word joiners and
-/// invisible operators, byte-order marks, interlinear annotations and tags.
+/// Replaces each character that `hides`, unless `keep` allows it. One U+FE0F
+/// right after a visible non-ASCII character stays, so an emoji keeps its
+/// colour; a run of variation selectors, which can carry hidden bytes, doesn't.
+pub fn clean_keeping(text: &str, keep: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut previous: Option<char> = None;
+    for c in text.chars() {
+        let emoji_style = c == '\u{FE0F}' && previous.is_some_and(|p| !p.is_ascii() && !hides(p));
+        out.push(if hides(c) && !keep(c) && !emoji_style {
+            '\u{FFFD}'
+        } else {
+            c
+        });
+        previous = Some(c);
+    }
+    out
+}
+
+/// Control characters (C0 and C1), and every character Unicode calls default
+/// ignorable or a format character: bidi marks, embeddings, overrides and
+/// isolates, which reorder text, and the ones a reader can't see but a model
+/// reads, such as soft hyphens, zero-width spaces and joiners, fillers,
+/// variation selectors, byte-order marks, interlinear annotations and tags.
 pub fn hides(c: char) -> bool {
     let invisible = matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1345F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
     );
     c.is_control() || invisible
@@ -436,6 +477,40 @@ mod tests {
              Dec 30 10:00  Argo CD     argocd                            Synced payments to 8f14e45f\n\
              \nShowing the newest 2. Use --limit for more, or narrow the window.\n"
         );
+    }
+
+    #[test]
+    fn hidden_characters_are_replaced_but_an_emoji_keeps_its_colour() {
+        let tags = "ok\u{E0069}\u{E0067}\u{E006E}";
+        assert_eq!(clean(tags), "ok\u{FFFD}\u{FFFD}\u{FFFD}");
+        // Selectors can smuggle bytes, so only one after an emoji stays.
+        assert_eq!(clean("\u{2764}\u{FE0F} ship"), "\u{2764}\u{FE0F} ship");
+        assert_eq!(
+            clean("\u{2764}\u{FE0F}\u{FE0F}\u{FE01}"),
+            "\u{2764}\u{FE0F}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(clean("a\u{FE0F}"), "a\u{FFFD}");
+        for hidden in ['\u{034F}', '\u{115F}', '\u{3164}', '\u{FFA0}', '\u{1D173}'] {
+            assert_eq!(clean(&format!("x{hidden}")), "x\u{FFFD}", "{hidden:?}");
+        }
+    }
+
+    #[test]
+    fn keys_that_clean_alike_are_numbered_not_grown() {
+        // A thousand keys that differ only in a hidden tag all clean to "k\u{FFFD}".
+        let fields: serde_json::Map<String, Value> = (0..1000)
+            .map(|n| {
+                let tag = char::from_u32(0xE0000 + n).unwrap();
+                (format!("k{tag}"), json!(n))
+            })
+            .collect();
+        let mut body = Value::Object(fields);
+        inert(&mut body);
+        let fields = body.as_object().unwrap();
+        assert_eq!(fields.len(), 1000, "every entry is kept");
+        assert!(fields.contains_key("k\u{FFFD}"));
+        assert!(fields.contains_key("k\u{FFFD}\u{FFFD}1000"));
+        assert!(fields.keys().all(|k| k.chars().count() <= 7));
     }
 
     #[test]

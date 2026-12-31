@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api::Api,
-    cli::{hides, inert_with},
+    cli::{clean_keeping, inert_with},
 };
 
 /// Changes a list returns unless asked for more.
@@ -312,17 +312,7 @@ pub(crate) fn newest_first(mut changes: Vec<Value>) -> Vec<Value> {
 /// A result as JSON beside `NOTICE`, with characters that could hide or
 /// reorder text replaced. Line breaks and tabs stay: they hide nothing.
 fn pretty(value: &Value) -> String {
-    let clean = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if hides(c) && c != '\n' && c != '\t' {
-                    '\u{FFFD}'
-                } else {
-                    c
-                }
-            })
-            .collect()
-    };
+    let clean = |text: &str| clean_keeping(text, |c| c == '\n' || c == '\t');
     let mut result = value.clone();
     inert_with(&mut result, &clean);
     serde_json::to_string_pretty(&json!({ "notice": NOTICE, "result": result })).unwrap_or_default()
@@ -437,7 +427,7 @@ mod tests {
         })));
         assert_eq!(
             out["labels"],
-            json!({"te\u{FFFD}am": "x", "te\u{FFFD}am\u{FFFD}": "pay\u{FFFD}\u{FFFD}ments"}),
+            json!({"te\u{FFFD}am": "x", "te\u{FFFD}am\u{FFFD}2": "pay\u{FFFD}\u{FFFD}ments"}),
             "keys are cleaned too, and both survive, in key order"
         );
         assert_eq!(
