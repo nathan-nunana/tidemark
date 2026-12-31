@@ -23,6 +23,9 @@ use crate::{
 
 const MAX_SUMMARY_BYTES: usize = 4096;
 const MAX_REVISIONS: usize = 8;
+/// Longest `raw_ref`, service or revision. They're indexed, and Postgres
+/// refuses an index entry over about 2.7 KB.
+const MAX_KEY_BYTES: usize = 1024;
 
 /// An agent that hasn't sent a heartbeat for this long counts as offline, so
 /// changes in that time may be missing. Agents send one every 30 seconds.
@@ -310,7 +313,29 @@ pub enum IngestError {
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for IngestError {
+    fn from(err: sqlx::Error) -> Self {
+        match err.as_database_error() {
+            Some(db) if unstorable(&err) => {
+                Self::Invalid(format!("a value can't be stored: {}", db.message()))
+            }
+            _ => Self::Database(err),
+        }
+    }
+}
+
+/// Whether the database refused a value rather than failed: Postgres refuses
+/// text SQLite takes, such as a NUL character (22021), bytes it can't convert
+/// (22P05) or an index entry that is too long (54000). Callers refuse the
+/// item, so a sender splits its batch and drops it instead of resending it
+/// forever.
+pub fn unstorable(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| matches!(&*code, "22021" | "22P05" | "54000"))
 }
 
 impl Store {
@@ -1267,6 +1292,38 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
             "change {position}: has more than {MAX_REVISIONS} revisions"
         )));
     }
+    let keys = std::iter::once(&change.raw_ref)
+        .chain(&change.service)
+        .chain(&change.revisions);
+    if keys.into_iter().any(|key| key.len() > MAX_KEY_BYTES) {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: raw_ref, service or a revision is longer than {MAX_KEY_BYTES} bytes"
+        )));
+    }
+    // Postgres can't store a NUL character in text, so neither database
+    // takes one.
+    let target = &change.target;
+    let text = [
+        &change.action,
+        &change.actor,
+        &change.summary,
+        &change.raw_ref,
+    ]
+    .into_iter()
+    .chain(&change.service)
+    .chain(&change.links)
+    .chain(&change.revisions)
+    .chain(&target.cluster)
+    .chain(&target.namespace)
+    .chain(&target.resource_type)
+    .chain(&target.name)
+    .chain(&target.aws_account)
+    .chain(&target.region);
+    if text.into_iter().any(|text| text.contains('\0')) {
+        return Err(IngestError::Invalid(format!(
+            "change {position}: has a NUL character"
+        )));
+    }
     Ok(())
 }
 
@@ -1528,6 +1585,45 @@ pub(crate) mod tests {
             "revisions": revision.into_iter().collect::<Vec<_>>(),
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn changes_postgres_cant_store_are_refused_on_both_databases() {
+        let store = memory_store().await;
+        let mut nul = incoming(Source::Kubernetes, "k8s:nul", None);
+        nul.summary = "data.a: x\0y".into();
+        let mut long = incoming(Source::Kubernetes, "k8s:long", None);
+        long.revisions = vec!["r".repeat(MAX_KEY_BYTES + 1)];
+        for change in [nul, long] {
+            let err = store
+                .ingest(vec![change], datetime!(2026-12-30 02:15 UTC))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, IngestError::Invalid(_)), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn values_postgres_refuses_are_told_apart_from_failures() {
+        let store = memory_store().await;
+        let report = HealthReport {
+            cluster: "prod".into(),
+            namespace: "shop".into(),
+            workload_kind: "Deployment".into(),
+            workload: "web".into(),
+            service: "web".into(),
+            status: "failing".into(),
+            text: "Back-off \0 restarting".into(),
+            at: datetime!(2026-12-30 00:00 UTC),
+        };
+        let stored = store.record_health(&[report]).await;
+        if store.postgres {
+            let err = stored.unwrap_err();
+            let err = err.downcast_ref::<sqlx::Error>().unwrap();
+            assert!(unstorable(err), "{err}");
+        } else {
+            stored.unwrap();
+        }
     }
 
     /// A store of its own for one test: in-memory SQLite, or a new schema

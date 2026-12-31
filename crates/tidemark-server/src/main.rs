@@ -36,6 +36,7 @@ struct Args {
         long,
         conflicts_with = "demo",
         env = "TIDEMARK_DATABASE_URL",
+        hide_env_values = true,
         default_value = "sqlite://tidemark.db?mode=rwc"
     )]
     database_url: String,
@@ -215,37 +216,52 @@ fn without_password(url: &str) -> String {
     if url.starts_with("sqlite:") {
         return url.to_owned();
     }
+    let hidden = || "<database URL hidden>".to_owned();
     let Some((scheme, rest)) = url.split_once("://") else {
-        return "<database URL hidden>".to_owned();
+        return hidden();
     };
-    // A password may hold `/`, `?` or `@` unencoded, and the query may hold
-    // `password=`, so keep only what follows the last `@` and drop the query.
-    let (credentials, host) = match rest.rsplit_once('@') {
+    // The credentials end at the last `@` of the authority. An `@` after it
+    // means a password holds `/`, `?` or `#` unencoded, or the query holds
+    // one, and then nothing can be shown safely.
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if after.contains('@') {
+        return hidden();
+    }
+    let (credentials, host) = match authority.rsplit_once('@') {
         Some((_, host)) => ("***@", host),
-        None => ("", rest),
+        None => ("", authority),
     };
-    let host = host.split_once('?').map_or(host, |(host, _)| host);
-    format!("{scheme}://{credentials}{host}")
+    // The query may hold `password=`.
+    let path = after.split(['?', '#']).next().unwrap_or("");
+    format!("{scheme}://{credentials}{host}{path}")
 }
 
-/// Whether a Postgres URL checks the server's certificate. Without
-/// `sslmode=verify-full` or `verify-ca`, a database that isn't on loopback can
-/// be impersonated, or reached in plain text.
+/// Whether the server checks a Postgres database's certificate, judged from
+/// the options sqlx itself parses, `PGSSLMODE` and the rest included. Off
+/// loopback only `verify-full` counts: `verify-ca` takes any certificate a
+/// public CA signed, for any host.
 fn verifies_tls(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
-        return true;
+    use sqlx::{
+        ConnectOptions,
+        postgres::{PgConnectOptions, PgSslMode},
     };
-    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let host = address.rsplit_once('@').map_or(address, |(_, host)| host);
-    let loopback = host.starts_with("[::1]")
-        || matches!(
-            host.split(['/', ':']).next(),
-            Some("localhost" | "127.0.0.1")
-        );
-    loopback
-        || query
-            .split('&')
-            .any(|pair| pair == "sslmode=verify-full" || pair == "sslmode=verify-ca")
+    let Ok(options) = url.parse::<PgConnectOptions>() else {
+        return false;
+    };
+    if matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return true;
+    }
+    // `hostaddr` sends the connection somewhere other than the host.
+    let elsewhere = options
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, _)| key == "hostaddr");
+    options.get_socket().is_some()
+        || (!elsewhere
+            && matches!(
+                options.get_host(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            ))
 }
 
 // Written by hand so the ingest token never reaches a log line.
@@ -583,8 +599,20 @@ mod tests {
                 "postgres://***@db.example.com:5432/tidemark",
             ),
             (
-                "postgres://tidemark:pa/ss?w@rd@db/tidemark",
+                "postgres://tidemark:p@ss@db/tidemark",
                 "postgres://***@db/tidemark",
+            ),
+            (
+                "postgres://tidemark:pa/ss?w@rd@db/tidemark",
+                "<database URL hidden>",
+            ),
+            (
+                "postgres://tidemark:123/x@db/tidemark",
+                "<database URL hidden>",
+            ),
+            (
+                "postgres://db/tidemark?password=s3cr@t",
+                "<database URL hidden>",
             ),
             (
                 "postgres://db/tidemark?user=tidemark&password=s3cret",
@@ -602,20 +630,34 @@ mod tests {
     }
 
     #[test]
+    fn database_urls_stay_out_of_help() {
+        use clap::CommandFactory;
+        let command = super::Args::command();
+        let database = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "database_url")
+            .unwrap();
+        assert!(database.is_hide_env_values_set());
+    }
+
+    #[test]
     fn postgres_urls_off_loopback_must_verify_certificates() {
         use super::verifies_tls;
         assert!(verifies_tls(
             "postgres://u:p@db.example.com/t?sslmode=verify-full"
         ));
-        assert!(verifies_tls("postgres://u:p@db/t?a=b&sslmode=verify-ca"));
         assert!(verifies_tls("postgres://u:p@127.0.0.1:5432/t"));
         assert!(verifies_tls("postgres://u:p@localhost/t"));
         assert!(verifies_tls("postgres://u:p@[::1]:5432/t"));
+        assert!(!verifies_tls("postgres://u:p@db/t?a=b&sslmode=verify-ca"));
         assert!(!verifies_tls(
             "postgres://u:p@db.example.com/t?sslmode=require"
         ));
         assert!(!verifies_tls("postgres://u:p@db.example.com/t"));
         assert!(!verifies_tls("postgres://u:p@localhost.evil.com/t"));
+        assert!(!verifies_tls(
+            "postgres://u:p@localhost/t?hostaddr=10.0.0.9"
+        ));
     }
 
     use clap::Parser;
