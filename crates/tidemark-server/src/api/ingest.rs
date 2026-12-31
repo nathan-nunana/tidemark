@@ -12,7 +12,7 @@ use axum::{
     routing::post,
 };
 use subtle::ConstantTimeEq;
-use tidemark_core::{IncomingChange, Source};
+use tidemark_core::{IncomingChange, Source, commit_sha};
 use time::OffsetDateTime;
 
 use super::ApiError;
@@ -74,11 +74,18 @@ fn ref_cluster(raw_ref: &str) -> Option<&str> {
 /// Revision schemes the agent scopes to its cluster: `<scheme>:<cluster>/…`.
 const CLUSTER_REVISIONS: [&str; 3] = ["argocd-sync:", "flux-apply:", "helm-release:"];
 
+/// An image digest as the agent reads it from a pinned image: `sha256:<hex>`.
+fn is_digest(revision: &str) -> bool {
+    revision
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl Ingester {
     /// Refuses a change a cluster's agent wouldn't send: from another source,
     /// naming an AWS resource, or naming another cluster in its target, key or
     /// cluster-scoped revisions.
-    fn check_change(&self, change: &IncomingChange, what: &str) -> Result<(), ApiError> {
+    fn check_change(&self, change: &mut IncomingChange, what: &str) -> Result<(), ApiError> {
         if matches!(self, Self::Shared) {
             return Ok(());
         }
@@ -105,6 +112,16 @@ impl Ingester {
                 self.check_cluster(ref_cluster(revision), &format!("{what}'s revision"))?;
             }
         }
+        // Keep only the revisions an agent sends: a commit, an image digest or
+        // one of its own syncs. Another, such as a CI run's, would join that run.
+        // Dropping rather than refusing keeps an agent from retrying forever.
+        change.revisions.retain(|revision| {
+            CLUSTER_REVISIONS
+                .iter()
+                .any(|scheme| revision.starts_with(scheme))
+                || commit_sha(revision).is_some()
+                || is_digest(revision)
+        });
         Ok(())
     }
 
@@ -361,12 +378,20 @@ pub(crate) mod tests {
             body["error"],
             "change 1's revision is for cluster prod-eu-1, but this token writes for dev only"
         );
-        join.revisions = vec![
-            "argocd-sync:dev/argocd/shop/1798631880".into(),
-            "abc123".into(),
+        // A CI run's revision is dropped, so the change can't join that run.
+        let kept = vec![
+            "argocd-sync:dev/argocd/shop/1798631880".to_owned(),
+            "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            format!("sha256:{}", "a".repeat(64)),
         ];
-        let (status, body) = send(state, post(&json!([join]), Some("dev-token"))).await;
+        join.revisions = kept.clone();
+        join.revisions
+            .push("gitlab-pipeline:gitlab.example.com/42".into());
+        join.revisions.push("github-run:acme/shop/7".into());
+        let (status, body) = send(state.clone(), post(&json!([join]), Some("dev-token"))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let stored = stored_by_ref(&state.store, "k8s:dev/Deployment/shop/web/1").await;
+        assert_eq!(stored.revisions, kept);
     }
 
     #[tokio::test]
