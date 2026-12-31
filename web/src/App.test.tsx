@@ -377,6 +377,29 @@ describe('Replay screen', () => {
     expect(app).toHaveTextContent('Failing');
   });
 
+  it('routes a link between apps outside their boxes', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => ({
+          ...s,
+          project: s.id === 'checkout' ? 'store' : 'data',
+        })),
+      }),
+    );
+    render(<App />);
+    const app = await screen.findByRole('region', { name: 'App store' });
+    const right = parseFloat(app.style.left) + parseFloat(app.style.width);
+    const map = screen.getByRole('region', { name: 'Service map' });
+    const paths = Array.from(map.querySelectorAll<SVGPathElement>('path[marker-end]'));
+    const reach = paths.map((path) => {
+      const values = (path.getAttribute('d') ?? '').split(' ');
+      return Math.max(...values.filter((v) => /^\d/.test(v)).map(Number));
+    });
+    // orders-db (data) to checkout (store) runs past the boxes' right edge.
+    expect(Math.max(...reach)).toBeGreaterThan(right);
+  });
+
   it('plays from the start of the incident when opened at the alert', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);

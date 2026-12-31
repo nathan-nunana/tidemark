@@ -106,6 +106,32 @@ function linkPath(a: MapService, b: MapService, { cardW, x, y }: Geometry) {
   };
 }
 
+/** How far a link between apps runs from a card before it turns, and the
+ * space between the lanes it takes outside the boxes. */
+const CROSS_TURN = 12;
+const CROSS_LANE = 6;
+
+/**
+ * A link between two apps' boxes, routed round the boxes in between. It
+ * leaves the card's right side, runs along the gap below its row out past
+ * the right edge of the boxes, along its own lane there to the other app,
+ * back in along the gap above the other card's row, and into its left side.
+ */
+function crossPath(a: MapService, b: MapService, lane: number, { cardW, x, y }: Geometry) {
+  // Nearer the card than the middle of the gap, so a run along the first
+  // or last row doesn't sit on the cluster box's dashed edge.
+  const off = 7;
+  const x1 = x(a) + cardW;
+  const y1 = y(a) + CARD_H / 2;
+  const y2 = y(b) + CARD_H / 2;
+  const x2 = x(b) - 2;
+  return {
+    x1,
+    y1,
+    d: `M ${n(x1)} ${n(y1)} H ${n(x1 + CROSS_TURN)} V ${n(y(a) + CARD_H + off)} H ${n(lane)} V ${n(y(b) - off)} H ${n(x(b) - CROSS_TURN)} V ${n(y2)} H ${n(x2)}`,
+  };
+}
+
 /** Follows an element's width, so the map can fit the panel it's in. */
 function useWidth(): [(el: HTMLElement | null) => void, number] {
   const [width, setWidth] = useState(0);
@@ -605,7 +631,21 @@ function ServiceMap({
     y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
   };
   const { x, y } = geometry;
-  const width = PAD * 2 + (columns - 1) * columnW + cardW;
+  // The boxes' width; links between apps take lanes to the right of it.
+  const inner = PAD * 2 + (columns - 1) * columnW + cardW;
+  const crossing = replay.links.filter(([from, to]) => {
+    const a = bandOf.get(from);
+    const b = bandOf.get(to);
+    return grouped && a !== undefined && b !== undefined && a !== b;
+  });
+  // Short hops take the lanes nearest the boxes, so lanes cross less.
+  const span = ([from, to]: readonly [string, string]) =>
+    Math.abs((bandOf.get(from)?.top ?? 0) - (bandOf.get(to)?.top ?? 0));
+  crossing.sort((p, q) => span(p) - span(q));
+  const laneOf = new Map(
+    crossing.map(([from, to], i) => [`${from}>${to}`, inner + CROSS_TURN + i * CROSS_LANE]),
+  );
+  const width = inner + (crossing.length ? CROSS_TURN + crossing.length * CROSS_LANE : 0);
   const height = next - (grouped ? GROUP_GAP : 0) + PAD;
   const arrow = (tone: Tone) => `url(#${markers}-${tone})`;
   const chain =
@@ -627,7 +667,9 @@ function ServiceMap({
         ? 'selected'
         : 'edge';
     const onChain = chain.has(`${from}>${to}`);
-    return [{ from, to, tone, onChain, ...linkPath(a, b, geometry) }];
+    const lane = laneOf.get(`${from}>${to}`);
+    const path = lane === undefined ? linkPath(a, b, geometry) : crossPath(a, b, lane, geometry);
+    return [{ from, to, tone, onChain, ...path }];
   });
   links.sort(
     (p, q) =>
@@ -689,7 +731,7 @@ function ServiceMap({
                     className="border-card-line bg-side/60 absolute rounded-2xl border"
                     style={{
                       left: `${String(PAD - 20)}px`,
-                      width: `${String(width - 2 * (PAD - 20))}px`,
+                      width: `${String(inner - 2 * (PAD - 20))}px`,
                       top: `${String(band.top)}px`,
                       height: `${String(band.h)}px`,
                     }}
