@@ -244,6 +244,8 @@ In GitHub, add a webhook to each organization or repository you want, under **Se
 - the secret from the last command;
 - the events **Pushes**, **Pull requests**, **Workflow runs** and **Deployment statuses**.
 
+Tidemark checks each delivery's signature, but it has to read the body first, so anyone who reaches the intake can make it read up to its 64 MiB budget for GitHub and refuse deliveries while that lasts. If the intake faces the internet, allow `/v1/webhooks/github` only from the `hooks` ranges GitHub lists at `https://api.github.com/meta`, in the Ingress or a security group in front of it. A refused delivery can be sent again from **Recent Deliveries**.
+
 Check it: GitHub's ping on saving the hook shows a green tick under **Recent Deliveries**, and the Sources screen lists GitHub. Give teams their repositories with `github:` in the teams file, as `gitlab:` does for GitLab.
 
 ## 7. Argo CD and Flux
