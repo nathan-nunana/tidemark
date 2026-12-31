@@ -1,6 +1,6 @@
-//! `GET /v1/sources`: each cluster, AWS account and GitLab, with whether
-//! its changes name who made them, when Tidemark last heard of one, and how
-//! long they are kept.
+//! `GET /v1/sources`: each cluster, AWS account and webhook source, and each
+//! deploy tool that has sent changes, with whether its changes name who made
+//! them, when Tidemark last heard of one, and how long they are kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -198,6 +198,74 @@ fn rows(
             retention_days: 0,
         });
     }
+    rows.extend(deploy_tool_rows(activity));
+    rows
+}
+
+/// Sources that only show up once they send something: Terraform from CI,
+/// and Argo CD, Flux and Helm from each cluster's agent.
+fn deploy_tool_rows(activity: &[SourceActivity]) -> Vec<SourceRow> {
+    let newest = |keep: &dyn Fn(&SourceActivity) -> bool| {
+        activity
+            .iter()
+            .filter(|a| keep(a))
+            .map(|a| a.last_event)
+            .max()
+    };
+    let mut rows = Vec::new();
+    let terraform = newest(&|a| a.source == Source::Terraform);
+    if terraform.is_some() {
+        rows.push(SourceRow {
+            source: Source::Terraform,
+            name: None,
+            names_who: None,
+            how: "The user CI names with each apply, or unknown if it names none",
+            last_event: terraform,
+            last_heard: None,
+            offline: false,
+            extra_permissions: None,
+            retention_days: 0,
+        });
+    }
+    let from_agents = [
+        (
+            Source::Argocd,
+            None,
+            "Who Argo CD says started the sync, argocd when automated, or unknown",
+        ),
+        (
+            Source::Flux,
+            Some(false),
+            "Always flux, because Flux applies every revision itself",
+        ),
+        (
+            Source::Helm,
+            Some(false),
+            "A Helm release records no one, so actors are unknown",
+        ),
+    ];
+    for (source, names_who, how) in from_agents {
+        let clusters: BTreeSet<&str> = activity
+            .iter()
+            .filter(|a| a.source == source)
+            .filter_map(|a| a.cluster.as_deref())
+            .collect();
+        for cluster in clusters {
+            rows.push(SourceRow {
+                source,
+                name: Some(cluster.to_owned()),
+                names_who,
+                how,
+                last_event: newest(&|a| {
+                    a.source == source && a.cluster.as_deref() == Some(cluster)
+                }),
+                last_heard: None,
+                offline: false,
+                extra_permissions: None,
+                retention_days: 0,
+            });
+        }
+    }
     rows
 }
 
@@ -294,6 +362,35 @@ mod tests {
         );
         assert_eq!(listed[2].how, "Audit log from CloudWatch Logs");
         assert_eq!(listed[3].how, "No audit log reader, so actors are unknown");
+    }
+
+    #[test]
+    fn terraform_and_sync_tools_get_rows_once_they_send_something() {
+        let at = datetime!(2026-12-30 11:00 UTC);
+        let activity = [
+            seen(Source::Terraform, None, Some("111122223333"), at),
+            seen(Source::Argocd, Some("prod"), None, at),
+            seen(Source::Flux, Some("prod"), None, at),
+            seen(Source::Helm, Some("prod"), None, at),
+            seen(Source::Helm, Some("staging"), None, at),
+        ];
+        let listed = rows(&activity, &[], Configured::default(), NOW);
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|r| (r.source, r.name.as_deref(), r.names_who))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Source::Terraform, None, None),
+                (Source::Argocd, Some("prod"), None),
+                (Source::Flux, Some("prod"), Some(false)),
+                (Source::Helm, Some("prod"), Some(false)),
+                (Source::Helm, Some("staging"), Some(false)),
+            ]
+        );
+        assert!(listed.iter().all(|r| r.last_event == Some(at)));
+        assert!(rows(&[], &[], Configured::default(), NOW).is_empty());
     }
 
     #[test]
