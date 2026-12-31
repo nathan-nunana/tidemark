@@ -20,7 +20,7 @@ use openidconnect::{
     AccessTokenHash, AdditionalClaims, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdToken, IssuerUrl,
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope as OidcScope, TokenResponse, TokenUrl, UserInfoClaims,
+    Scope as OidcScope, TokenResponse, TokenUrl, UserInfoClaims, UserInfoUrl,
     core::{
         CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
         CoreJwsSigningAlgorithm, CoreProviderMetadata,
@@ -207,6 +207,10 @@ impl Oidc {
                 metadata.token_endpoint().map(TokenUrl::url),
             ),
             ("key set", Some(metadata.jwks_uri().url())),
+            (
+                "userinfo endpoint",
+                metadata.userinfo_endpoint().map(UserInfoUrl::url),
+            ),
         ];
         for (what, url) in endpoints {
             if let Some(url) = url {
@@ -869,6 +873,12 @@ pub(crate) mod tests {
             (
                 provider(auth, keys, "http://idp.test/token"),
                 "token endpoint",
+            ),
+            (
+                provider(auth, keys, token).set_userinfo_endpoint(Some(
+                    UserInfoUrl::new("http://idp.test/userinfo".into()).unwrap(),
+                )),
+                "userinfo endpoint",
             ),
         ] {
             let err = Oidc::new(
