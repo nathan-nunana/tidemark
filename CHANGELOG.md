@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The CloudTrail module's queue and dead-letter queue refuse requests made without TLS, and each forward role can be taken only by its own rule in its own account. Run `terraform apply` to update them.
 - Both charts install a NetworkPolicy: the server takes connections only on its own ports and connects out only to DNS and ports 443 and 5432 (`networkPolicy.egressPorts`), and the agent takes none and connects out only to DNS, the Kubernetes API and the server. Set `networkPolicy.enabled=false` to leave it out. Base images are pinned by digest, and yanked crates fail `cargo deny`.
 - A health report dated in the future is stored at the time it arrived, and heartbeats create at most 1,000 clusters.
 - `/healthz` on the intake listener answers only `{"status": "ok"}`, without the version.

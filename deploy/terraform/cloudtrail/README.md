@@ -2,9 +2,11 @@
 
 Sets up what the Tidemark server needs to read AWS write calls in one account:
 
-- an SQS queue, encrypted with SSE-SQS, with a dead-letter queue after 5 failed tries;
+- an SQS queue, encrypted with SSE-SQS, with a dead-letter queue after 5 failed tries, both refusing any request made without TLS;
 - an EventBridge rule that sends write calls (failed calls left out) to the queue, matching only events with an `aws.` source so custom events can't pose as API calls;
-- for every other region you choose, a rule that forwards that region's write calls to the queue's region.
+- for every other region you choose, a rule that forwards that region's write calls to the queue's region, through a role EventBridge may take only for that rule in this account.
+
+The dead-letter queue keeps what the server couldn't store, unredacted, for 14 days. Anyone in the account allowed `sqs:ReceiveMessage` on it can read those calls' parameters, so keep that permission as narrow as on the trail itself.
 
 EventBridge only sees API calls while a CloudTrail trail is logging, so the account needs a trail. IAM, STS and CloudFront calls arrive in us-east-1. Make us-east-1 the home region, or forward it.
 

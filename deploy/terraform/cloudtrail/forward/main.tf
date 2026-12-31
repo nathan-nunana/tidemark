@@ -16,12 +16,26 @@ check "not_the_home_region" {
   }
 }
 
+data "aws_caller_identity" "current" {}
+
+# EventBridge may take the role only for this rule in this account, so
+# another account's rule can't use it to put events on the home bus.
 data "aws_iam_policy_document" "assume" {
   statement {
     actions = ["sts:AssumeRole"]
     principals {
       type        = "Service"
       identifiers = ["events.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_cloudwatch_event_rule.write_calls.arn]
     }
   }
 }

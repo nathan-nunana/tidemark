@@ -5,7 +5,31 @@
 #
 # EventBridge only sees API calls while a CloudTrail trail is logging.
 
+# Nobody, Tidemark included, may use either queue without TLS.
+data "aws_iam_policy_document" "tls_only" {
+  for_each = {
+    events      = aws_sqs_queue.events.arn
+    dead_letter = aws_sqs_queue.dead_letter.arn
+  }
+  statement {
+    sid       = "DenyWithoutTLS"
+    effect    = "Deny"
+    actions   = ["sqs:*"]
+    resources = [each.value]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
 data "aws_iam_policy_document" "queue" {
+  source_policy_documents = [data.aws_iam_policy_document.tls_only["events"].json]
   statement {
     sid       = "EventBridgeSendsWriteCalls"
     actions   = ["sqs:SendMessage"]
@@ -68,6 +92,11 @@ resource "aws_sqs_queue" "events" {
 resource "aws_sqs_queue_policy" "events" {
   queue_url = aws_sqs_queue.events.id
   policy    = data.aws_iam_policy_document.queue.json
+}
+
+resource "aws_sqs_queue_policy" "dead_letter" {
+  queue_url = aws_sqs_queue.dead_letter.id
+  policy    = data.aws_iam_policy_document.tls_only["dead_letter"].json
 }
 
 # A rule in the ENABLED state matches write management events only, so read
