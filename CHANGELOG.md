@@ -36,6 +36,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The agent refuses an `http://` server URL unless it is its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and no longer follows redirects, so its token can't cross the network in the clear or be sent to another host. An agent set to `http://tidemark.tidemark:7801` must change to `http://tidemark.tidemark.svc:7801` before upgrading.
 - The server's chart takes `clusterTokens` or `ingestToken.existingSecret`, and needs one of them; the install guide now gives each cluster its own token.
 - Replay tells the cause story: an alert opens its most likely cause and draws the path to the service that alerted, ranked causes show source, time, actor and points and stay after the alert resolves, the panel lists upstream changes, and the banner says when and how an incident resolved. Failing and affected cards and lanes carry words, timeline markers name their source and rank, a legend explains them, and links that cross no longer hide a failure path.
 - Replay fits the panel it is in and works on a phone, with the screens in a bar at the bottom. The address keeps the screen, and "Copy link to this moment" opens the same minute and service.

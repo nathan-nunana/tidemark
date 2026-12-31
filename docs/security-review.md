@@ -82,7 +82,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | --- | --- | --- | --- | --- | --- |
 | T1 | TB4 agent to intake | S, T | A token from one cluster writes changes, actors, heartbeats and health for another cluster, under any source | Token bound to its cluster and to agent sources | Fixed: H2, unless the shared token is still set |
 | T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Agent hashes env values and credential args; redactor masks env value ops | Fixed: H1 |
-| T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide | Partly: M1 |
+| T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide; the agent refuses plain HTTP off its cluster and follows no redirects | Fixed in the agent: M1. The intake relies on the Ingress |
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN | Yes: M2 |
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Constant-time secret check | Yes: M3 |
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | `limit` on changes only | Yes: M4 |
@@ -132,6 +132,8 @@ Verify: A server test where a token bound to `dev` posts a change for `prod` exp
 This is High because one cluster's admin can change every other team's record. If a single trust domain per install is the intended model, this becomes a documented limit instead. That is a decision for us before the external review, listed in section 9.
 
 ### [MEDIUM] M1: Tokens can cross the network in plain text
+
+Status: fixed in the agent on the `docs/security-review` branch. `Server::new` refuses an `http://` URL unless the host is loopback or a cluster Service (`<service>.<namespace>.svc`, then the cluster domain), and the client follows no redirects (`push.rs`); both verify tests are in place. On the server side we chose a documented requirement over a check: the chart's own same-cluster agents reach the intake over plain HTTP, so a "TLS is in front" flag would always be set. The install guide now says the intake must be reached from outside the cluster only through TLS.
 
 Location: `crates/tidemark-server/src/main.rs:431` (the intake is plain HTTP and relies on the Ingress for TLS), `crates/tidemark-agent/src/push.rs:199` (the agent accepts an `http://` server URL and follows redirects).
 
@@ -342,7 +344,7 @@ Verify: A test that URLs in the message are inside backticks.
 ## 8. Assumptions and open questions
 
 - **One trust domain or many?** Each cluster's agent now has its own token (H2), but the GitLab and Terraform secrets are still shared by every sender. M3 assumes an install serves several teams that don't trust each other's clusters, as the teams file suggests. If one install is meant to be one trust domain, those become documented limits.
-- **TLS in front of the intake.** The install guide puts both listeners behind an Ingress with an ACM certificate. Nothing in the server enforces that, and the agent will send to `http://`.
+- **TLS in front of the intake.** The install guide puts both listeners behind an Ingress with an ACM certificate and says not to expose the intake port otherwise. Nothing in the server enforces that; the agent refuses plain HTTP off its cluster (M1).
 - **Loopback behind a proxy.** Without sign-in, anything that forwards remote traffic to 127.0.0.1 and rewrites Host to `localhost` sees everything. The docs should say this isn't supported.
 - **Team redaction rules.** design.md promises that teams can add their own masking rules. Only the built-in rules exist today.
 - **"With the answer."** design.md says every signed-in request is recorded with its answer. Only agents' answers are kept, up to 128 KiB.
@@ -356,7 +358,7 @@ Verify: A test that URLs in the message are inside backticks.
 | --- | --- | --- | --- |
 | H1 env values stored | Fixed | Maintainers | Done |
 | H2 shared ingest token | Fixed with per-cluster tokens; the shared token stays for one trust domain and warns | Maintainers | Remove the shared token at v1.0 |
-| M1 plain-HTTP tokens | Fix in the agent; server check or documented requirement | Maintainers | Before review |
+| M1 plain-HTTP tokens | Fixed in the agent; TLS in front of the intake is a documented requirement | Maintainers | If the server serves TLS itself |
 | M2 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |

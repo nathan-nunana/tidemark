@@ -57,7 +57,7 @@ echo "PASS: the server chart installed and is ready"
 
 helm install tidemark-agent deploy/helm/tidemark-agent --namespace "$ns" --wait --timeout 3m \
   --set image.repository=tidemark-agent,image.tag=helm-test \
-  --set cluster=kind,serverUrl="http://tidemark.$ns:7801" \
+  --set cluster=kind,serverUrl="http://tidemark.$ns.svc:7801" \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac ||
   fail "the agent chart did not become ready"
 echo "PASS: the agent chart installed and is ready"

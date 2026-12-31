@@ -123,7 +123,7 @@ eksctl create iamserviceaccount --cluster prod-eu-1 --namespace tidemark --name 
 ```bash
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark-agent" \
-  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
+  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark.svc:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac \
   --set auditLogGroup=/aws/eks/prod-eu-1/cluster \
   --set serviceAccount.annotations."eks\.amazonaws\.com/role-arn"=arn:aws:iam::111122223333:role/tidemark-agent-prod-eu-1
@@ -216,6 +216,8 @@ spec:
 ```
 
 `internal` keeps both on your network. GitLab.com can't reach an internal load balancer; if you use it, put the intake on a separate Ingress with `scheme: internet-facing`, and leave the UI internal. The intake only takes changes with the ingest token or the webhook secret, and serves nothing that reads. Point DNS for both hostnames at the load balancer.
+
+The intake listener itself speaks plain HTTP, so anything that reaches it from outside the cluster must come through TLS, here the Ingress's certificate. Don't expose the intake port with a `LoadBalancer` or `NodePort` Service: tokens and webhook secrets would cross the network in the clear. The agent enforces its side: it sends only to an `https://` URL, or over plain HTTP to its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and it never follows a redirect.
 
 Check it: browse to https://tidemark.example.com, sign in, and your name shows in the header. A user in a team limited to some namespaces sees only those on the Changes and Sources screens.
 

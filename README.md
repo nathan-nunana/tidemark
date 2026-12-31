@@ -113,7 +113,7 @@ kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key=$(ope
 printf 'clusters:\n  - name: prod-eu-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" > cluster-tokens.yaml
 helm install tidemark deploy/helm/tidemark -n tidemark --set-file clusterTokens=cluster-tokens.yaml
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
-  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
+  --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark.svc:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
 ```
 
@@ -125,7 +125,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 
 | Flag | Environment variable | What it is |
 | --- | --- | --- |
-| `--server-url` | `TIDEMARK_SERVER_URL` | The server's base URL |
+| `--server-url` | `TIDEMARK_SERVER_URL` | The server's intake URL. `https://`, or `http://` only to the agent's own pod or a Service in its cluster, such as `http://tidemark.tidemark.svc:7801`. Redirects aren't followed |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | This cluster's token, whose hash the server's `--cluster-tokens-file` lists under the same `--cluster` |
 | `--cluster` | `TIDEMARK_CLUSTER` | The name the cluster is shown under |
 | `--hmac-key` | `TIDEMARK_HMAC_KEY` | 32 bytes or more, for example from `openssl rand -hex 32`. Keep it the same across restarts |
