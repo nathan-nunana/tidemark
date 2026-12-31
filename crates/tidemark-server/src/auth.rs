@@ -20,7 +20,7 @@ use openidconnect::{
     AccessTokenHash, AdditionalClaims, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdToken, IssuerUrl,
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope as OidcScope, TokenResponse, UserInfoClaims,
+    Scope as OidcScope, TokenResponse, TokenUrl, UserInfoClaims,
     core::{
         CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
         CoreJwsSigningAlgorithm, CoreProviderMetadata,
@@ -175,6 +175,13 @@ impl Oidc {
             .build()?;
         let issuer = IssuerUrl::new(settings.issuer.clone())
             .with_context(|| format!("--oidc-issuer {} is not a URL", settings.issuer))?;
+        // Over plain HTTP, anyone on the path could serve their own keys and
+        // sign anyone in.
+        anyhow::ensure!(
+            https_or_loopback(issuer.url()),
+            "--oidc-issuer {} must use https, unless it is a loopback address",
+            settings.issuer
+        );
         let metadata = CoreProviderMetadata::discover_async(issuer, &http_client(&http))
             .await
             .map_err(|err| anyhow::anyhow!("{err}"))
@@ -187,6 +194,28 @@ impl Oidc {
         settings: OidcSettings,
         http: reqwest::Client,
     ) -> anyhow::Result<Self> {
+        // The discovery document names these, and an HTTPS issuer can still
+        // name HTTP ones: the client secret goes to the token endpoint, and
+        // the key set decides which tokens are believed.
+        let endpoints = [
+            (
+                "authorization endpoint",
+                Some(metadata.authorization_endpoint().url()),
+            ),
+            (
+                "token endpoint",
+                metadata.token_endpoint().map(TokenUrl::url),
+            ),
+            ("key set", Some(metadata.jwks_uri().url())),
+        ];
+        for (what, url) in endpoints {
+            if let Some(url) = url {
+                anyhow::ensure!(
+                    https_or_loopback(url),
+                    "the OIDC provider's {what} {url} must use https, unless it is a loopback address"
+                );
+            }
+        }
         let redirect = settings
             .public_url
             .join("auth/callback")
@@ -257,15 +286,21 @@ impl Oidc {
 
 /// The public URL is where the provider sends users back to. Only HTTPS keeps
 /// the session cookie off the network, so plain HTTP is for loopback alone.
-fn check_public_url(url: &Url) -> anyhow::Result<()> {
+/// Whether `url` is HTTPS, or plain HTTP to this machine, where nothing on
+/// the network can read or change it.
+fn https_or_loopback(url: &Url) -> bool {
     let loopback = match url.host() {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
+fn check_public_url(url: &Url) -> anyhow::Result<()> {
     anyhow::ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        https_or_loopback(url),
         "--public-url {url} must use https, unless it is a loopback address"
     );
     anyhow::ensure!(
@@ -775,6 +810,92 @@ pub(crate) mod tests {
         };
         let printed = format!("{settings:?}");
         assert!(!printed.contains("7f3a"), "{printed}");
+    }
+
+    fn provider(auth: &str, keys: &str, token: &str) -> CoreProviderMetadata {
+        CoreProviderMetadata::new(
+            IssuerUrl::new("https://idp.test".into()).unwrap(),
+            AuthUrl::new(auth.into()).unwrap(),
+            JsonWebKeySetUrl::new(keys.into()).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            openidconnect::EmptyAdditionalProviderMetadata {},
+        )
+        .set_token_endpoint(Some(TokenUrl::new(token.into()).unwrap()))
+    }
+
+    fn settings_for(issuer: &str) -> OidcSettings {
+        OidcSettings {
+            issuer: issuer.into(),
+            client_id: "tidemark".into(),
+            client_secret: CLIENT_SECRET.into(),
+            public_url: Url::parse("https://tm.test/").unwrap(),
+            scopes: vec!["openid".into()],
+            teams: Teams::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_the_provider_is_refused_off_loopback() {
+        let err = Oidc::discover(settings_for("http://idp.example.com"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("--oidc-issuer http://idp.example.com must use https"),
+            "{err}"
+        );
+        // Loopback is allowed: this fails only because nothing listens there.
+        let err = Oidc::discover(settings_for("http://127.0.0.1:9"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("could not read OIDC discovery"),
+            "{err:#}"
+        );
+
+        let (auth, keys, token) = (
+            "https://idp.test/auth",
+            "https://idp.test/keys",
+            "https://idp.test/token",
+        );
+        for (metadata, what) in [
+            (
+                provider("http://idp.test/auth", keys, token),
+                "authorization endpoint",
+            ),
+            (provider(auth, "http://idp.test/keys", token), "key set"),
+            (
+                provider(auth, keys, "http://idp.test/token"),
+                "token endpoint",
+            ),
+        ] {
+            let err = Oidc::new(
+                metadata,
+                settings_for("https://idp.test"),
+                reqwest::Client::new(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with(&format!("the OIDC provider's {what} http://")),
+                "{err}"
+            );
+        }
+        let local = provider(
+            "http://127.0.0.1:5556/auth",
+            "http://localhost:5556/keys",
+            "http://[::1]:5556/token",
+        );
+        assert!(
+            Oidc::new(
+                local,
+                settings_for("http://127.0.0.1:5556"),
+                reqwest::Client::new()
+            )
+            .is_ok()
+        );
     }
 
     pub(crate) fn offline(teams: Teams, public_url: &str) -> Oidc {

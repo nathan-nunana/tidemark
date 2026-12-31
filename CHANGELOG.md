@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The server refuses an OIDC issuer, or a token endpoint, authorization endpoint or key set its discovery names, that uses plain HTTP off loopback.
 - The server's listeners and the agent's audit webhook close a connection whose headers take over 10 seconds, answer 408 after 60 seconds for a whole request, and answer 503 past 256 requests at once (16 on the audit webhook).
 - A change's action, actor and target fields are cut to 1 KiB, links over 2 KiB are dropped and at most 16 kept, and a diff over 256 KiB is stored as one line saying so. A token in the actor is masked.
 - The server, the agent and `tm` refuse a token or webhook secret you choose that is shorter than 32 bytes, naming the flag. Generate them with `openssl rand -hex 32`, as the install guide does. PagerDuty's signing secret and the OIDC client secret aren't checked.
