@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- A Terraform apply's diff keeps the action of a resource whose address contains a word such as "secret", "password" or "token", which used to show as `[redacted]`.
 - The agent reports Secret access a Role grants in one namespace, as `read secrets in <namespace>`, leaving out the namespaces in `helm.namespaces`. Its ClusterRole gains list on namespaces for this.
 - The CloudTrail module's queue and dead-letter queue refuse requests made without TLS, and each forward role can be taken only by its own rule in its own account. Run `terraform apply` to update them.
 - Both charts install a NetworkPolicy: the server takes connections only on its own ports and connects out only to DNS and ports 443 and 5432 (`networkPolicy.egressPorts`), and the agent takes none and connects out only to DNS, the Kubernetes API and the server. Set `networkPolicy.enabled=false` to leave it out. Base images are pinned by digest, and yanked crates fail `cargo deny`.
