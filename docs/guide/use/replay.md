@@ -1,6 +1,6 @@
 # Replay
 
-Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs a minute of the incident each second at 1×, and starts at 2×; 5× is there for long windows. It stops at each change, alert and health change so you can read it; untick **Pause at each event** to run straight through. The arrows beside Play step to the previous or next event. The buttons in the map's corner zoom in, out and back to fit. Drag the bar above the timeline to give the map more room; the arrow keys move it too, and Replay remembers where you left it. It opens where the latest alert fired, with the banner naming its most likely cause; with no alert it opens at the present, or at the start of the sample incident with `--demo`. **Play from start** replays from the beginning of the window.
+Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs a minute of the incident each second at 1×, and starts at 2×; 5× is there for long windows. It stops at each change, alert and health change so you can read it; untick **Pause at each event** to run straight through. The arrows beside Play step to the previous or next event. The buttons in the map's corner zoom in, out and back to fit. Space plays or pauses, and the left and right arrow keys step too. The timeline opens on the part of the window with something in it, so a short incident fills the track; **Whole window** shows all 2 hours. Drag the bar above the timeline to give the map more room; the arrow keys move it too, and Replay remembers where you left it. It opens where the latest alert fired, with the banner naming its most likely cause; with no alert it opens at the present, or at the start of the sample incident with `--demo`. **Play from start** replays from the beginning of the window.
 
 ## Colours
 
@@ -14,9 +14,11 @@ The card's text gives the counts and the first Warning Event that explains them,
 
 When your services name the app they belong to, each app gets a box with its own cluster box inside, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
 
-A card that changed in the last 3 minutes of replay time gets a teal **Changed** tag with the time. Links between services come from the [services file](../alerts/service-links.md). A link is teal when it touches the selected card, and dashed red or amber when both ends are unhealthy, moving the way the failure spreads. While an alert fires, the links from the selected card to the alerting service are drawn thicker and the others fade.
+The bar above the map has a chip per app: choose one to fade the rest and scroll to it. The pills beside them count what is failing and affected at the slider's time; click them for the list, with the latest three events, and pick a service there to select its card. The key on the right says what the map's marks mean.
 
-The timeline has a row of change markers, an **Alert** marker for each alert, and a row for each service that was unhealthy, coloured for as long as it was. Each marker names its sources, such as `GitLab+Argo+K8s` for a change that went from a merge to a rollout. Click a marker to jump to it and select the service it changed.
+A card that changed in the last 3 minutes of replay time gets a teal **Changed** tag with the time, and a dot runs along its links while the change rolls out. A card pulses for a minute after something happens to it. While an alert fires, the card of its most likely cause has a dashed outline and a **Likely cause** tag. Links between services come from the [services file](../alerts/service-links.md). A link is teal when it touches the selected card, and dashed red or amber when both ends are unhealthy, moving the way the failure spreads. While an alert fires, the links from the selected card to the alerting service are drawn thicker and the others fade.
+
+The timeline has a row of change markers, an **Alert** marker for each alert with the time it fired shaded until it resolved, and a row for each service that was unhealthy, coloured for as long as it was. Each marker names its sources, such as `GitLab+Argo+K8s` for a change that went from a merge to a rollout. Click a marker to jump to it and select the service it changed. The line beside the clock names the latest event and who made it.
 
 ## The banner
 
@@ -33,7 +35,7 @@ If no agent reports health yet, it says so, and Replay shows changes without col
 
 Click a card to see that service on the right. The table compares its status at the slider's time with its latest status, so you can tell whether something you're looking at is still broken. Under it is the last change to the service up to that time, with its diff and who made it. When a source can't say who made it, it reads "Who made it is unknown"; see [why the actor is unknown](changes.md#who-made-it).
 
-**Upstream changes** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. Click one to select it.
+**Changes to** lists every change to the service in the window, with changes after the slider's time faded; click one to see it, or **Open in Changes** for the full list. **Upstream changes** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. Click one to select it.
 
 ## Likely causes
 

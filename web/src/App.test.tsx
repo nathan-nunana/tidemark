@@ -397,6 +397,49 @@ describe('Replay screen', () => {
     expect(curves).toHaveLength(1);
   });
 
+  it('lists what needs attention and picks a card from the list', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: /^Show what needs attention: \d+ failing/,
+      }),
+    );
+    const panel = screen.getByRole('region', { name: 'Needs attention' });
+    expect(panel).toHaveTextContent('Needs attention at');
+    fireEvent.click(within(panel).getByRole('button', { name: /^checkout, Failing/ }));
+    expect(screen.getByRole('button', { name: /^checkout/, pressed: true })).toBeInTheDocument();
+  });
+
+  it('lists every change to the picked card, later ones marked', async () => {
+    stubReplay(Response.json(testReplay), [revoke]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^orders-db-sg/ }));
+    const list = screen.getByRole('region', { name: 'Changes to orders-db-sg' });
+    expect(list).toHaveTextContent('RevokeSecurityGroupIngress');
+    expect(within(list).getByRole('link', { name: 'Open in Changes' })).toHaveAttribute(
+      'href',
+      '?screen=changes',
+    );
+  });
+
+  it('fades the other apps when one is chosen', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => ({
+          ...s,
+          project: s.id === 'checkout' || s.id === 'web' ? 'store' : 'data',
+        })),
+      }),
+    );
+    render(<App />);
+    const apps = await screen.findByRole('group', { name: 'Show one app' });
+    fireEvent.click(within(apps).getByRole('button', { name: /^store/ }));
+    expect(screen.getByRole('region', { name: 'App data' })).toHaveClass('opacity-40');
+    expect(screen.getByRole('region', { name: 'App store' })).not.toHaveClass('opacity-40');
+  });
+
   it('plays from the start of the incident when opened at the alert', async () => {
     stubReplay(Response.json(testReplay));
     render(<App />);

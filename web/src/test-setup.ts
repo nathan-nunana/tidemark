@@ -11,3 +11,6 @@ afterEach(() => {
 afterEach(() => {
   window.history.replaceState(null, '', '/');
 });
+
+// jsdom lays nothing out, so it has no scrolling; the map scrolls to the app chosen.
+Element.prototype.scrollTo = () => undefined;

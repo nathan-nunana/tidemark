@@ -304,6 +304,7 @@ function Replayer({
   const [opened, setOpened] = useState(start ? firingKey : undefined);
   const top = ranked[0]?.changes.at(-1);
   const topNode = top ? nodeFor(replay, top) : undefined;
+  const causeNode = topNode?.id;
   if (firingKey !== undefined && firingKey !== opened && top && topNode) {
     setOpened(firingKey);
     setSelected(topNode.id);
@@ -362,6 +363,8 @@ function Replayer({
           t={t}
           selected={selected}
           alerted={firing?.service}
+          cause={incident ? causeNode : undefined}
+          events={events}
           onSelect={(id) => {
             pick(id);
           }}
@@ -577,6 +580,35 @@ const BADGE: Record<Exclude<HealthStatus, 'healthy'>, string> = {
   affected: 'M8 4.6v3.8M8 11v.4',
 };
 
+/** A card pulses this long, in replay time, after something happens to it. */
+const PULSE_MS = 60 * 1000;
+const PULSE_TONE: Record<EventKind, string> = {
+  change: 'text-accent',
+  failing: 'text-failing',
+  affected: 'text-affected',
+  alert: 'text-failing',
+  resolved: 'text-accent',
+  recovered: 'text-accent',
+};
+
+/** Whether the reader asked for less motion; animations that SVG runs
+ * itself don't follow the CSS media query, so they ask this. */
+function useReducedMotion(): boolean {
+  const query = '(prefers-reduced-motion: reduce)';
+  const [reduced, setReduced] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const list = window.matchMedia(query);
+    const onChange = () => {
+      setReduced(list.matches);
+    };
+    list.addEventListener('change', onChange);
+    return () => {
+      list.removeEventListener('change', onChange);
+    };
+  }, []);
+  return reduced;
+}
+
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5];
 
 function ServiceMap({
@@ -585,6 +617,8 @@ function ServiceMap({
   t,
   selected,
   alerted,
+  cause,
+  events,
   onSelect,
 }: {
   replay: Replay;
@@ -593,15 +627,41 @@ function ServiceMap({
   selected: string;
   /** The service an alert firing now names, which the chain leads to. */
   alerted: string | undefined;
+  /** The node of the incident's most likely cause. */
+  cause: string | undefined;
+  events: ReplayEvent[];
   onSelect: (id: string) => void;
 }) {
+  const still = useReducedMotion();
+  /** What just happened to each node, which makes its card pulse. */
+  const touched = new Map(
+    events.filter((e) => e.node && e.at <= t && t - e.at < PULSE_MS).map((e) => [e.node, e.kind]),
+  );
   // Marker ids go in url(#…), where useId's punctuation doesn't parse.
   const markers = `map${useId().replace(/[^\w-]/g, '')}`;
   const [measure, available] = useWidth();
   /** 1 fits the map to the panel; the buttons step above and below it. */
   const [zoom, setZoom] = useState(1);
+  /** The app the reader chose to look at; the others fade. */
+  const [focusApp, setFocusApp] = useState<string>();
+  /** Whether the list of what needs attention is open. */
+  const [attention, setAttention] = useState(false);
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const faded = (s: MapService | undefined) =>
+    focusApp !== undefined && s !== undefined && s.project !== focusApp;
+  const worstOf = (members: readonly MapService[]) =>
+    members
+      .map((m) => status(m).status)
+      .reduce<HealthStatus>(
+        (w, st) => (st === 'failing' || w === 'failing' ? 'failing' : st === 'affected' ? st : w),
+        'healthy',
+      );
   const byId = new Map(replay.services.map((s) => [s.id, s]));
   const status = (s: MapService) => statusAt(replay, s, t);
+  const unhealthy = replay.services
+    .filter((m) => !faded(m))
+    .map((m) => ({ service: m, ...status(m) }))
+    .filter((u) => u.status !== 'healthy');
   const recent = (s: MapService) =>
     changes
       .filter((c) => {
@@ -684,7 +744,18 @@ function ServiceMap({
         : 'edge';
     const onChain = chain.has(`${from}>${to}`);
     const path = across(from, to) ? crossPath(a, b, geometry) : linkPath(a, b, geometry);
-    return [{ from, to, tone, onChain, ...path }];
+    // A healthy link from a card that just changed carries the change on.
+    const rolling = states.every((s) => s === 'healthy') && recent(a) !== undefined;
+    return [
+      {
+        from,
+        to,
+        tone: rolling ? ('selected' as const) : tone,
+        rolling,
+        onChain,
+        ...path,
+      },
+    ];
   });
   links.sort(
     (p, q) =>
@@ -696,275 +767,569 @@ function ServiceMap({
   };
 
   return (
-    <section aria-label="Service map" className="relative min-h-0 min-w-0 max-md:h-[60dvh]">
-      <div ref={measure} className="dotted bg-page absolute inset-0 overflow-auto">
+    <section aria-label="Service map" className="flex min-h-0 min-w-0 flex-col max-md:h-[60dvh]">
+      <MapBar
+        apps={
+          grouped
+            ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
+            : []
+        }
+        focus={focusApp}
+        failing={unhealthy.filter((u) => u.status === 'failing').length}
+        affected={unhealthy.filter((u) => u.status === 'affected').length}
+        open={attention}
+        onOpen={setAttention}
+        onFocus={(name) => {
+          setFocusApp(name);
+          const band = bands.find((b) => b.name === name);
+          if (band) scroller.current?.scrollTo({ top: band.top * zoom - 12, behavior: 'smooth' });
+        }}
+      />
+      <div className="relative min-h-0 flex-1">
+        {attention && (
+          <Attention
+            t={t}
+            unhealthy={unhealthy}
+            latest={events
+              .filter(
+                (e) => e.at <= t && !faded(e.node === undefined ? undefined : byId.get(e.node)),
+              )
+              .slice(-3)
+              .reverse()}
+            onPick={(id) => {
+              onSelect(id);
+            }}
+            onClose={() => {
+              setAttention(false);
+            }}
+          />
+        )}
         <div
-          className="relative mx-auto"
-          style={{ width: `${String(width * zoom)}px`, height: `${String(height * zoom)}px` }}
+          ref={(el) => {
+            measure(el);
+            scroller.current = el;
+          }}
+          className="dotted bg-page absolute inset-0 overflow-auto"
         >
           <div
-            className="absolute top-0 left-0 origin-top-left"
-            style={{
-              width: `${String(width)}px`,
-              height: `${String(height)}px`,
-              transform: zoom === 1 ? undefined : `scale(${String(zoom)})`,
-            }}
+            className="relative mx-auto"
+            style={{ width: `${String(width * zoom)}px`, height: `${String(height * zoom)}px` }}
           >
-            {first === 0 && (
+            <div
+              className="absolute top-0 left-0 origin-top-left"
+              style={{
+                width: `${String(width)}px`,
+                height: `${String(height)}px`,
+                transform: zoom === 1 ? undefined : `scale(${String(zoom)})`,
+              }}
+            >
+              {first === 0 && (
+                <div
+                  className="text-secondary text-t3 absolute top-4 font-semibold"
+                  style={{ left: `${String(PAD)}px` }}
+                >
+                  Outside the cluster
+                </div>
+              )}
+              {!grouped && last >= 1 && (
+                <div
+                  aria-hidden="true"
+                  className="border-card-line absolute rounded-xl border border-dashed"
+                  style={{
+                    left: `${String(clusterX)}px`,
+                    width: `${String(clusterW)}px`,
+                    top: `${String(TOP - 38)}px`,
+                    bottom: `${String(PAD - 12)}px`,
+                  }}
+                />
+              )}
+              {grouped &&
+                bands.map((band) => {
+                  const worst = worstOf(band.members);
+                  return (
+                    <section
+                      key={band.name}
+                      aria-label={`App ${band.name ?? ''}`}
+                      className={`border-card-line bg-side/60 absolute rounded-2xl border transition-opacity ${
+                        focusApp !== undefined && band.name !== focusApp ? 'opacity-40' : ''
+                      }`}
+                      style={{
+                        left: `${String(PAD - 20)}px`,
+                        width: `${String(width - 2 * (PAD - 20))}px`,
+                        top: `${String(band.top)}px`,
+                        height: `${String(band.h)}px`,
+                      }}
+                    >
+                      <h3 className="absolute top-3 left-4 flex items-center gap-2 font-semibold">
+                        {band.name}
+                        {worst !== 'healthy' && (
+                          <span
+                            className={`flex items-center gap-1 text-[12px] ${statusText[worst]}`}
+                          >
+                            <svg
+                              aria-hidden="true"
+                              viewBox="0 0 16 16"
+                              className={`size-3.5 rounded-full fill-none stroke-2 ${
+                                worst === 'failing'
+                                  ? 'bg-lane-failing stroke-white'
+                                  : 'bg-lane-affected stroke-black'
+                              }`}
+                              strokeLinecap="round"
+                            >
+                              <path d={BADGE[worst]} />
+                            </svg>
+                            {statusWord[worst]}
+                          </span>
+                        )}
+                      </h3>
+                      {band.members.some((s) => s.column >= 1) && (
+                        <div
+                          aria-hidden="true"
+                          className="border-card-line absolute rounded-xl border border-dashed"
+                          style={{
+                            left: `${String(clusterX - (PAD - 20))}px`,
+                            width: `${String(clusterW)}px`,
+                            top: `${String(GROUP_HEAD - 12)}px`,
+                            height: `${String(band.cards + 24)}px`,
+                          }}
+                        />
+                      )}
+                    </section>
+                  );
+                })}
               <div
                 className="text-secondary text-t3 absolute top-4 font-semibold"
-                style={{ left: `${String(PAD)}px` }}
+                style={{ left: `${String(clusterX + 12)}px` }}
               >
-                Outside the cluster
+                Kubernetes
               </div>
-            )}
-            {!grouped && last >= 1 && (
-              <div
+              <svg
                 aria-hidden="true"
-                className="border-card-line absolute rounded-xl border border-dashed"
-                style={{
-                  left: `${String(clusterX)}px`,
-                  width: `${String(clusterW)}px`,
-                  top: `${String(TOP - 38)}px`,
-                  bottom: `${String(PAD - 12)}px`,
-                }}
-              />
-            )}
-            {grouped &&
-              bands.map((band) => {
-                const worst = band.members
-                  .map((s) => status(s).status)
-                  .reduce<HealthStatus>(
-                    (w, st) =>
-                      st === 'failing' || w === 'failing' ? 'failing' : st === 'affected' ? st : w,
-                    'healthy',
-                  );
-                return (
-                  <section
-                    key={band.name}
-                    aria-label={`App ${band.name ?? ''}`}
-                    className="border-card-line bg-side/60 absolute rounded-2xl border"
-                    style={{
-                      left: `${String(PAD - 20)}px`,
-                      width: `${String(width - 2 * (PAD - 20))}px`,
-                      top: `${String(band.top)}px`,
-                      height: `${String(band.h)}px`,
-                    }}
-                  >
-                    <h3 className="absolute top-3 left-4 flex items-center gap-2 font-semibold">
-                      {band.name}
-                      {worst !== 'healthy' && (
-                        <span
-                          className={`flex items-center gap-1 text-[12px] ${statusText[worst]}`}
-                        >
-                          <svg
-                            aria-hidden="true"
-                            viewBox="0 0 16 16"
-                            className={`size-3.5 rounded-full fill-none stroke-2 ${
-                              worst === 'failing'
-                                ? 'bg-lane-failing stroke-white'
-                                : 'bg-lane-affected stroke-black'
-                            }`}
-                            strokeLinecap="round"
-                          >
-                            <path d={BADGE[worst]} />
-                          </svg>
-                          {statusWord[worst]}
-                        </span>
+                width={width}
+                height={height}
+                className="absolute inset-0 overflow-visible"
+              >
+                <defs>
+                  {TONES.map((tone) => (
+                    <marker
+                      key={tone}
+                      id={`${markers}-${tone}`}
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto"
+                    >
+                      <path d="M0,1 L9,5 L0,9 z" fill={TONE_COLOR[tone]} />
+                    </marker>
+                  ))}
+                </defs>
+                {links.map((link) => {
+                  const unhealthy = link.tone === 'failing' || link.tone === 'affected';
+                  return (
+                    <g
+                      key={`${link.from}-${link.to}`}
+                      opacity={
+                        faded(byId.get(link.from)) && faded(byId.get(link.to))
+                          ? 0.15
+                          : chain.size > 0 && !link.onChain
+                            ? 0.4
+                            : 1
+                      }
+                    >
+                      <path
+                        d={link.d}
+                        fill="none"
+                        stroke={TONE_COLOR[link.tone]}
+                        strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.5 : 2}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeDasharray={unhealthy ? '6 6' : undefined}
+                        className={
+                          unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
+                        }
+                        markerEnd={arrow(link.tone)}
+                      />
+                      <circle cx={link.x1} cy={link.y1} r={2.5} fill={TONE_COLOR[link.tone]} />
+                      {link.rolling && !still && (
+                        <circle r={3.5} fill={TONE_COLOR.selected}>
+                          <animateMotion dur="1.6s" repeatCount="indefinite" path={link.d} />
+                        </circle>
                       )}
-                    </h3>
-                    {band.members.some((s) => s.column >= 1) && (
-                      <div
+                    </g>
+                  );
+                })}
+              </svg>
+              {replay.services.map((s) => {
+                const now = status(s);
+                const change = recent(s);
+                const fresh = change !== undefined && now.status === 'healthy';
+                const pulse = touched.get(s.id);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    aria-pressed={s.id === selected}
+                    title={change ? `${clock(ms(change.occurred_at))} ${change.summary}` : s.kind}
+                    onClick={() => {
+                      onSelect(s.id);
+                    }}
+                    style={{
+                      left: `${String(x(s))}px`,
+                      top: `${String(y(s))}px`,
+                      width: `${String(cardW)}px`,
+                      height: `${String(CARD_H)}px`,
+                    }}
+                    className={`bg-surface aria-pressed:ring-accent aria-pressed:ring-offset-page absolute flex items-center gap-2.5 rounded-[10px] border px-2.5 text-left aria-pressed:ring-2 aria-pressed:ring-offset-2 ${
+                      fresh ? 'border-accent' : cardBorder[now.status]
+                    } ${s.id === cause ? 'outline-accent outline-2 outline-offset-4 outline-dashed' : ''} ${
+                      faded(s) ? 'opacity-40' : ''
+                    }`}
+                  >
+                    {pulse && !still && (
+                      <span
                         aria-hidden="true"
-                        className="border-card-line absolute rounded-xl border border-dashed"
-                        style={{
-                          left: `${String(clusterX - (PAD - 20))}px`,
-                          width: `${String(clusterW)}px`,
-                          top: `${String(GROUP_HEAD - 12)}px`,
-                          height: `${String(band.cards + 24)}px`,
-                        }}
+                        className={`pulse-ring pointer-events-none absolute -inset-px rounded-[10px] ${PULSE_TONE[pulse]}`}
                       />
                     )}
-                  </section>
-                );
-              })}
-            <div
-              className="text-secondary text-t3 absolute top-4 font-semibold"
-              style={{ left: `${String(clusterX + 12)}px` }}
-            >
-              Kubernetes
-            </div>
-            <svg
-              aria-hidden="true"
-              width={width}
-              height={height}
-              className="absolute inset-0 overflow-visible"
-            >
-              <defs>
-                {TONES.map((tone) => (
-                  <marker
-                    key={tone}
-                    id={`${markers}-${tone}`}
-                    viewBox="0 0 10 10"
-                    refX="9"
-                    refY="5"
-                    markerWidth="7"
-                    markerHeight="7"
-                    orient="auto"
-                  >
-                    <path d="M0,1 L9,5 L0,9 z" fill={TONE_COLOR[tone]} />
-                  </marker>
-                ))}
-              </defs>
-              {links.map((link) => {
-                const unhealthy = link.tone === 'failing' || link.tone === 'affected';
-                return (
-                  <g
-                    key={`${link.from}-${link.to}`}
-                    opacity={chain.size > 0 && !link.onChain ? 0.4 : 1}
-                  >
-                    <path
-                      d={link.d}
-                      fill="none"
-                      stroke={TONE_COLOR[link.tone]}
-                      strokeWidth={link.onChain ? 2.5 : link.tone === 'edge' ? 1.5 : 2}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeDasharray={unhealthy ? '6 6' : undefined}
-                      className={
-                        unhealthy ? 'motion-safe:animate-[flow_0.9s_linear_infinite]' : undefined
-                      }
-                      markerEnd={arrow(link.tone)}
-                    />
-                    <circle cx={link.x1} cy={link.y1} r={2.5} fill={TONE_COLOR[link.tone]} />
-                  </g>
-                );
-              })}
-            </svg>
-            {replay.services.map((s) => {
-              const now = status(s);
-              const change = recent(s);
-              const fresh = change !== undefined && now.status === 'healthy';
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  aria-pressed={s.id === selected}
-                  title={change ? `${clock(ms(change.occurred_at))} ${change.summary}` : s.kind}
-                  onClick={() => {
-                    onSelect(s.id);
-                  }}
-                  style={{
-                    left: `${String(x(s))}px`,
-                    top: `${String(y(s))}px`,
-                    width: `${String(cardW)}px`,
-                    height: `${String(CARD_H)}px`,
-                  }}
-                  className={`bg-surface aria-pressed:ring-accent aria-pressed:ring-offset-page absolute flex items-center gap-2.5 rounded-[10px] border px-2.5 text-left aria-pressed:ring-2 aria-pressed:ring-offset-2 ${
-                    fresh ? 'border-accent' : cardBorder[now.status]
-                  }`}
-                >
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 16 16"
-                    className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-1.5 ${
-                      fresh ? 'bg-tint stroke-accent' : tileTone[now.status]
-                    }`}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d={kindIcon(s.kind)} />
-                  </svg>
-                  <span className="flex min-w-0 flex-col">
-                    <span className="truncate leading-tight font-semibold">
-                      {s.name}
-                      {now.status !== 'healthy' && (
-                        <span className="sr-only">, {statusWord[now.status]}:</span>
-                      )}
-                    </span>
-                    {/* Two lines at most, so cards keep their size; the panel has it all. */}
-                    <span
-                      className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
-                        fresh
-                          ? 'text-accent'
-                          : now.status === 'healthy'
-                            ? 'text-t3'
-                            : `font-semibold ${statusText[now.status]}`
-                      }`}
-                    >
-                      {fresh ? `Changed at ${clock(ms(change.occurred_at))}` : now.text}
-                    </span>
-                  </span>
-                  {now.status !== 'healthy' && (
+                    {s.id === cause && (
+                      <span
+                        aria-hidden="true"
+                        className="bg-accent text-on-accent absolute -top-2.5 left-2 rounded px-1.5 text-[10px] leading-4 font-semibold"
+                      >
+                        Likely cause
+                      </span>
+                    )}
                     <svg
                       aria-hidden="true"
                       viewBox="0 0 16 16"
-                      className={`ring-page absolute -top-2 -right-2 size-[18px] rounded-full ring-2 ${
-                        now.status === 'failing'
-                          ? 'bg-lane-failing stroke-white'
-                          : 'bg-lane-affected stroke-black'
-                      } fill-none stroke-2`}
+                      className={`size-7 shrink-0 rounded-[7px] fill-none stroke-[1.3] p-1.5 ${
+                        fresh ? 'bg-tint stroke-accent' : tileTone[now.status]
+                      }`}
                       strokeLinecap="round"
+                      strokeLinejoin="round"
                     >
-                      <path d={BADGE[now.status]} />
+                      <path d={kindIcon(s.kind)} />
                     </svg>
-                  )}
-                </button>
-              );
-            })}
+                    <span className="flex min-w-0 flex-col">
+                      <span className="truncate leading-tight font-semibold">
+                        {s.name}
+                        {s.id === cause && <span className="sr-only">, likely cause</span>}
+                        {now.status !== 'healthy' && (
+                          <span className="sr-only">, {statusWord[now.status]}:</span>
+                        )}
+                      </span>
+                      {/* Two lines at most, so cards keep their size; the panel has it all. */}
+                      <span
+                        className={`text-secondary mt-0.5 line-clamp-2 leading-tight ${
+                          fresh
+                            ? 'text-accent'
+                            : now.status === 'healthy'
+                              ? 'text-t3'
+                              : `font-semibold ${statusText[now.status]}`
+                        }`}
+                      >
+                        {fresh ? `Changed at ${clock(ms(change.occurred_at))}` : now.text}
+                      </span>
+                    </span>
+                    {now.status !== 'healthy' && (
+                      <svg
+                        aria-hidden="true"
+                        viewBox="0 0 16 16"
+                        className={`ring-page absolute -top-2 -right-2 size-[18px] rounded-full ring-2 ${
+                          now.status === 'failing'
+                            ? 'bg-lane-failing stroke-white'
+                            : 'bg-lane-affected stroke-black'
+                        } fill-none stroke-2`}
+                        strokeLinecap="round"
+                      >
+                        <path d={BADGE[now.status]} />
+                      </svg>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
-      </div>
-      <div
-        role="group"
-        aria-label="Zoom"
-        className="bg-surface border-card-line absolute right-3 bottom-3 flex flex-col overflow-hidden rounded-lg border shadow-lg"
-      >
-        {(
-          [
+        <div
+          role="group"
+          aria-label="Zoom"
+          className="bg-surface border-card-line absolute right-3 bottom-3 flex flex-col overflow-hidden rounded-lg border shadow-lg"
+        >
+          {(
             [
-              'Zoom in',
-              'M8 3v10M3 8h10',
-              () => {
-                step(1);
-              },
-            ],
-            [
-              'Zoom out',
-              'M3 8h10',
-              () => {
-                step(-1);
-              },
-            ],
-            [
-              'Fit to panel',
-              'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
-              () => {
-                setZoom(1);
-              },
-            ],
-          ] as const
-        ).map(([label, d, act]) => (
-          <button
-            key={label}
-            type="button"
-            aria-label={label}
-            title={label}
-            onClick={act}
-            className="hover:bg-hover border-line grid size-8 place-items-center border-b last:border-b-0 max-md:size-11"
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              className="stroke-t1 size-3.5 fill-none stroke-[1.5]"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+              [
+                'Zoom in',
+                'M8 3v10M3 8h10',
+                () => {
+                  step(1);
+                },
+              ],
+              [
+                'Zoom out',
+                'M3 8h10',
+                () => {
+                  step(-1);
+                },
+              ],
+              [
+                'Fit to panel',
+                'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
+                () => {
+                  setZoom(1);
+                },
+              ],
+            ] as const
+          ).map(([label, d, act]) => (
+            <button
+              key={label}
+              type="button"
+              aria-label={label}
+              title={label}
+              onClick={act}
+              className="hover:bg-hover border-line grid size-8 place-items-center border-b last:border-b-0 max-md:size-11"
             >
-              <path d={d} />
-            </svg>
-          </button>
-        ))}
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                className="stroke-t1 size-3.5 fill-none stroke-[1.5]"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d={d} />
+              </svg>
+            </button>
+          ))}
+        </div>
       </div>
+    </section>
+  );
+}
+
+/** The bar above the map: a chip per app to look at one, the count of
+ * what's unhealthy, which opens the list of it, and what the map's marks
+ * mean. */
+function MapBar({
+  apps,
+  focus,
+  failing,
+  affected,
+  open,
+  onOpen,
+  onFocus,
+}: {
+  apps: { name: string; worst: HealthStatus }[];
+  focus: string | undefined;
+  failing: number;
+  affected: number;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+  onFocus: (name: string | undefined) => void;
+}) {
+  const chip =
+    'text-secondary text-t2 aria-pressed:bg-surface aria-pressed:text-t1 flex min-h-7 items-center gap-1.5 rounded-md px-2.5 font-semibold whitespace-nowrap aria-pressed:shadow-sm max-md:min-h-10';
+  return (
+    <div className="border-line bg-page flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-3 py-2">
+      {apps.length > 1 && (
+        <div
+          role="group"
+          aria-label="Show one app"
+          className="bg-tile flex flex-wrap rounded-lg p-0.5"
+        >
+          <button
+            type="button"
+            aria-pressed={focus === undefined}
+            onClick={() => {
+              onFocus(undefined);
+            }}
+            className={chip}
+          >
+            All apps
+          </button>
+          {apps.map((app) => (
+            <button
+              key={app.name}
+              type="button"
+              aria-pressed={focus === app.name}
+              onClick={() => {
+                onFocus(focus === app.name ? undefined : app.name);
+              }}
+              className={chip}
+            >
+              <span
+                aria-hidden="true"
+                className={`size-2 rounded-full ${
+                  app.worst === 'failing'
+                    ? 'bg-lane-failing'
+                    : app.worst === 'affected'
+                      ? 'bg-lane-affected'
+                      : 'bg-lane-ok'
+                }`}
+              />
+              {app.name}
+              {app.worst !== 'healthy' && (
+                <span className="sr-only">, {statusWord[app.worst]}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+      {failing + affected > 0 ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={`Show what needs attention: ${[
+            failing ? `${String(failing)} failing` : '',
+            affected ? `${String(affected)} affected` : '',
+          ]
+            .filter(Boolean)
+            .join(', ')}`}
+          onClick={() => {
+            onOpen(!open);
+          }}
+          className="group flex gap-1.5 rounded-full"
+        >
+          {(
+            [
+              ['failing', failing],
+              ['affected', affected],
+            ] as const
+          )
+            .filter(([, n]) => n > 0)
+            .map(([kind, n]) => (
+              <span
+                key={kind}
+                className={`text-secondary flex h-[26px] items-center gap-1.5 rounded-full px-2.5 font-semibold group-hover:brightness-110 group-aria-expanded:ring-1 group-aria-expanded:ring-current ${
+                  kind === 'failing' ? 'bg-failing-bg text-failing' : 'bg-affected-bg text-affected'
+                }`}
+              >
+                <EventGlyph kind={kind} />
+                {String(n)} {kind}
+              </span>
+            ))}
+        </button>
+      ) : (
+        <span className="bg-tile text-secondary text-t3 flex h-[26px] items-center rounded-full px-2.5 font-semibold">
+          Everything healthy
+        </span>
+      )}
+      <ul
+        aria-label="What the map shows"
+        className="text-secondary text-t3 ml-auto flex flex-wrap items-center gap-x-3 gap-y-1"
+      >
+        <li className="flex items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className="border-edge h-2.5 w-4 rounded-sm border border-dashed"
+          />
+          Cluster
+        </li>
+        <li className="flex items-center gap-1.5">
+          <svg aria-hidden="true" viewBox="0 0 18 8" className="h-2 w-[18px]">
+            <path d="M1 4h16" className="stroke-accent" strokeWidth="2" />
+            <circle cx="9" cy="4" r="2.5" className="fill-accent" />
+          </svg>
+          Change rolling out
+        </li>
+        <li className="flex items-center gap-1.5">
+          <span aria-hidden="true" className="border-accent h-2.5 w-4 rounded-sm border" />
+          Just changed
+        </li>
+        <li className="flex items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className="outline-accent h-2.5 w-4 rounded-sm outline-dashed outline-1 outline-offset-1"
+          />
+          Likely cause
+        </li>
+        <li className="flex items-center gap-1.5">
+          <EventGlyph kind="failing" />
+          Failing
+        </li>
+        <li className="flex items-center gap-1.5">
+          <EventGlyph kind="affected" />
+          Affected
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+/** What needs attention at the moment shown, and the latest events, over
+ * the map's top right corner. */
+function Attention({
+  t,
+  unhealthy,
+  latest,
+  onPick,
+  onClose,
+}: {
+  t: number;
+  unhealthy: { service: MapService; status: HealthStatus; text: string }[];
+  latest: ReplayEvent[];
+  onPick: (id: string) => void;
+  onClose: () => void;
+}) {
+  return (
+    <section
+      aria-label="Needs attention"
+      className="bg-panel border-card-line absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] w-80 flex-col gap-2 overflow-auto rounded-xl border p-3 shadow-xl"
+    >
+      <header className="flex items-center justify-between">
+        <h3 className="font-semibold">Needs attention at {clock(t)}</h3>
+        <button
+          type="button"
+          aria-label="Close"
+          onClick={onClose}
+          className="hover:bg-hover text-t3 grid size-7 place-items-center rounded-md"
+        >
+          ×
+        </button>
+      </header>
+      {unhealthy.length ? (
+        <ul className="flex flex-col gap-1">
+          {unhealthy.map(({ service, status: st, text }) => (
+            <li key={service.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  onPick(service.id);
+                }}
+                className="hover:bg-hover flex w-full items-start gap-2 rounded-lg p-1.5 text-left"
+              >
+                <EventGlyph kind={st === 'failing' ? 'failing' : 'affected'} />
+                <span className="flex min-w-0 flex-col">
+                  <span className="font-semibold">
+                    {service.name}
+                    <span className="sr-only">, {statusWord[st]}</span>
+                  </span>
+                  <span className={`text-secondary line-clamp-2 ${statusText[st]}`}>{text}</span>
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-t3">Nothing. Every service is healthy.</p>
+      )}
+      <h4 className="text-secondary text-t3 mt-1 font-semibold">Latest</h4>
+      {latest.length ? (
+        <ol className="flex flex-col gap-1.5">
+          {latest.map((e) => (
+            <li key={`${String(e.at)}${e.kind}${e.text}`} className="text-secondary flex gap-2">
+              <EventGlyph kind={e.kind} />
+              <span className="text-t3 tabular-nums">{clock(e.at)}</span>
+              <span className="text-t2 line-clamp-2 min-w-0" title={describeEvent(e)}>
+                {describeEvent(e)}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p className="text-t3">Nothing yet.</p>
+      )}
     </section>
   );
 }
@@ -1124,6 +1489,10 @@ function ThenAndNow({
     .sort((a, b) => newest(a.change, b.change))
     .slice(0, 3);
   const names = new Map(replay.services.map((s) => [s.id, s.name]));
+  /** Every change to this node in the window, oldest first. */
+  const mine = changes
+    .filter((c) => nodeFor(replay, c)?.id === node.id)
+    .sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at));
 
   return (
     <aside
@@ -1192,6 +1561,46 @@ function ThenAndNow({
           No changes to {node.name} up to {clock(t)}.
         </div>
       )}
+      <section aria-label={`Changes to ${node.name}`} className="flex flex-col gap-1.5">
+        <h4 className="m-0 font-semibold">Changes to {node.name}</h4>
+        {mine.length ? (
+          <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
+            {mine.map((change) => {
+              const later = ms(change.occurred_at) > t;
+              return (
+                <li key={change.id}>
+                  <button
+                    type="button"
+                    aria-pressed={change.id === last?.id}
+                    onClick={() => {
+                      onPick(node.id, change.id);
+                    }}
+                    className={`hover:bg-hover aria-pressed:bg-tint flex w-full gap-2 rounded-md px-2 py-1 text-left ${
+                      later ? 'opacity-50' : ''
+                    }`}
+                  >
+                    <span className="text-t3 tabular-nums">{formatClock(change.occurred_at)}</span>
+                    <span className="min-w-0">
+                      <span className="line-clamp-2">{change.summary}</span>
+                      <span className="text-secondary text-t3">
+                        {change.actor === 'unknown'
+                          ? 'who is unknown'
+                          : `by ${shortActor(change.actor)}`}
+                        {later && `, after ${clock(t)}`}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <p className="text-t3 m-0">No changes in this window.</p>
+        )}
+        <a href="?screen=changes" className="text-accent self-start font-semibold hover:underline">
+          Open in Changes
+        </a>
+      </section>
       {above.length > 0 && (
         <section aria-label="Upstream changes" className="flex flex-col gap-1.5">
           <h4 className="m-0 font-semibold">Upstream changes</h4>
