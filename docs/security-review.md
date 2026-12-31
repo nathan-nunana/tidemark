@@ -87,10 +87,10 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T5 | TB5 GitLab, Terraform | S, R | A shared-secret holder names any project, account or actor | Secrets bound to paths and accounts in the senders file | Fixed: M3, unless the shared secrets are still set; actors within a sender's own part are as claimed |
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | 31-day window on every read, row limits on alerts and health, no query for a reader in no team | Fixed: M4 |
 | T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Pending sign-ins live in the browser's login cookie; nothing is written | Fixed: M5 |
-| T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | Error logged | Yes: M6 |
+| T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | A read that can't be recorded answers 503 | Fixed: M6 |
 | T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read | Yes: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
-| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session cookie, SameSite=Lax, escaping | Low: L1 to L5 |
+| T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, escaping | Low: L1, L3 to L5 (L2 fixed) |
 | T12 | TB7 object authors | S, T | Argo's `initiatedBy` names someone else, Warning Events mark a workload failing | None beyond Kubernetes RBAC | Low: L6 |
 | T13 | TB7 Helm Secrets | E, D | `helm.namespaces` includes kube-system, or release Secrets exhaust memory | Name and namespace checks, 32 MiB per release, node and path caps | Low: L7 |
 | T14 | CI | T | A moved action tag in the job that pushes images | Job-level permissions | Low: L8 |
@@ -189,7 +189,7 @@ Fix: Keep state, nonce and the PKCE verifier in a signed, encrypted login cookie
 
 Verify: A test calling `login` past the cap expects 429, or expects the row count to stay at the cap.
 
-Status: fixed on the `docs/security-review` branch. `login` writes nothing: the state, nonce and PKCE verifier go into the `tidemark_login` cookie (HttpOnly, SameSite=Lax, Secure over HTTPS, 10 minutes), and the callback reads them back from it and clears it (`auth.rs` `Login`). Migration 0015 drops the `logins` table. I chose this over a cap, because anyone could fill a cap and lock real users out of sign-in for 10 minutes. The cookie is neither signed nor encrypted, which needs a server key and a new crate. A forged value only affects the browser that holds it. Tidemark is a confidential client with a client secret, so the verifier is defence in depth. Signing in someone else's browser still needs cookie tossing, as before (L2). The state is no longer single-use on the server: the provider's codes are single-use, and the callback clears the cookie. Tests cover the cookie round-trip, forged and short cookies, and a cookie from another sign-in.
+Status: fixed on the `docs/security-review` branch. `login` writes nothing: the state, nonce and PKCE verifier go into the login cookie (`__Host-tidemark_login` over HTTPS, HttpOnly, SameSite=Lax, 10 minutes), and the callback reads them back from it and clears it (`auth.rs` `Login`). Migration 0015 drops the `logins` table. I chose this over a cap, because anyone could fill a cap and lock real users out of sign-in for 10 minutes. The cookie is neither signed nor encrypted. Signing it would not stop cookie tossing, since anyone can get a validly signed value from `/auth/login`, as anyone could get a stored state before. What stops a planted value is the `__Host-` prefix, so L2 is fixed with this. Tidemark is a confidential client with a client secret, so the verifier in the cookie is defence in depth. The state is no longer single-use on the server: the provider's codes are single-use, and the callback clears the cookie. Tests cover the cookie round-trip, forged and short cookies, and a cookie from another sign-in.
 
 ### [MEDIUM] M6: The read audit log fails open
 
@@ -200,6 +200,8 @@ Scenario: When recording a read fails (disk full, a refused write while reads st
 Fix: Answer 503 when the audit write fails, or record the read before running the handler and update its status after.
 
 Verify: A test with a store whose audit insert fails expects 503 and no body.
+
+Status: fixed on the `docs/security-review` branch. When the audit insert fails, `require_reader` logs the reader and path, drops the answer and responds 503 asking the reader to try again (`auth.rs`). The handler has already run, but reads change nothing, so only the answer had to be withheld. The test `a_read_that_cant_be_audited_is_not_answered` drops the audit table and expects 503 without the changes, for a person and for an agent. While the audit table can't be written, signed-in reads are down: I chose losing availability over losing the record. Reads without OIDC (loopback only) are not audited, as before.
 
 ### [MEDIUM] M7: `tm mcp` hands untrusted text to a model without saying so
 
@@ -242,6 +244,8 @@ Scenario: Someone controlling a sibling subdomain sets their own login cookie on
 Fix: Name it `__Host-tidemark_login` over HTTPS, as the session cookie is.
 
 Verify: Extend `https_sessions_use_a_secure_host_cookie` to the login cookie.
+
+Status: fixed on the `docs/security-review` branch, with M5: over HTTPS the login cookie is `__Host-tidemark_login` (`auth.rs` `Oidc::login_cookie`), and the test checks it.
 
 ### [LOW] L3: Logout has no Origin check
 
@@ -371,7 +375,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M3 shared GitLab and Terraform secrets | Fixed with the senders file; claimed actors within a sender's own part remain | Maintainers | CI OIDC tokens if teams ask |
 | M4 unbounded reads | Fixed | Maintainers | Done |
 | M5 | Fixed | Maintainers | v0.3.0 |
-| M6, M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M6 | Fixed | Maintainers | v0.3.0 |
+| M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 

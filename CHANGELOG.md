@@ -31,6 +31,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
+- Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
 - Each `GET /auth/login`, signed in or not, wrote a row to the database. A sign-in waiting for the identity provider now lives in the browser's login cookie, and migration 0015 drops the `logins` table. Sign-ins started before the upgrade must start again.
 - One read could ask for years of alerts or health reports and make the server load them all. Every route that takes `since` and `until` now answers 400 for a window over 31 days, and alerts and health spans answer 400 when a window holds more than 5,000 alerts or 20,000 health reports that the reader may see.
 - A custom EventBridge event with CloudTrail's detail-type was stored as a real AWS change, with whatever caller and account it named. The CloudTrail rules in `deploy/terraform/cloudtrail` now match only an `aws.` source, and the server ignores events without one. Apply the module again to update the rules.

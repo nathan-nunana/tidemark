@@ -1913,6 +1913,16 @@ pub(crate) mod tests {
         );
     }
 
+    impl Store {
+        /// Makes every read audit insert fail, as a full disk would.
+        pub(crate) async fn break_read_audit(&self) {
+            sqlx::query("DROP TABLE read_audit")
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+
     pub(crate) async fn memory_store() -> Store {
         let Ok(url) = std::env::var("TIDEMARK_TEST_POSTGRES_URL") else {
             return Store::connect("sqlite::memory:").await.unwrap();
