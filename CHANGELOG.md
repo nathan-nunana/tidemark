@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Per-cluster ingest tokens: `--cluster-tokens-file` (and `clusterTokens` in the server's chart) lists each cluster's agent token as a SHA-256 hash. A token writes changes, actors, heartbeats and health reports only for its own cluster, and only Kubernetes, Argo CD, Flux and Helm changes, so a token taken from one cluster can't write for another or pose as GitLab, GitHub, Terraform or CloudTrail. `--ingest-token` still works, writes for any cluster, and the server warns while it is set. See `deploy/cluster-tokens.example.yaml`.
 - `GET /v1/workloads/changes`: the change sets before a workload last went affected or failing, ranked as an alert's causes are, with its current health. For clients such as KubeNx, signed in with an agent token.
 - Helm values diffs, off by default: with the agent chart's `helm.namespaces`, the agent reads Helm's release Secrets in those namespaces and sends each finished install, upgrade or rollback with the chart and the values paths that changed, never a value. Rollouts Helm wrote during it join it.
 - GitHub webhooks: pushes, merged pull requests, finished workflow runs and finished deployments, signed with `--github-webhook-secret`, each joined to the rollout of its commit. Teams grant repositories with `github:`.
@@ -35,6 +36,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The server's chart takes `clusterTokens` or `ingestToken.existingSecret`, and needs one of them; the install guide now gives each cluster its own token.
 - Replay tells the cause story: an alert opens its most likely cause and draws the path to the service that alerted, ranked causes show source, time, actor and points and stay after the alert resolves, the panel lists upstream changes, and the banner says when and how an incident resolved. Failing and affected cards and lanes carry words, timeline markers name their source and rank, a legend explains them, and links that cross no longer hide a failure path.
 - Replay fits the panel it is in and works on a phone, with the screens in a bar at the bottom. The address keeps the screen, and "Copy link to this moment" opens the same minute and service.
 - Sources lists Terraform, Argo CD, Flux and Helm once they have sent a change, and a cluster with no agent heartbeat says changes may be missing. Changes marks a change made outside CI in neutral text, since it isn't a failure.

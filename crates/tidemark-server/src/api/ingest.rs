@@ -1,8 +1,10 @@
 //! `POST /v1/events`: agents and webhook bridges push batches of changes.
 //! `POST /v1/actors`: agents name who made changes they sent earlier.
 
+use std::sync::Arc;
+
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -36,15 +38,59 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 
 pub(super) async fn require_ingest_token(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    authorize(&state, request.headers())?;
+    let ingester = authorize(&state, request.headers())?;
+    request.extensions_mut().insert(ingester);
     Ok(next.run(request).await)
+}
+
+/// Who sent an agent's write.
+#[derive(Debug, Clone)]
+pub enum Ingester {
+    /// The shared `--ingest-token`, which writes for every cluster.
+    Shared,
+    /// A cluster's own token, which writes for that cluster only.
+    Cluster(Arc<str>),
+}
+
+/// The sources an agent sends. A cluster's token sends nothing else, so it
+/// can't pose as GitHub, Terraform or CloudTrail.
+const AGENT_SOURCES: [Source; 4] = [
+    Source::Kubernetes,
+    Source::Argocd,
+    Source::Flux,
+    Source::Helm,
+];
+
+/// The cluster an agent's change key names: every agent source starts its
+/// `raw_ref` with `<scheme>:<cluster>/`.
+fn ref_cluster(raw_ref: &str) -> Option<&str> {
+    let (_, rest) = raw_ref.split_once(':')?;
+    rest.split_once('/').map(|(cluster, _)| cluster)
+}
+
+impl Ingester {
+    /// Refuses a write that names a cluster other than the token's own.
+    pub(super) fn check_cluster(&self, cluster: Option<&str>, what: &str) -> Result<(), ApiError> {
+        match self {
+            Self::Shared => Ok(()),
+            Self::Cluster(own) if cluster == Some(&**own) => Ok(()),
+            Self::Cluster(own) => Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{what} is for cluster {}, but this token writes for {own} only",
+                    cluster.unwrap_or("none")
+                ),
+            )),
+        }
+    }
 }
 
 async fn ingest(
     State(state): State<AppState>,
+    Extension(ingester): Extension<Ingester>,
     body: Result<Json<Vec<IncomingChange>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
     let Json(mut changes) =
@@ -57,6 +103,17 @@ async fn ingest(
         )));
     }
     for (index, change) in changes.iter_mut().enumerate() {
+        let what = format!("change {}", index + 1);
+        if matches!(ingester, Ingester::Cluster(_)) && !AGENT_SOURCES.contains(&change.source) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("{what}: a cluster's token sends only what its agent watches"),
+            ));
+        }
+        ingester.check_cluster(change.target.cluster.as_deref(), &what)?;
+        // Keys are unique per source and the first writer wins, so a token must not
+        // take a key that another cluster's change will arrive under.
+        ingester.check_cluster(ref_cluster(&change.raw_ref), &format!("{what}'s raw_ref"))?;
         state
             .redactor
             .redact(change)
@@ -74,6 +131,7 @@ async fn ingest(
 /// their actor when they send the change.
 async fn actors(
     State(state): State<AppState>,
+    Extension(ingester): Extension<Ingester>,
     body: Result<Json<Vec<Attribution>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AttributeOutcome>), ApiError> {
     let Json(attributions) =
@@ -95,6 +153,10 @@ async fn actors(
             .redactor
             .check_identity("raw_ref", &attribution.raw_ref)
             .map_err(|err| ApiError::bad_request(format!("actor {position}: {err}")))?;
+        ingester.check_cluster(
+            ref_cluster(&attribution.raw_ref),
+            &format!("actor {position}"),
+        )?;
     }
     let outcome = state
         .store
@@ -114,25 +176,34 @@ pub(super) fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let Some(expected) = &state.ingest_token else {
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<Ingester, ApiError> {
+    if state.ingest_token.is_none() && state.cluster_tokens.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "ingest is disabled; start the server with --ingest-token or TIDEMARK_INGEST_TOKEN",
+            "ingest is disabled; start the server with --cluster-tokens-file or --ingest-token",
         ));
-    };
-    if bearer_matches(headers, expected) {
-        Ok(())
-    } else {
-        Err(ApiError::new(
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty());
+    if let (Some(tokens), Some(token)) = (&state.cluster_tokens, token)
+        && let Some(cluster) = tokens.cluster(token)
+    {
+        return Ok(Ingester::Cluster(cluster));
+    }
+    match &state.ingest_token {
+        Some(expected) if bearer_matches(headers, expected) => Ok(Ingester::Shared),
+        _ => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "missing or wrong ingest token",
-        ))
+        )),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
@@ -176,7 +247,7 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body["error"],
-            "ingest is disabled; start the server with --ingest-token or TIDEMARK_INGEST_TOKEN"
+            "ingest is disabled; start the server with --cluster-tokens-file or --ingest-token"
         );
 
         let (status, body) = send(state(Some("dev")).await, post(&batch(1), None)).await;
@@ -185,6 +256,83 @@ mod tests {
 
         let (status, _) = send(state(Some("dev")).await, post(&batch(1), Some("nope"))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A server with no shared token: `eu-token` writes for prod-eu-1, `dev-token` for dev.
+    pub(crate) async fn bound_state() -> AppState {
+        let mut state = AppState::new(memory_store().await, None);
+        let text = format!(
+            "clusters:\n  - name: prod-eu-1\n    token_sha256: {}\n  \
+             - name: dev\n    token_sha256: {}\n",
+            crate::auth::token_hash("eu-token"),
+            crate::auth::token_hash("dev-token"),
+        );
+        let tokens = crate::cluster_tokens::ClusterTokens::parse(&text).unwrap();
+        state.cluster_tokens = Some(std::sync::Arc::new(tokens));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_cluster_token_writes_for_its_own_cluster_only() {
+        let state = bound_state().await;
+        let ours = incoming(
+            Source::Kubernetes,
+            "k8s:prod-eu-1/Deployment/shop/web/7",
+            None,
+        );
+        let (status, body) = send(state.clone(), post(&json!([ours]), Some("eu-token"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let (status, body) = send(state.clone(), post(&json!([ours]), Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "change 1 is for cluster prod-eu-1, but this token writes for dev only"
+        );
+
+        // A dev change can't take the key prod's next change arrives under.
+        let mut squat = incoming(
+            Source::Kubernetes,
+            "k8s:prod-eu-1/Deployment/shop/web/8",
+            None,
+        );
+        squat.target.cluster = Some("dev".into());
+        let (status, body) = send(state.clone(), post(&json!([squat]), Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "change 1's raw_ref is for cluster prod-eu-1, but this token writes for dev only"
+        );
+
+        let change = incoming(Source::Github, "gh:1", None);
+        let (status, body) = send(state.clone(), post(&json!([change]), Some("eu-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "change 1: a cluster's token sends only what its agent watches"
+        );
+
+        let (status, _) = send(state, post(&batch(1), Some("nope"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_cluster_token_names_actors_in_its_own_cluster_only() {
+        let state = bound_state().await;
+        let ours = json!([{"raw_ref": "k8s:prod-eu-1/Deployment/shop/web/7", "actor": "ana"}]);
+        let (status, body) = send(state.clone(), post_actors(&ours, Some("eu-token"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let (status, body) = send(state.clone(), post_actors(&ours, Some("dev-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "actor 1 is for cluster prod-eu-1, but this token writes for dev only"
+        );
+
+        let other = json!([{"raw_ref": "gl:1", "actor": "ana"}]);
+        let (status, _) = send(state, post_actors(&other, Some("eu-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

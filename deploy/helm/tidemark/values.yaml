@@ -4,7 +4,13 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# Secret holding the bearer token agents send. Required. Create it with:
+# Each cluster's agent token, as a SHA-256 hash, so a token writes changes for
+# its own cluster only. See deploy/cluster-tokens.example.yaml. Set this or
+# ingestToken; this one is safer.
+clusterTokens: ""
+
+# Secret holding one bearer token that every agent sends. A leaked copy writes
+# changes for any cluster and source, so prefer clusterTokens. Create it with:
 #   kubectl create secret generic tidemark-ingest --from-literal=token=$(openssl rand -hex 32)
 ingestToken:
   existingSecret: ""

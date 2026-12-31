@@ -67,7 +67,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | TB1 | Browser to read listener | Session cookie: 32 random bytes, stored as SHA-256, 12 hours, `__Host-`, Secure, HttpOnly, SameSite=Lax over HTTPS | `require_reader` on every read route, team scope in SQL with bound values or in Rust filters, 404 outside scope | Without OIDC the listener must be loopback and the Host header a loopback name. TLS is the Ingress's job |
 | TB2 | `tm` and `tm mcp` to read listener | Agent token, looked up by SHA-256 in the teams file | Union of the agent's teams, never admin | `tm` refuses plain HTTP off loopback and doesn't follow redirects |
 | TB3 | Server to OIDC provider | PKCE S256, single-use state tied to a cookie, nonce, `at_hash` | Groups claim maps to teams | Redirects not followed. Callback always lands on `/` |
-| TB4 | Agent to intake | One ingest token, shared by every cluster's agent | None. The cluster, source and actor are whatever the agent says | See H2 and M1 |
+| TB4 | Agent to intake | Each cluster's own ingest token, known to the server by its hash (`--cluster-tokens-file`); the older shared `--ingest-token` still works | A cluster's token writes only its own cluster's changes, actors, heartbeats and health, from agent sources only. The actor of a Kubernetes change is still whatever its own agent says | H2 fixed; see M1 |
 | TB5 | Webhooks and CI to intake | GitHub and PagerDuty: HMAC. GitLab, Alertmanager, Grafana, Terraform: shared bearer secrets, compared in constant time | None. GitLab and Terraform senders name their own actor and target | Body limits per route. Intake serves no read routes |
 | TB6 | SQS to server | IAM on the queue, queue policy pinned to the rule's ARN | The rule matches `detail-type` only | Request parameters are never stored. See M2 |
 | TB7 | Kubernetes API to agent | ServiceAccount token | get, list and watch only. Secrets only through a per-namespace Role when `helm.namespaces` is set | Helm Secrets are filtered to `type=helm.sh/release.v1`, and a release must match its Secret's name and namespace |
@@ -80,7 +80,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 
 | # | Element or flow | STRIDE | Threat | Existing control | Gap? |
 | --- | --- | --- | --- | --- | --- |
-| T1 | TB4 agent to intake | S, T | A token from one cluster writes changes, actors, heartbeats and health for another cluster, under any source | Constant-time token check | Yes: H2 |
+| T1 | TB4 agent to intake | S, T | A token from one cluster writes changes, actors, heartbeats and health for another cluster, under any source | Token bound to its cluster and to agent sources | Fixed: H2, unless the shared token is still set |
 | T2 | Agent and redactor | I | Credential values in workload env or args stored in diffs and summaries | Agent hashes env values and credential args; redactor masks env value ops | Fixed: H1 |
 | T3 | TB4, TB5 transport | I, S | Tokens and secrets read off the wire, then used for T1 | TLS at the Ingress in the install guide | Partly: M1 |
 | T4 | TB6 EventBridge | S, T | Custom events shaped like CloudTrail stored as real AWS changes with a chosen actor | Queue policy on the rule's ARN | Yes: M2 |
@@ -118,6 +118,8 @@ Fix: In the agent, replace each `env[].value` in containers and init containers 
 Verify: An agent test diffs two Deployments that differ only in one env value, `old-marker` to `new-marker`, and asserts neither marker is in the serialized change. A core test redacts the `replace` op above and expects `[redacted]`. Both fail today.
 
 ### [HIGH] H2: One ingest token writes as any cluster, any source and any actor
+
+Status: fixed on the `docs/security-review` branch for installs that use `--cluster-tokens-file`. Each cluster's token is listed by its SHA-256 hash with the cluster it writes for (`cluster_tokens.rs`). `/v1/events` refuses with 403 a change from a source other than Kubernetes, Argo CD, Flux or Helm, or whose `target.cluster` or `raw_ref` names another cluster, so a token can't take the key another cluster's change will arrive under. `/v1/actors`, `/v1/heartbeat` and `/v1/health-reports` refuse another cluster the same way. The server tests in the verify step are in place. The shared `--ingest-token` still writes for any cluster, and the server logs a warning at startup while it is set. Not done: logging a `raw_ref` conflict whose content differs, and join keys in `revisions` aren't bound to the cluster, so a cluster's change can still name another cluster's commit and join its rollout's change set, showing its own cluster.
 
 Location: `crates/tidemark-server/src/api/ingest.rs:46` (no binding between token and cluster or source), `store.rs` `ON CONFLICT (source, raw_ref) DO NOTHING` (first writer wins), `deploy/helm/tidemark-agent/values.yaml` and `docs/install.md` (the same token in every cluster).
 
@@ -339,7 +341,7 @@ Verify: A test that URLs in the message are inside backticks.
 
 ## 8. Assumptions and open questions
 
-- **One trust domain or many?** The ingest token is shared by every agent, and the GitLab and Terraform secrets are shared by every sender. H2 and M3 assume an install serves several teams that don't trust each other's clusters, as the teams file suggests. If one install is meant to be one trust domain, those become documented limits.
+- **One trust domain or many?** Each cluster's agent now has its own token (H2), but the GitLab and Terraform secrets are still shared by every sender. M3 assumes an install serves several teams that don't trust each other's clusters, as the teams file suggests. If one install is meant to be one trust domain, those become documented limits.
 - **TLS in front of the intake.** The install guide puts both listeners behind an Ingress with an ACM certificate. Nothing in the server enforces that, and the agent will send to `http://`.
 - **Loopback behind a proxy.** Without sign-in, anything that forwards remote traffic to 127.0.0.1 and rewrites Host to `localhost` sees everything. The docs should say this isn't supported.
 - **Team redaction rules.** design.md promises that teams can add their own masking rules. Only the built-in rules exist today.
@@ -353,7 +355,7 @@ Verify: A test that URLs in the message are inside backticks.
 | Risk | Decision | Owner | Revisit |
 | --- | --- | --- | --- |
 | H1 env values stored | Fixed | Maintainers | Done |
-| H2 shared ingest token | Decide: per-cluster tokens, or document one trust domain per install | Maintainers | Before review |
+| H2 shared ingest token | Fixed with per-cluster tokens; the shared token stays for one trust domain and warns | Maintainers | Remove the shared token at v1.0 |
 | M1 plain-HTTP tokens | Fix in the agent; server check or documented requirement | Maintainers | Before review |
 | M2 to M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |

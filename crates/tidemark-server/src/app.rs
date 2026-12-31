@@ -13,8 +13,11 @@ use crate::{
 pub struct AppState {
     pub store: Store,
     pub redactor: Arc<Redactor>,
-    /// Bearer token agents send to `/v1/events`. Ingest is off without one.
+    /// Bearer token agents send to `/v1/events`, shared by every cluster.
     pub ingest_token: Option<Arc<str>>,
+    /// Each cluster's own ingest token, which writes for that cluster only.
+    /// Ingest is off when neither this nor `ingest_token` is set.
+    pub cluster_tokens: Option<Arc<crate::cluster_tokens::ClusterTokens>>,
     /// Bearer token Alertmanager and Grafana send to `/v1/alerts`. Alerts are
     /// off without one.
     pub alert_token: Option<Arc<str>>,
@@ -51,6 +54,7 @@ impl AppState {
             ingest_token: ingest_token
                 .filter(|token| !token.trim().is_empty())
                 .map(Into::into),
+            cluster_tokens: None,
             alert_token: None,
             terraform_token: None,
             gitlab_secret: None,

@@ -21,6 +21,7 @@ spec:
       annotations:
         checksum/teams: {{ $oidc.teams | sha256sum }}
         checksum/services: {{ .Values.services | sha256sum }}
+        checksum/cluster-tokens: {{ .Values.clusterTokens | default "" | sha256sum }}
         checksum/ranking: {{ .Values.ranking | default "" | sha256sum }}
     spec:
       serviceAccountName: {{ include "tidemark.name" . }}
@@ -62,6 +63,9 @@ spec:
             {{- if .Values.services }}
             - --services-file=/etc/tidemark-services/services.yaml
             {{- end }}
+            {{- if .Values.clusterTokens }}
+            - --cluster-tokens-file=/etc/tidemark-cluster-tokens/cluster-tokens.yaml
+            {{- end }}
             {{- if .Values.ranking }}
             - --ranking-file=/etc/tidemark-ranking/ranking.yaml
             {{- end }}
@@ -73,11 +77,16 @@ spec:
                   name: {{ . }}
                   key: {{ ($.Values.postgres).key | default "url" }}
             {{- end }}
+            {{- if not (or .Values.clusterTokens .Values.ingestToken.existingSecret) }}
+            {{- fail "set clusterTokens or ingestToken.existingSecret so agents can send changes" }}
+            {{- end }}
+            {{- with .Values.ingestToken.existingSecret }}
             - name: TIDEMARK_INGEST_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "ingestToken.existingSecret is required" .Values.ingestToken.existingSecret }}
-                  key: {{ .Values.ingestToken.key }}
+                  name: {{ . }}
+                  key: {{ $.Values.ingestToken.key }}
+            {{- end }}
             {{- if $oidc.enabled }}
             - name: TIDEMARK_OIDC_CLIENT_SECRET
               valueFrom:
@@ -180,11 +189,16 @@ spec:
               mountPath: /etc/tidemark-ranking
               readOnly: true
             {{- end }}
+            {{- if .Values.clusterTokens }}
+            - name: cluster-tokens
+              mountPath: /etc/tidemark-cluster-tokens
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if or $oidc.enabled .Values.services .Values.ranking }}
+      {{- if or $oidc.enabled .Values.services .Values.ranking .Values.clusterTokens }}
       volumes:
         {{- if $oidc.enabled }}
         - name: teams
@@ -200,6 +214,11 @@ spec:
         - name: ranking
           configMap:
             name: {{ include "tidemark.name" . }}-ranking
+        {{- end }}
+        {{- if .Values.clusterTokens }}
+        - name: cluster-tokens
+          configMap:
+            name: {{ include "tidemark.name" . }}-cluster-tokens
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

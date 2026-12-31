@@ -60,7 +60,8 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | --- | --- | --- |
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
 | `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
-| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
+| `--cluster-tokens-file` | `TIDEMARK_CLUSTER_TOKENS_FILE` | None. Each cluster's agent token as a SHA-256 hash, so a token writes for its own cluster only and only what an agent watches. See [deploy/cluster-tokens.example.yaml](deploy/cluster-tokens.example.yaml) |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. One token that writes for any cluster and source; prefer `--cluster-tokens-file`. Without either, `POST /v1/events` answers 503 |
 | `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents, GitLab and GitHub send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `/v1/webhooks/github`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
 | `--github-webhook-secret` | `TIDEMARK_GITHUB_WEBHOOK_SECRET` | None. The secret GitHub signs each webhook with. Needs `--intake-listen`; without it, GitHub webhooks answer 503 |
@@ -106,9 +107,11 @@ There are two images, `ghcr.io/nathan-nunana/tidemark` and `ghcr.io/nathan-nunan
 
 ```bash
 kubectl create namespace tidemark
-kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token=$(openssl rand -hex 32)
+token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key=$(openssl rand -hex 32)
-helm install tidemark deploy/helm/tidemark -n tidemark --set ingestToken.existingSecret=tidemark-ingest
+printf 'clusters:\n  - name: prod-eu-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" > cluster-tokens.yaml
+helm install tidemark deploy/helm/tidemark -n tidemark --set-file clusterTokens=cluster-tokens.yaml
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark \
   --set cluster=prod-eu-1,serverUrl=http://tidemark.tidemark:7801 \
   --set ingestToken.existingSecret=tidemark-ingest,hmacKey.existingSecret=tidemark-hmac
@@ -123,7 +126,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | Flag | Environment variable | What it is |
 | --- | --- | --- |
 | `--server-url` | `TIDEMARK_SERVER_URL` | The server's base URL |
-| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | The server's `--ingest-token` |
+| `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | This cluster's token, whose hash the server's `--cluster-tokens-file` lists under the same `--cluster` |
 | `--cluster` | `TIDEMARK_CLUSTER` | The name the cluster is shown under |
 | `--hmac-key` | `TIDEMARK_HMAC_KEY` | 32 bytes or more, for example from `openssl rand -hex 32`. Keep it the same across restarts |
 | `--audit-log-group` | `TIDEMARK_AUDIT_LOG_GROUP` | Optional. An EKS cluster's CloudWatch Logs group, such as `/aws/eks/prod/cluster`. Needs the cluster's `audit` log type turned on, and `logs:FilterLogEvents` on the group through IRSA or Pod Identity |

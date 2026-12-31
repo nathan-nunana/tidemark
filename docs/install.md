@@ -44,13 +44,22 @@ Use `linux/arm64` for Graviton nodes. The commands below set `image.repository` 
 
 ## 1. Secrets
 
-The agents prove who they are to the server with an ingest token, and hash ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values:
+Each cluster's agent proves who it is to the server with its own ingest token, and hashes ConfigMap values with a key that never leaves the cluster. Both come from Secrets, never from chart values. The server keeps only each token's SHA-256 hash, listed with the cluster it writes for, so a token taken from one cluster can't write changes for another:
 
 ```bash
 kubectl create namespace tidemark
-kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$(openssl rand -hex 32)"
+token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+cat > cluster-tokens.yaml <<EOF
+clusters:
+  - name: prod-eu-1
+    token_sha256: $(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)
+EOF
+unset token
 ```
+
+The name must match the agent's `cluster` in step 3. `deploy/cluster-tokens.example.yaml` explains the file.
 
 Keep the HMAC key the same for as long as the agent runs. A new key makes every ConfigMap look changed once.
 
@@ -59,7 +68,7 @@ Keep the HMAC key the same for as long as the agent runs. A new key makes every 
 ```bash
 helm install tidemark deploy/helm/tidemark -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark" \
-  --set ingestToken.existingSecret=tidemark-ingest
+  --set-file clusterTokens=cluster-tokens.yaml
 ```
 
 The server runs as one pod. Without sign-in it serves the UI on the pod's loopback address only, because anyone who reaches it reads every change. Agents and webhooks reach it on the intake port, 7801, which takes changes and serves nothing that reads.
@@ -77,7 +86,7 @@ kubectl -n tidemark create secret generic tidemark-postgres \
   --from-literal=url="postgres://tidemark:$PASSWORD@db.example.com:5432/tidemark?sslmode=verify-full"
 helm install tidemark deploy/helm/tidemark -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark" \
-  --set ingestToken.existingSecret=tidemark-ingest \
+  --set-file clusterTokens=cluster-tokens.yaml \
   --set postgres.existingSecret=tidemark-postgres
 ```
 
@@ -409,12 +418,18 @@ Upgrade the server with the new teams file as in step 5. Then install `tm` where
 
 ## Another cluster
 
-Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:
+Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with a new ingest token and a new HMAC key, add the token's hash to `cluster-tokens.yaml` under that cluster's name, and upgrade the server with the file. Then repeat step 3 with that cluster's name, log group and role, and the intake's address:
 
 ```bash
 kubectl create namespace tidemark
-kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token='<the same ingest token>'
+token=$(openssl rand -hex 32)
+kubectl -n tidemark create secret generic tidemark-ingest --from-literal=token="$token"
 kubectl -n tidemark create secret generic tidemark-hmac --from-literal=key="$(openssl rand -hex 32)"
+printf '  - name: prod-us-1\n    token_sha256: %s\n' "$(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)" >> cluster-tokens.yaml
+unset token
+# Against the server's cluster:
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --reuse-values --set-file clusterTokens=cluster-tokens.yaml
+# Back in the new cluster:
 helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
   --set image.repository="$REGISTRY/tidemark-agent" \
   --set cluster=prod-us-1,serverUrl=https://intake.tidemark.example.com \

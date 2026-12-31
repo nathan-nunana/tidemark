@@ -10,8 +10,8 @@ cluster: ""
 # The server's intake address, such as http://tidemark.tidemark:7801. Required.
 serverUrl: ""
 
-# Secret holding the server's ingest token. Required. The same token as the
-# server's ingestToken secret.
+# Secret holding this cluster's ingest token. Required. The server's
+# clusterTokens lists its hash under the same cluster name.
 ingestToken:
   existingSecret: ""
   key: token

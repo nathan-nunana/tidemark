@@ -4,6 +4,7 @@ mod auth;
 mod cloudtrail;
 mod cloudtrail_backfill;
 mod cloudtrail_source;
+mod cluster_tokens;
 mod demo;
 mod github;
 mod gitlab;
@@ -42,9 +43,17 @@ struct Args {
     )]
     database_url: String,
 
-    /// Bearer token agents must send to POST /v1/events. Ingest is off without it.
+    /// Bearer token every cluster's agent may send to POST /v1/events. It
+    /// writes for any cluster, so give each cluster its own token with
+    /// --cluster-tokens-file instead. Ingest is off without one of them.
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
+
+    /// YAML file naming each cluster and the SHA-256 of its agent's own
+    /// ingest token, which writes for that cluster only. See
+    /// deploy/cluster-tokens.example.yaml.
+    #[arg(long, env = "TIDEMARK_CLUSTER_TOKENS_FILE")]
+    cluster_tokens_file: Option<std::path::PathBuf>,
 
     /// Address for what agents, GitLab and GitHub send: POST /v1/events,
     /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab and github. Nothing there reads
@@ -282,6 +291,7 @@ impl fmt::Debug for Args {
             .field("listen", &self.listen)
             .field("database_url", &without_password(&self.database_url))
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
+            .field("cluster_tokens_file", &self.cluster_tokens_file)
             .field("intake_listen", &self.intake_listen)
             .field(
                 "gitlab_webhook_secret",
@@ -367,6 +377,28 @@ fn secret(value: Option<String>, flag: &str) -> anyhow::Result<Option<Arc<str>>>
         .transpose()
 }
 
+/// Reads the per-cluster ingest tokens, refusing a file that lists none, and warns
+/// while the shared token is still set.
+fn cluster_tokens(
+    path: Option<&std::path::Path>,
+    shared: bool,
+) -> anyhow::Result<Option<Arc<cluster_tokens::ClusterTokens>>> {
+    if shared {
+        tracing::warn!(
+            "--ingest-token writes changes for any cluster; give each cluster its own token \
+             with --cluster-tokens-file and drop the shared one"
+        );
+    }
+    let Some(path) = path else { return Ok(None) };
+    let tokens = cluster_tokens::ClusterTokens::load(path)?;
+    anyhow::ensure!(
+        !tokens.is_empty(),
+        "the cluster tokens file {} lists no clusters",
+        path.display()
+    );
+    Ok(Some(Arc::new(tokens)))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -406,6 +438,10 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
+    state.cluster_tokens = cluster_tokens(
+        args.cluster_tokens_file.as_deref(),
+        state.ingest_token.is_some(),
+    )?;
     state.retention = Arc::new(retention::Retention::new(
         args.retention_days,
         &args.source_retention,
@@ -444,7 +480,7 @@ async fn main() -> anyhow::Result<()> {
     if args.demo {
         load_demo(&store, &mut state, args.services_file.is_none()).await?;
     }
-    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
+    tracing::info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), ingest = state.ingest_token.is_some() || state.cluster_tokens.is_some(), sign_in = state.oidc.is_some(), demo = args.demo, "listening");
 
     state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 

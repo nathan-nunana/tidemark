@@ -611,7 +611,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Sessions are stored by this hash, so the database never holds a token
 /// that would sign anyone in.
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     use std::fmt::Write as _;
     Sha256::digest(token.as_bytes())
         .iter()

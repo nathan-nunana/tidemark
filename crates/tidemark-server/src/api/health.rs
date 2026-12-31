@@ -12,7 +12,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::{ApiError, changes::window, ingest::require_ingest_token};
+use super::{
+    ApiError,
+    changes::window,
+    ingest::{Ingester, require_ingest_token},
+};
 use crate::{
     app::AppState,
     auth::{self, Reader},
@@ -110,6 +114,7 @@ struct Stored {
 
 async fn report(
     State(state): State<AppState>,
+    Extension(ingester): Extension<Ingester>,
     body: Result<Json<Vec<Report>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Stored>), ApiError> {
     let Json(reports) =
@@ -122,6 +127,7 @@ async fn report(
     }
     let mut stored = Vec::with_capacity(reports.len());
     for (index, report) in reports.into_iter().enumerate() {
+        ingester.check_cluster(Some(&report.cluster), &format!("report {}", index + 1))?;
         let names = [
             &report.cluster,
             &report.namespace,
@@ -401,6 +407,29 @@ mod tests {
         let (_, body) = send(state, request).await;
         assert_eq!(body["spans"].as_array().unwrap().len(), 1, "{body}");
         assert!(body["spans"][0].get("to").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cluster_token_reports_for_its_own_cluster_only() {
+        let state = crate::api::ingest::tests::bound_state().await;
+        let batch = json!([report(
+            "shop",
+            "web",
+            "healthy",
+            "1 of 1 ready",
+            OffsetDateTime::now_utc()
+        )]);
+        let request = Request::post("/v1/health-reports")
+            .header(header::AUTHORIZATION, "Bearer dev-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(batch.to_string()))
+            .unwrap();
+        let (status, body) = send(state, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "report 1 is for cluster prod, but this token writes for dev only"
+        );
     }
 
     #[tokio::test]
