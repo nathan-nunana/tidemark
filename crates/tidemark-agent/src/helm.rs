@@ -48,9 +48,11 @@ const NAMESPACE_ANNOTATION: &str = "meta.helm.sh/release-namespace";
 /// fill the agent's memory. Kubernetes caps a Secret at 1 MiB.
 const MAX_RELEASE_BYTES: u64 = 32 << 20;
 
-/// Most values leaves hashed one by one. Past this a release's values are
-/// kept as one hash, so a huge values tree can't fill the agent's memory.
-const MAX_LEAVES: usize = 10_000;
+/// Most values nodes, and bytes of their paths, kept as a hash per leaf.
+/// Past either a release's values are kept as one hash, so a huge values
+/// tree can't fill the agent's memory or the diff.
+const MAX_NODES: usize = 10_000;
+const MAX_PATH_BYTES: usize = 1 << 20;
 
 /// What a decoded release says that this reads. Everything else in it, the
 /// chart's templates and default values and the rendered manifest included,
@@ -170,7 +172,7 @@ impl Tracker {
                 .chart
                 .and_then(|c| c.metadata)
                 .and_then(|m| Some(format!("{}-{}", m.name?, m.version?))),
-            values: if fewer_leaves_than(&release.config, MAX_LEAVES) {
+            values: if small_enough(&release.config) {
                 self.hasher.hash_leaves(&release.config)
             } else {
                 // Too many to keep a hash each; the diff says only that the
@@ -384,20 +386,39 @@ fn name_and_version(secret: &Secret) -> Option<(String, u32)> {
     Some((format!("{}/{name}", secret.namespace()?), version))
 }
 
-/// Whether `value` has fewer than `max` leaves, counting no further.
-fn fewer_leaves_than(value: &Value, max: usize) -> bool {
-    let mut left = max;
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
+/// Whether `value` is small enough to keep a hash per leaf: at most
+/// [`MAX_NODES`] objects, lists and leaves, whose paths take at most
+/// [`MAX_PATH_BYTES`] in all. Stops counting once either is passed.
+fn small_enough(value: &Value) -> bool {
+    let mut nodes = 0;
+    let mut path_bytes = 0;
+    let mut stack = vec![(value, 0)];
+    while let Some((value, path)) = stack.pop() {
+        nodes += 1;
+        path_bytes += path;
+        if nodes > MAX_NODES || path_bytes > MAX_PATH_BYTES {
+            return false;
+        }
+        let children = match value {
+            Value::Object(map) => map.len(),
+            Value::Array(items) => items.len(),
+            _ => 0,
+        };
+        if nodes + stack.len() + children > MAX_NODES {
+            return false;
+        }
         match value {
-            Value::Object(map) => stack.extend(map.values()),
-            Value::Array(items) => stack.extend(items),
-            _ => {
-                left = match left.checked_sub(1) {
-                    Some(0) | None => return false,
-                    Some(n) => n,
-                };
+            // A segment is `/` and the key, escaped at most twice as long.
+            Value::Object(map) => {
+                stack.extend(map.iter().map(|(k, v)| (v, path + 1 + 2 * k.len())));
             }
+            Value::Array(items) => stack.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (v, path + 1 + i.to_string().len())),
+            ),
+            _ => {}
         }
     }
     true
@@ -665,8 +686,16 @@ pub(crate) mod tests {
     #[test]
     fn huge_values_are_kept_as_one_hash() {
         let many: Vec<u32> = (0..20_000).collect();
-        assert!(!fewer_leaves_than(&json!({ "a": many }), MAX_LEAVES));
-        assert!(fewer_leaves_than(&values("x", 2), MAX_LEAVES));
+        assert!(!small_enough(&json!({ "a": many })));
+        assert!(small_enough(&values("x", 2)));
+        // Empty containers count, and so do long paths.
+        assert!(!small_enough(&json!({ "a": vec![json!({}); 20_000] })));
+        let long = "k".repeat(1 << 16);
+        let mut deep = json!(1);
+        for _ in 0..20 {
+            deep = json!({ long.clone(): deep });
+        }
+        assert!(!small_enough(&deep));
         let mut tracker = listed(&Syncs::default());
         let change = tracker
             .collect(
