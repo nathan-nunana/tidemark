@@ -46,6 +46,13 @@ helm:
 serviceAccount:
   annotations: {}
 
+# A NetworkPolicy that lets no connections in, and out only to DNS, the
+# Kubernetes API on 443 or 6443, and serverUrl's port. CloudWatch Logs is on
+# 443. It takes effect only where the cluster's network plugin enforces
+# NetworkPolicies.
+networkPolicy:
+  enabled: true
+
 # The agent keeps hashes, not objects, and decodes one Helm release at a time
 # (at most 32 MiB of text, counted before any tree is built), so it runs in
 # tens of MiB and a crafted release peaks near 50 MiB. The limit stops a

@@ -123,3 +123,37 @@ done
 [[ $(extra) == *"patch deployments.apps"*"get secrets"* ]] ||
   fail "the Sources list doesn't show the agent's extra permissions: $(extra)"
 echo "PASS: the Sources list shows the agent's extra permissions"
+
+# The charts' NetworkPolicies, which kind's network plugin enforces. The
+# checks above show what they allow still works: the agent reached the API
+# server and the intake. Here a container joining each pod's network tries a
+# web server on port 80 in another namespace, which neither allows.
+kubectl create namespace np-target
+kubectl -n np-target create deployment web --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+  -- /agnhost netexec --http-port=80
+kubectl -n np-target expose deployment web --port=80
+kubectl -n np-target rollout status deployment/web --timeout=2m || fail "the probe target did not start"
+probe_spec=$(mktemp)
+printf '%s' '{"securityContext":{"runAsUser":65532,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}}' >"$probe_spec"
+# Prints what a debug container named $2 in pod $1 printed for the shell command $3.
+probe() {
+  kubectl -n "$ns" debug "$1" --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+    --container="$2" --custom="$probe_spec" -- sh -c "$3" >/dev/null
+  for _ in $(seq 60); do
+    [[ -n $(kubectl -n "$ns" get pod "$1" -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name==\"$2\")].state.terminated.exitCode}") ]] && break
+    sleep 1
+  done
+  kubectl -n "$ns" logs "$1" -c "$2"
+}
+# Reachable from a pod with no policy, so a blocked answer below is the policy's.
+open_check='/agnhost connect web.np-target.svc:80 --timeout=3s >/dev/null 2>&1 && echo open || echo blocked'
+kubectl -n np-target run np-control --restart=Never --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+  --command -- sh -c "$open_check"
+kubectl -n np-target wait --for=jsonpath='{.status.phase}'=Succeeded pod/np-control --timeout=60s >/dev/null
+[[ $(kubectl -n np-target logs np-control) == open ]] || fail "the probe target isn't reachable without a policy"
+agent_pod=$(kubectl -n "$ns" get pod -l app.kubernetes.io/name=tidemark-agent -o jsonpath='{.items[0].metadata.name}')
+for pod in tidemark-0 "$agent_pod"; do
+  got=$(probe "$pod" np-probe "$open_check")
+  [[ $got == blocked ]] || fail "$pod could reach port 80 in another namespace: $got"
+done
+echo "PASS: the NetworkPolicies keep the server and agent from other ports"

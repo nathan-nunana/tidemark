@@ -124,6 +124,15 @@ service:
   # Agents, GitLab, GitHub and PagerDuty webhooks, alerts and Terraform applies.
   intakePort: 7801
 
+# A NetworkPolicy that lets connections in only to the intake port (and the
+# UI's with OIDC), and out only to DNS and these TCP ports: 443 for the OIDC
+# provider, Slack, PagerDuty and AWS, and 5432 for Postgres. Add your
+# database's port if it differs. It takes effect only where the cluster's
+# network plugin enforces NetworkPolicies.
+networkPolicy:
+  enabled: true
+  egressPorts: [443, 5432]
+
 resources: {}
 nodeSelector: {}
 tolerations: []

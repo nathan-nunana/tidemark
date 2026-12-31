@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Both charts install a NetworkPolicy: the server takes connections only on its own ports and connects out only to DNS and ports 443 and 5432 (`networkPolicy.egressPorts`), and the agent takes none and connects out only to DNS, the Kubernetes API and the server. Set `networkPolicy.enabled=false` to leave it out. Base images are pinned by digest, and yanked crates fail `cargo deny`.
 - A health report dated in the future is stored at the time it arrived, and heartbeats create at most 1,000 clusters.
 - `/healthz` on the intake listener answers only `{"status": "ok"}`, without the version.
 - The server logs every 401 and 403 as a warning, with the listener, method and path, and a bearer token only as the start of its SHA-256, so wrong tokens and failed sign-ins can be alerted on.
