@@ -41,6 +41,10 @@ use crate::{
 
 /// How long a session lasts. There is no refresh: users sign in again.
 const SESSION_LIFETIME: Duration = Duration::hours(12);
+/// How long a session may go unused before it ends. A session keeps the
+/// groups its user had at sign-in, so this is how soon leaving a group takes
+/// effect for someone who has stopped using Tidemark.
+pub const SESSION_IDLE: Duration = Duration::hours(1);
 /// How long a sign-in may wait for the identity provider.
 const LOGIN_LIFETIME: Duration = Duration::minutes(10);
 
@@ -424,12 +428,14 @@ async fn callback(
     tracing::info!(user = session.name, "signed in");
 
     let token = CsrfToken::new_random_len(32);
+    let now = OffsetDateTime::now_utc();
     state
         .store
         .create_session(
             &token_hash(token.secret()),
             &session,
-            OffsetDateTime::now_utc() + SESSION_LIFETIME,
+            now,
+            now + SESSION_LIFETIME,
         )
         .await?;
     let mut response = Redirect::to("/").into_response();
@@ -586,9 +592,10 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     let Some(token) = cookie(headers, oidc.session_cookie()) else {
         return Ok(None);
     };
+    let now = OffsetDateTime::now_utc();
     let session = state
         .store
-        .session(&token_hash(token), OffsetDateTime::now_utc())
+        .session(&token_hash(token), now, now - SESSION_IDLE)
         .await?;
     Ok(session.map(|session| Reader::User {
         access: oidc.teams.access(&session.groups),
@@ -933,6 +940,7 @@ pub(crate) mod tests {
     /// returns the cookie header to send.
     pub(crate) async fn session_cookie(state: &AppState, name: &str, groups: &[&str]) -> String {
         let token = CsrfToken::new_random_len(32);
+        let now = OffsetDateTime::now_utc();
         let session = Session {
             subject: format!("sub-{name}"),
             name: name.into(),
@@ -943,7 +951,8 @@ pub(crate) mod tests {
             .create_session(
                 &token_hash(token.secret()),
                 &session,
-                OffsetDateTime::now_utc() + SESSION_LIFETIME,
+                now,
+                now + SESSION_LIFETIME,
             )
             .await
             .unwrap();

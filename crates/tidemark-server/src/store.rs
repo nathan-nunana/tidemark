@@ -13,7 +13,7 @@ use sqlx::{
     any::{AnyArguments, AnyPoolOptions, AnyRow},
 };
 use tidemark_core::{ChangeEvent, IncomingChange, Kind, Risk, Source, Target};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
 use crate::{
@@ -28,6 +28,9 @@ const MAX_REVISIONS: usize = 8;
 const MAX_KEY_BYTES: usize = 1024;
 /// Longest action, actor or target field; longer ones are cut.
 const MAX_NAME_BYTES: usize = 1024;
+/// How stale a session's stored last use may get before a read updates it,
+/// so a busy user's reads don't each write.
+const LAST_USED_STEP: Duration = Duration::minutes(1);
 /// Most links a change keeps, and the longest one. Longer links are
 /// dropped, since a cut URL leads somewhere else.
 const MAX_LINKS: usize = 16;
@@ -1024,47 +1027,62 @@ impl Store {
             .collect()
     }
 
+    /// Stores a session begun at `now`, which counts as its first use.
     pub async fn create_session(
         &self,
         token_hash: &str,
         session: &Session,
+        now: OffsetDateTime,
         expires_at: OffsetDateTime,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO sessions (token_hash, subject, name, groups, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO sessions (token_hash, subject, name, groups, expires_at, last_used) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(token_hash)
         .bind(&session.subject)
         .bind(&session.name)
         .bind(serde_json::to_string(&session.groups)?)
         .bind(unix_millis(expires_at))
+        .bind(unix_millis(now))
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The session `token_hash` names, unless it has expired.
+    /// The session `token_hash` names, unless it has expired or was last
+    /// used before `idle_since`. Using it moves its last use to `now`,
+    /// written at most once every [`LAST_USED_STEP`] so reads stay reads.
     pub async fn session(
         &self,
         token_hash: &str,
         now: OffsetDateTime,
+        idle_since: OffsetDateTime,
     ) -> anyhow::Result<Option<Session>> {
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT subject, name, groups FROM sessions WHERE token_hash = $1 AND expires_at > $2",
+        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT subject, name, groups, last_used FROM sessions \
+             WHERE token_hash = $1 AND expires_at > $2 AND last_used > $3",
         )
         .bind(token_hash)
         .bind(unix_millis(now))
+        .bind(unix_millis(idle_since))
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|(subject, name, groups)| {
-            Ok(Session {
-                subject,
-                name,
-                groups: serde_json::from_str(&groups).context("stored groups are not JSON")?,
-            })
-        })
-        .transpose()
+        let Some((subject, name, groups, last_used)) = row else {
+            return Ok(None);
+        };
+        if last_used <= unix_millis(now - LAST_USED_STEP) {
+            sqlx::query("UPDATE sessions SET last_used = $2 WHERE token_hash = $1")
+                .bind(token_hash)
+                .bind(unix_millis(now))
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(Some(Session {
+            subject,
+            name,
+            groups: serde_json::from_str(&groups).context("stored groups are not JSON")?,
+        }))
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
@@ -1075,9 +1093,16 @@ impl Store {
         Ok(())
     }
 
-    pub async fn expire_sessions(&self, now: OffsetDateTime) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+    /// Deletes sessions that have expired or were last used before
+    /// `idle_since`.
+    pub async fn expire_sessions(
+        &self,
+        now: OffsetDateTime,
+        idle_since: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1 OR last_used <= $2")
             .bind(unix_millis(now))
+            .bind(unix_millis(idle_since))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -3150,5 +3175,49 @@ pub(crate) mod tests {
         let ids = change_set_ids(&store).await;
         assert_ne!(ids[0].1, ids[1].1);
         assert!(stored_by_ref(&store, "a").await.revisions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_unused_for_an_hour_ends() {
+        let store = memory_store().await;
+        let idle = Duration::hours(1);
+        let begun = datetime!(2026-12-31 09:00 UTC);
+        let session = Session {
+            subject: "ana-sub".into(),
+            name: "ana@example.com".into(),
+            groups: vec!["shop".into()],
+        };
+        for hash in ["used", "idle", "glanced"] {
+            store
+                .create_session(hash, &session, begun, begun + Duration::hours(12))
+                .await
+                .unwrap();
+        }
+        let read = |hash: &'static str, at: OffsetDateTime| {
+            let store = store.clone();
+            async move { store.session(hash, at, at - idle).await.unwrap().is_some() }
+        };
+        let minutes = |m: i64| begun + Duration::minutes(m);
+
+        // Each use moves the hour along.
+        assert!(read("used", minutes(59)).await);
+        assert!(read("used", minutes(118)).await);
+        assert!(!read("used", minutes(179)).await, "idle for 61 minutes");
+        // Unused since sign-in.
+        assert!(!read("idle", minutes(61)).await);
+        // A use within a minute of the last isn't written, so it doesn't
+        // move the hour.
+        assert!(read("glanced", minutes(0) + Duration::seconds(30)).await);
+        assert!(!read("glanced", minutes(61)).await);
+
+        store
+            .expire_sessions(minutes(60), minutes(0))
+            .await
+            .unwrap();
+        let left: Vec<(String,)> = sqlx::query_as("SELECT token_hash FROM sessions")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [("used".to_owned(),)], "the idle ones are deleted");
     }
 }
