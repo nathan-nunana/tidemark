@@ -17,4 +17,4 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
   --set pagerduty.notes.from=oncall@example.com
 ```
 
-For an EU account, also set `pagerduty.notes.apiUrl=https://api.eu.pagerduty.com`. The channel and the incident see every alert's causes, whatever the teams file allows. Check it: fire a test alert, and the top 3 causes reach the channel within a minute. They are posted again at 5 and 15 minutes only when they change.
+For an EU account, also set `pagerduty.notes.apiUrl=https://api.eu.pagerduty.com`. The channel and the incident see every alert's causes, whatever the teams file allows. Each cause is named by the merge it started from, as on the Alerts screen, with who made it, its points and the reasons for them. With sign-in on, the Slack post ends with **Open in Tidemark**, which opens Replay at the minute the alert started. Check it: fire a test alert, and the top 3 causes reach the channel within a minute. They are posted again at 5 and 15 minutes only when they change.

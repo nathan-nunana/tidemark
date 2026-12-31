@@ -7,8 +7,10 @@
 
 use std::{fmt, fmt::Write as _, time::Duration};
 
+use reqwest::Url;
 use serde_json::json;
-use time::{OffsetDateTime, macros::format_description};
+use tidemark_core::ChangeEvent;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description};
 
 use crate::{
     app::AppState,
@@ -177,7 +179,16 @@ pub async fn check(state: &AppState, now: OffsetDateTime) -> anyhow::Result<()> 
             let differs = last.is_none_or(|n| n.causes != ids);
             if differs {
                 let after = last.map(|_| STAGES[usize::try_from(due).unwrap_or(0)]);
-                let text = message(alert, &causes, after, channel == Channel::Slack);
+                let slack = channel == Channel::Slack;
+                let link = state
+                    .oidc
+                    .as_ref()
+                    .filter(|_| slack)
+                    .and_then(|oidc| replay_link(&oidc.public_url, alert));
+                let mut text = message(alert, &causes, after, slack);
+                if let Some(link) = link {
+                    let _ = write!(text, "\n<{link}|Open in Tidemark>");
+                }
                 if let Err(err) = notifier.send(channel, alert, &text).await {
                     tracing::warn!(
                         channel = channel.name(),
@@ -201,6 +212,31 @@ pub async fn check(state: &AppState, now: OffsetDateTime) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+/// Replay at the minute the alert started, on the service it names.
+fn replay_link(public: &Url, alert: &Alert) -> Option<Url> {
+    let mut url = public.clone();
+    {
+        let mut query = url.query_pairs_mut();
+        query.clear();
+        query.append_pair("screen", "replay");
+        query.append_pair("t", &alert.started_at.format(&Rfc3339).ok()?);
+        if let Some(service) = &alert.service {
+            query.append_pair("node", service);
+        }
+    }
+    Some(url)
+}
+
+/// The change a set is known by: the merge it started from, as people know
+/// it by its merge request, else its first change. The screens name sets the
+/// same way.
+fn headline(changes: &[ChangeEvent]) -> Option<&ChangeEvent> {
+    changes
+        .iter()
+        .find(|c| c.action == "merge")
+        .or_else(|| changes.first())
 }
 
 /// The text of a post. `after` is the minutes after the alert started when
@@ -257,7 +293,7 @@ fn message(alert: &Alert, causes: &[Cause], after: Option<i64>, slack: bool) -> 
     out.push_str("\nLikely causes:");
     let clock = format_description!("[hour]:[minute] UTC");
     for (i, cause) in causes.iter().enumerate() {
-        let Some(last) = cause.changes.last() else {
+        let Some(named) = headline(&cause.changes) else {
             continue;
         };
         let more = match cause.changes.len() {
@@ -265,13 +301,13 @@ fn message(alert: &Alert, causes: &[Cause], after: Option<i64>, slack: bool) -> 
             2 => " and 1 more change".to_owned(),
             n => format!(" and {} more changes", n - 1),
         };
-        let at = last.occurred_at.format(&clock).unwrap_or_default();
+        let at = named.occurred_at.format(&clock).unwrap_or_default();
         let _ = write!(
             out,
             "\n{}. {}{more}. By {} at {at}, {} points:",
             i + 1,
-            text(&last.summary),
-            text(&last.actor),
+            text(&named.summary),
+            text(&named.actor),
             cause.score,
         );
         for reason in &cause.reasons {
@@ -424,6 +460,104 @@ mod tests {
         let note = message(&alert, &[], None, false);
         assert!(note.starts_with("Orders down, see https://evil.example/x is firing"));
         assert!(note.contains("`rm -rf`\nand"), "{note}");
+    }
+
+    fn event(action: &str, actor: &str, summary: &str, at: &str) -> ChangeEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": ulid::Ulid::nil(),
+            "occurred_at": at,
+            "observed_at": at,
+            "source": "gitlab",
+            "kind": "deploy",
+            "action": action,
+            "actor": actor,
+            "target": {"name": "shop/checkout"},
+            "summary": summary,
+            "risk": 20,
+            "raw_ref": summary,
+            "change_set_id": ulid::Ulid::nil(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_cause_is_named_by_its_merge_though_a_pipeline_came_first() {
+        let cause = Cause {
+            change_set_id: ulid::Ulid::nil(),
+            score: 90,
+            late: false,
+            reasons: Vec::new(),
+            changes: vec![
+                event(
+                    "pipeline",
+                    "alice",
+                    "Pipeline #6 on fix succeeded",
+                    "2026-12-30T02:10:00Z",
+                ),
+                event(
+                    "merge",
+                    "bob",
+                    "Merged !1 into main: Retry payments",
+                    "2026-12-30T02:12:00Z",
+                ),
+                event(
+                    "pipeline",
+                    "bob",
+                    "Pipeline #7 on main succeeded",
+                    "2026-12-30T02:15:00Z",
+                ),
+            ],
+        };
+        let slack = message(&alert("alertmanager", "fp"), &[cause], None, true);
+        assert!(
+            slack.contains(
+                "1. `Merged !1 into main: Retry payments` and 2 more changes. By `bob` at 02:12 UTC, 90 points:"
+            ),
+            "{slack}"
+        );
+    }
+
+    #[test]
+    fn the_link_opens_replay_where_the_alert_started() {
+        let public = Url::parse("https://tm.example.com/").unwrap();
+        let link = replay_link(&public, &alert("alertmanager", "fp")).unwrap();
+        assert_eq!(
+            link.as_str(),
+            "https://tm.example.com/?screen=replay&t=2026-12-30T02%3A20%3A00Z&node=checkout"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_sign_in_a_slack_post_ends_with_a_link_and_a_pagerduty_note_doesnt() {
+        let (capture, base) = capture().await;
+        let mut state = state(&base).await;
+        state.oidc = Some(Arc::new(crate::auth::tests::offline(
+            crate::teams::Teams::default(),
+            "https://tm.example.com/",
+        )));
+        state
+            .store
+            .record_alerts(&[alert("pagerduty", "PT4KHLK")])
+            .await
+            .unwrap();
+        check(&state, STARTED + time::Duration::seconds(20))
+            .await
+            .unwrap();
+        let received = capture.take();
+        let slack = received.iter().find(|r| r.path == "/slack/hook").unwrap();
+        assert!(
+            text(slack).ends_with(
+                "\n<https://tm.example.com/?screen=replay&t=2026-12-30T02%3A20%3A00Z&node=checkout|Open in Tidemark>"
+            ),
+            "{}",
+            text(slack)
+        );
+        let note = received.iter().find(|r| r.path != "/slack/hook").unwrap();
+        assert!(
+            !note.body.to_string().contains("Open in Tidemark"),
+            "{:?}",
+            note.body
+        );
     }
 
     #[tokio::test]

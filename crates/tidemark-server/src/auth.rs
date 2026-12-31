@@ -135,6 +135,8 @@ pub struct Oidc {
     /// The public URL's origin, such as `https://tidemark.example.com`, which
     /// a browser's own form posts carry in `Origin`.
     origin: String,
+    /// Where people open Tidemark, which Slack posts link to.
+    pub public_url: Url,
 }
 
 /// Who a read runs as.
@@ -241,6 +243,7 @@ impl Oidc {
             teams: settings.teams,
             secure: settings.public_url.scheme() == "https",
             origin: settings.public_url.origin().ascii_serialization(),
+            public_url: settings.public_url,
         })
     }
 
