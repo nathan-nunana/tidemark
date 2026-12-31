@@ -319,6 +319,8 @@ Fix: Pin it to a commit SHA with `persist-credentials: false`.
 
 Verify: Workflow review.
 
+Status: fixed on the `fix/audit-reader-names` branch, for every action rather than this one alone: each `uses:` in `ci.yml` names a commit SHA with its version in a comment, and every checkout sets `persist-credentials: false`, since no job pushes to git. actionlint passes. This also covers the hardening item to pin every action; `dtolnay/rust-toolchain` has no releases, so it is pinned to the commit `master` pointed at. Not run on GitHub yet, because Actions is blocked by billing.
+
 ### [LOW] L9: PagerDuty webhooks have no replay window
 
 Location: `crates/tidemark-server/src/api/pagerduty.rs:79`.
@@ -362,7 +364,7 @@ Verify: A test that URLs in the message are inside backticks.
 - Put `/v1/demo/replay` behind `require_reader` as well, in case `--demo` and sign-in are ever allowed together.
 - Leave the version out of `/healthz` on the intake.
 - Clamp future times in health reports and cap the number of clusters heartbeats can create.
-- Add NetworkPolicies to both charts, pin base images by digest, pin every action to a SHA, and set `yanked = "deny"` in `deny.toml`.
+- Add NetworkPolicies to both charts, pin base images by digest, and set `yanked = "deny"` in `deny.toml`.
 - Deny `aws:SecureTransport=false` on the SQS queues, consider a customer-managed key (the dead-letter queue keeps unredacted CloudTrail parameters for 14 days), and add `aws:SourceAccount` and `aws:SourceArn` to the forward role's trust.
 - Check namespaced Secret access in `permissions::check`, which today asks only cluster-wide.
 - Terraform resources whose address contains "secret", "password" or "token" lose their action in the diff, because the redactor treats `path` as a naming key. This loses information rather than leaking it.
@@ -398,7 +400,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L5 security headers | Fixed | Maintainers | Done |
 | L6 Argo CD actor and Events | Documented; operators keep patch on Applications and create on Events narrow | Operators | Check the claim against the audit log if teams ask |
 | L7 Helm namespaces and agent memory | Fixed | Maintainers | Done |
-| L8 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L8 unpinned actions | Fixed | Maintainers | Done |
+| L9 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 
