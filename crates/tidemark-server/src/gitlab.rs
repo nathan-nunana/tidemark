@@ -131,6 +131,16 @@ impl Project {
 
     /// Whether `web_url` points at the project its path names, so a hook
     /// can't link a change to another project's page.
+    /// Whether `link` is one of the project's pages: under its `web_url`,
+    /// then `/-/`, over HTTP or HTTPS.
+    fn owns_link(&self, link: &str) -> bool {
+        let base = self.web_url.trim().trim_end_matches('/');
+        (base.starts_with("https://") || base.starts_with("http://"))
+            && link
+                .get(..base.len() + 3)
+                .is_some_and(|start| start.eq_ignore_ascii_case(&format!("{base}/-/")))
+    }
+
     fn url_matches_path(&self) -> bool {
         let url = self.web_url.trim().trim_end_matches('/');
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -318,7 +328,13 @@ fn change(project: &Project, user: Option<User>, shape: Shape<'_>) -> IncomingCh
         summary: shape.summary,
         diff: None,
         risk: Risk::try_from(shape.risk).expect("GitLab risks stay within 0 to 100"),
-        links: shape.link.into_iter().collect(),
+        // Only links to the project's own pages, which GitLab's always are, so
+        // a hook can't put a link to somewhere else on a change.
+        links: shape
+            .link
+            .filter(|link| project.owns_link(link))
+            .into_iter()
+            .collect(),
         raw_ref: shape.raw_ref,
         revisions: shape.revisions,
         found_late: false,
@@ -435,6 +451,26 @@ pub(crate) mod tests {
     fn collect(body: Value) -> Vec<IncomingChange> {
         let hook: Hook = serde_json::from_value(body).unwrap();
         Gitlab.collect(hook, NOW)
+    }
+
+    #[test]
+    fn links_only_to_the_projects_own_pages() {
+        let [change] = collect(merge_hook()).try_into().unwrap();
+        assert_eq!(
+            change.links,
+            ["https://gitlab.example.com:8443/shop/payments/-/merge_requests/16"]
+        );
+        for elsewhere in [
+            "https://phish.example.com/shop/payments/-/merge_requests/16",
+            "https://gitlab.example.com:8443/search/api/-/merge_requests/16",
+            "https://gitlab.example.com:8443/shop/payments-evil/-/merge_requests/16",
+            "javascript:alert(1)",
+        ] {
+            let mut hook = merge_hook();
+            hook["object_attributes"]["url"] = json!(elsewhere);
+            let [change] = collect(hook).try_into().unwrap();
+            assert!(change.links.is_empty(), "{elsewhere}");
+        }
     }
 
     #[test]

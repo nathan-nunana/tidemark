@@ -137,7 +137,7 @@ impl Senders {
             check_paths(&what, &entry.gitlab_paths)?;
             let hash = hashes.take(&what, &entry.token_sha256)?;
             let mut sender = bound(entry.name, entry.aws_accounts);
-            sender.pipelines = Arc::new(lowercase(entry.gitlab_paths));
+            sender.pipelines = Arc::new(entry.gitlab_paths);
             senders.terraform.insert(hash, sender);
         }
         let mut names = HashSet::new();
@@ -147,10 +147,9 @@ impl Senders {
             ensure!(!entry.paths.is_empty(), "{what} lists no paths");
             check_paths(&what, &entry.paths)?;
             let hash = hashes.take(&what, &entry.secret_sha256)?;
-            // GitLab paths are case-insensitive.
-            senders
-                .gitlab
-                .insert(hash, bound(entry.name, lowercase(entry.paths)));
+            // Paths match exactly, as GitLab writes them and as the teams file
+            // and the store's scope filter compare them.
+            senders.gitlab.insert(hash, bound(entry.name, entry.paths));
         }
         Ok(senders)
     }
@@ -193,10 +192,6 @@ fn bound(name: String, allowed: BTreeSet<String>) -> Bound {
         allowed: Arc::new(allowed),
         pipelines: Arc::default(),
     }
-}
-
-fn lowercase(paths: BTreeSet<String>) -> BTreeSet<String> {
-    paths.into_iter().map(|p| p.to_ascii_lowercase()).collect()
 }
 
 fn check_paths(what: &str, paths: &BTreeSet<String>) -> anyhow::Result<()> {

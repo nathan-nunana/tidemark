@@ -112,10 +112,7 @@ async fn record(
     if let Some(bound) = &sender
         && let Some(url) = &context.pipeline_url
         && pipeline_parts(url).is_some_and(|(_, project, _)| {
-            !bound
-                .pipelines
-                .iter()
-                .any(|path| covers(path, &project.to_ascii_lowercase()))
+            !bound.pipelines.iter().any(|path| covers(path, project))
         })
     {
         context.pipeline_url = None;
@@ -201,7 +198,7 @@ mod tests {
         let mut state = AppState::new(memory_store().await, None);
         let text = format!(
             "terraform:\n  - name: payments-ci\n    token_sha256: {}\n    \
-             aws_accounts: ['111122223333']\n    gitlab_paths: [Payments]\n",
+             aws_accounts: ['111122223333']\n    gitlab_paths: [payments]\n",
             crate::auth::token_hash("pay-ci-token")
         );
         state.senders = Some(std::sync::Arc::new(

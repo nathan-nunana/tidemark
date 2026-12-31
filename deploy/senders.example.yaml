@@ -33,8 +33,9 @@ terraform:
 
 # Each GitLab webhook. Its secret, sent as X-Gitlab-Token, sends merges,
 # pipelines and deployments only for projects under these group or project
-# paths, and only when the project's web_url matches its path. Paths are
-# compared without case. Give each group's hook its own secret.
+# paths, and only when the project's web_url matches its path. Write paths as
+# GitLab shows them, as in the teams file. Give each group's hook its own
+# secret.
 gitlab:
   - name: payments
     secret_sha256: 3333333333333333333333333333333333333333333333333333333333333333

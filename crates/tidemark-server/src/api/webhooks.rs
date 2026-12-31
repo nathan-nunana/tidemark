@@ -195,13 +195,8 @@ async fn gitlab(
     // pipeline references carry the same path, so it can't borrow another's.
     if let Some(bound) = &sender {
         for change in &changes {
-            let path = change
-                .target
-                .name
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !bound.allowed.iter().any(|allowed| covers(allowed, &path)) {
+            let path = change.target.name.as_deref().unwrap_or_default();
+            if !bound.allowed.iter().any(|allowed| covers(allowed, path)) {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     format!(
@@ -363,7 +358,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // An allowed path can't carry another project's page.
-        state.senders = senders("[SHOP]");
+        state.senders = senders("[shop]");
         let mut borrowed = merge_hook();
         borrowed["project"]["web_url"] = json!("https://gitlab.example.com:8443/search/api");
         let (status, body) = deliver(&state, hook(&borrowed, Some("shop-secret"))).await;
