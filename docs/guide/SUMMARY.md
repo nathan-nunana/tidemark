@@ -39,6 +39,15 @@
 
 - [AI agents and tm](agents.md)
 
+# Reference
+
+- [Server flags](reference/server.md)
+- [Agent flags](reference/agent.md)
+- [Chart values](reference/charts.md)
+- [Files](reference/files.md)
+- [API](reference/api.md)
+- [tm](reference/tm.md)
+
 ---
 
 [Troubleshooting](troubleshooting.md)
