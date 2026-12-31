@@ -45,6 +45,10 @@ spec:
                 secretKeyRef:
                   name: {{ required "hmacKey.existingSecret is required" .Values.hmacKey.existingSecret }}
                   key: {{ .Values.hmacKey.key }}
+            {{- with .Values.helm.namespaces }}
+            - name: TIDEMARK_HELM_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

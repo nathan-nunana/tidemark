@@ -112,6 +112,88 @@ describe('App', () => {
     expect(screen.getByText('1 day')).toBeInTheDocument();
   });
 
+  function stubAgentCalls(response: Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url.startsWith('/v1/agent-calls')
+            ? response.clone()
+            : Response.json({ status: 'ok', version: '0.0.0' }),
+        ),
+      ),
+    );
+  }
+
+  it('shows what an agent asked, the reads it made and what it got back', async () => {
+    stubAgentCalls(
+      Response.json({
+        calls: [
+          {
+            at: '2026-12-30T11:05:00Z',
+            agent: 'holmes',
+            tool: 'changes_before_alert',
+            reads: [
+              {
+                at: '2026-12-30T11:05:00Z',
+                path: '/v1/alerts?since=24h',
+                status: 200,
+                answer: { alerts: [{ id: 7, name: 'CheckoutErrors' }] },
+                answer_bytes: 40,
+              },
+              {
+                at: '2026-12-30T11:05:01Z',
+                path: '/v1/alerts/7/causes',
+                status: 200,
+                answer: {
+                  alert: { id: 7, name: 'CheckoutErrors' },
+                  causes: [
+                    {
+                      change_set_id: 'set-1',
+                      score: 94,
+                      changes: [
+                        { id: 'a', summary: 'PAYMENT_TIMEOUT_MS changed', actor: 'unknown' },
+                      ],
+                      reasons: [{ points: 15, text: 'A config change' }],
+                    },
+                  ],
+                },
+                answer_bytes: 300,
+              },
+            ],
+          },
+        ],
+        truncated: true,
+      }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    const row = await screen.findByRole('button', { name: /What changed before CheckoutErrors\?/ });
+    expect(row).toHaveTextContent('Asked by holmes with changes_before_alert');
+    expect(row).toHaveTextContent('1 likely cause');
+    fireEvent.click(row);
+    expect(screen.getByText('GET /v1/alerts/7/causes')).toBeInTheDocument();
+    expect(screen.getByText('94 points')).toBeInTheDocument();
+    expect(screen.getByText('A config change')).toBeInTheDocument();
+    expect(screen.getByText(/Older calls from the last 24 hours/)).toBeInTheDocument();
+  });
+
+  it('tells people who are not admins that only admins see agent calls', async () => {
+    stubAgentCalls(
+      Response.json({ error: 'only admins can see what agents asked' }, { status: 403 }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    expect(await screen.findByText('Only admins can see what agents asked.')).toBeInTheDocument();
+  });
+
+  it('says how to connect an agent when none has asked anything', async () => {
+    stubAgentCalls(Response.json({ calls: [], truncated: false }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask an agent' }));
+    expect(await screen.findByText(/No agent has asked anything/)).toBeInTheDocument();
+  });
+
   it('labels demo data as sample data', async () => {
     stubFetch(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
     render(<App />);
@@ -175,8 +257,8 @@ describe('Changes screen', () => {
       expect.stringContaining('Database port closed'),
       expect.stringContaining('payments 1.43 merged'),
     ]);
-    expect(rows[0]).toHaveTextContent('Outside CI');
-    expect(rows[1]).not.toHaveTextContent('Outside CI');
+    expect(rows[0]).toHaveTextContent('Made outside CI');
+    expect(rows[1]).not.toHaveTextContent('Made outside CI');
   });
 
   it('filters by source', async () => {
@@ -428,6 +510,37 @@ describe('Replay screen', () => {
     render(<App />);
     expect(await screen.findByText(/^No changes or alerts in the last 2 hours/)).toHaveTextContent(
       'start the server with --demo to see a sample incident.',
+    );
+  });
+
+  it('opens at the moment and service a link names', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/?screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
+    );
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByRole('slider', { name: 'Time in the incident' })).toHaveValue(
+      String(ms('2026-12-30T02:20:00Z')),
+    );
+    expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent('Failing');
+  });
+
+  it('keeps the incident after it resolves', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    fireEvent.change(slider, { target: { value: String(ms('2026-12-30T02:28:00Z')) } });
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
+      'Resolved: Checkout is failing',
+    );
+    expect(screen.getByRole('region', { name: 'Likely causes' })).toHaveTextContent(
+      "This alert wasn't stored",
     );
   });
 

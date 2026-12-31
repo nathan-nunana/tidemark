@@ -4,7 +4,7 @@ The design doc in `docs/design.md` defines scope. Read the relevant section befo
 
 - Run `just check` before calling work done. It must pass with zero warnings.
 - Make the smallest change that solves the task. Don't add crates, traits, config options or endpoints until code uses them.
-- Never read Kubernetes Secret values, and never store tokens or credentials. Collectors redact before anything reaches storage.
+- Never read Kubernetes Secret values, and never store tokens or credentials. Collectors redact before anything reaches storage. The one exception is the opt-in Helm collector, which decodes only Helm release Secrets in chosen namespaces and sends values only as the paths that changed.
 - No write access to watched systems. Tidemark only reads.
 - Actor is `unknown` when a source can't say who made a change. Never guess.
 - UI: teal is the only accent. Red and amber mark failing and affected things only, and always come with words.

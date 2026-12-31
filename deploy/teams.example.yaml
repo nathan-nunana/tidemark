@@ -16,9 +16,19 @@ teams:
     aws_accounts: ["111122223333"]
     # GitLab group or project paths. A group covers every project under it.
     gitlab: [payments]
+    # GitHub owners or repositories. An owner covers every repository it has.
+    github: [acme/payments]
 
   - name: search
     groups: [search-eng]
     clusters:
       prod-eu-1: [search]
     gitlab: [search/indexer]
+
+# AI agents that read through `tm mcp`, each with its own token.
+# List the token's SHA-256, never the token: printf %s "$TOKEN" | shasum -a 256
+# An agent reads what its teams read and is never an admin.
+agents:
+  - name: holmes
+    token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    teams: [payments]

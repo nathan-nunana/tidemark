@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `GET /v1/workloads/changes`: the change sets before a workload last went affected or failing, ranked as an alert's causes are, with its current health. For clients such as KubeNx, signed in with an agent token.
+- Helm values diffs, off by default: with the agent chart's `helm.namespaces`, the agent reads Helm's release Secrets in those namespaces and sends each finished install, upgrade or rollback with the chart and the values paths that changed, never a value. Rollouts Helm wrote during it join it.
+- GitHub webhooks: pushes, merged pull requests, finished workflow runs and finished deployments, signed with `--github-webhook-secret`, each joined to the rollout of its commit. Teams grant repositories with `github:`.
+- Flux: the agent watches Kustomizations, sends a change when one applies a new revision, and joins the rollouts Flux wrote during that reconcile and the push of its commit.
+- Postgres as well as SQLite: `--database-url postgres://…` stores changes there, running the same queries. The chart's `postgres.existingSecret` names a Secret holding the URL and drops the server's volume. Logs leave out the URL's credentials, and the server warns when a remote database's certificate isn't verified.
+- `tm changes` lists changes in a window with the API's filters, and `tm causes` prints an alert's likely causes with each rule's points and reason, or lists the last day's alerts. Both print text in UTC, or the API's JSON with `--json`. Without a token, `--server-url` defaults to `http://127.0.0.1:7800`; with one, it must be given.
+- The Ask an agent screen shows admins each question an agent asked through `tm mcp`, the reads it made and what each one answered. The audit log keeps agents' answers up to 128 KiB, and `GET /v1/agent-calls` lists them. `tm` tags its reads with the tool call they serve.
+- `tm mcp`: an MCP server over stdio with read-only tools for AI agents. `list_changes`, `get_change`, `changes_before_alert` and `who_changed` read the REST API with an agent token. The teams file's `agents` names each agent by its token's SHA-256 and the teams it reads as. Agents are never admins, and each call is in the read audit log as `agent:<name>`.
+- Notifications: `--slack-webhook-url` posts each firing alert's top 3 causes to Slack, and `--pagerduty-api-token` adds them as a note on PagerDuty incidents. Both are checked again 5 and 15 minutes after the alert started and post when late events change the top 3. `slack.existingSecret` and `pagerduty.notes` in the server's chart.
 - Argo CD syncs: the agent watches Applications when the cluster serves them and sends each finished sync, with who started it and the commits it synced. A rollout Argo CD wrote during a sync joins it through the app's tracking label or annotation.
 - Terraform applies from CI: `POST /v1/terraform/applies` takes the applied plan's JSON with `--terraform-token`, and `terraform.existingSecret` in the server's chart. Each apply is one infra change listing the resources it created, changed, replaced and destroyed, joined to its commit and GitLab pipeline. Attribute values are never read.
 - A ranking test suite: past incidents as case files in `crates/tidemark-server/ranking-cases/`, ranked on every change, with the v0.2 gate's score in CI's job summary. `just ranking-cases` shows the scores. See `docs/ranking-cases.md`.
@@ -25,6 +34,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Replay tells the cause story: an alert opens its most likely cause and draws the path to the service that alerted, ranked causes show source, time, actor and points and stay after the alert resolves, the panel lists upstream changes, and the banner says when and how an incident resolved. Failing and affected cards and lanes carry words, timeline markers name their source and rank, a legend explains them, and links that cross no longer hide a failure path.
+- Replay fits the panel it is in and works on a phone, with the screens in a bar at the bottom. The address keeps the screen, and "Copy link to this moment" opens the same minute and service.
+- Sources lists Terraform, Argo CD, Flux and Helm once they have sent a change, and a cluster with no agent heartbeat says changes may be missing. Changes marks a change made outside CI in neutral text, since it isn't a failure.
 - The agent's ClusterRole reads Argo CD's Applications, and the agent reports it if it can write them.
 - The agent's ClusterRole reads Events. It still has no access to Secrets or Pods.
 

@@ -5,8 +5,8 @@ use serde::Serialize;
 use tidemark_core::Redactor;
 
 use crate::{
-    api, auth, demo::Replay, ranking::Rules, retention::Retention, services::Services,
-    store::Store, ui,
+    api, auth, demo::Replay, notify::Notifier, ranking::Rules, retention::Retention,
+    services::Services, store::Store, ui,
 };
 
 #[derive(Debug, Clone)]
@@ -22,6 +22,8 @@ pub struct AppState {
     pub terraform_token: Option<Arc<str>>,
     /// Secret GitLab sends in `X-Gitlab-Token`. GitLab webhooks are off without one.
     pub gitlab_secret: Option<Arc<str>>,
+    /// Secret GitHub signs its webhooks with. They are off without one.
+    pub github_secret: Option<Arc<str>>,
     /// Secret PagerDuty signs its webhooks with. They are off without one.
     pub pagerduty_secret: Option<Arc<str>>,
     /// The built-in demo incident's replay, when the server runs `--demo`.
@@ -36,6 +38,8 @@ pub struct AppState {
     pub services: Arc<Services>,
     /// The ranking rules' settings.
     pub ranking: Arc<Rules>,
+    /// Where alerts' likely causes are posted. Off without a channel.
+    pub notifier: Option<Arc<Notifier>>,
 }
 
 impl AppState {
@@ -50,6 +54,7 @@ impl AppState {
             alert_token: None,
             terraform_token: None,
             gitlab_secret: None,
+            github_secret: None,
             pagerduty_secret: None,
             demo: None,
             oidc: None,
@@ -57,6 +62,7 @@ impl AppState {
             cloudtrail: false,
             services: Arc::new(Services::default()),
             ranking: Arc::new(Rules::default()),
+            notifier: None,
         }
     }
 }

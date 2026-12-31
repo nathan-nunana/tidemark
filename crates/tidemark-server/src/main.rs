@@ -5,7 +5,9 @@ mod cloudtrail;
 mod cloudtrail_backfill;
 mod cloudtrail_source;
 mod demo;
+mod github;
 mod gitlab;
+mod notify;
 mod ranking;
 mod retention;
 mod services;
@@ -29,11 +31,13 @@ struct Args {
     #[arg(long, env = "TIDEMARK_LISTEN", default_value = "127.0.0.1:7800")]
     listen: SocketAddr,
 
-    /// Database to store changes in.
+    /// Database to store changes in: a sqlite: URL, or a postgres: URL such
+    /// as `postgres://tidemark:<password>@db.example.com/tidemark?sslmode=verify-full`.
     #[arg(
         long,
         conflicts_with = "demo",
         env = "TIDEMARK_DATABASE_URL",
+        hide_env_values = true,
         default_value = "sqlite://tidemark.db?mode=rwc"
     )]
     database_url: String,
@@ -42,8 +46,8 @@ struct Args {
     #[arg(long, env = "TIDEMARK_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
 
-    /// Address for what agents and GitLab send: POST /v1/events,
-    /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab. Nothing there reads
+    /// Address for what agents, GitLab and GitHub send: POST /v1/events,
+    /// /v1/actors, /v1/heartbeat and /v1/webhooks/gitlab and github. Nothing there reads
     /// changes, so unlike --listen it may be reachable from other machines.
     #[arg(long, env = "TIDEMARK_INTAKE_LISTEN")]
     intake_listen: Option<SocketAddr>,
@@ -57,6 +61,16 @@ struct Args {
         requires = "intake_listen"
     )]
     gitlab_webhook_secret: Option<String>,
+
+    /// Secret of the GitHub webhook, which GitHub signs each delivery with.
+    /// GitHub webhooks are off without it.
+    #[arg(
+        long,
+        env = "TIDEMARK_GITHUB_WEBHOOK_SECRET",
+        hide_env_values = true,
+        requires = "intake_listen"
+    )]
+    github_webhook_secret: Option<String>,
 
     /// Secret of the PagerDuty webhook subscription, which PagerDuty signs
     /// each delivery with. PagerDuty webhooks are off without it.
@@ -77,6 +91,37 @@ struct Args {
     /// Terraform applies are off without it.
     #[arg(long, env = "TIDEMARK_TERRAFORM_TOKEN", hide_env_values = true)]
     terraform_token: Option<String>,
+
+    /// Slack incoming webhook URL. Each firing alert's likely causes are
+    /// posted there, and again at 5 and 15 minutes when they change.
+    #[arg(long, env = "TIDEMARK_SLACK_WEBHOOK_URL", hide_env_values = true)]
+    slack_webhook_url: Option<String>,
+
+    /// PagerDuty REST API token. PagerDuty incidents get a note with their
+    /// likely causes, and again at 5 and 15 minutes when they change.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_API_TOKEN",
+        hide_env_values = true,
+        requires = "pagerduty_from"
+    )]
+    pagerduty_api_token: Option<String>,
+
+    /// Email of the PagerDuty user that notes are written as.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_FROM",
+        requires = "pagerduty_api_token"
+    )]
+    pagerduty_from: Option<String>,
+
+    /// PagerDuty's REST API: <https://api.eu.pagerduty.com> for an EU account.
+    #[arg(
+        long,
+        env = "TIDEMARK_PAGERDUTY_API_URL",
+        default_value = "https://api.pagerduty.com"
+    )]
+    pagerduty_api_url: String,
 
     /// SQS queue that EventBridge sends CloudTrail write calls to, as the
     /// Terraform module in deploy/terraform/cloudtrail sets up. Credentials
@@ -177,17 +222,74 @@ struct Args {
     demo: bool,
 }
 
+/// A database URL with its password, if any, masked for logs and errors.
+fn without_password(url: &str) -> String {
+    if url.starts_with("sqlite:") {
+        return url.to_owned();
+    }
+    let hidden = || "<database URL hidden>".to_owned();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return hidden();
+    };
+    // The credentials end at the last `@` of the authority. An `@` after it
+    // means a password holds `/`, `?` or `#` unencoded, or the query holds
+    // one, and then nothing can be shown safely.
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if after.contains('@') {
+        return hidden();
+    }
+    let (credentials, host) = match authority.rsplit_once('@') {
+        Some((_, host)) => ("***@", host),
+        None => ("", authority),
+    };
+    // The query may hold `password=`.
+    let path = after.split(['?', '#']).next().unwrap_or("");
+    format!("{scheme}://{credentials}{host}{path}")
+}
+
+/// Whether the server checks a Postgres database's certificate, judged from
+/// the options sqlx itself parses, `PGSSLMODE` and the rest included. Off
+/// loopback only `verify-full` counts: `verify-ca` takes any certificate a
+/// public CA signed, for any host.
+fn verifies_tls(url: &str) -> bool {
+    use sqlx::{
+        ConnectOptions,
+        postgres::{PgConnectOptions, PgSslMode},
+    };
+    let Ok(options) = url.parse::<PgConnectOptions>() else {
+        return false;
+    };
+    if matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return true;
+    }
+    // `hostaddr` sends the connection somewhere other than the host.
+    let elsewhere = options
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, _)| key == "hostaddr");
+    options.get_socket().is_some()
+        || (!elsewhere
+            && matches!(
+                options.get_host(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            ))
+}
+
 // Written by hand so the ingest token never reaches a log line.
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Args")
             .field("listen", &self.listen)
-            .field("database_url", &self.database_url)
+            .field("database_url", &without_password(&self.database_url))
             .field("ingest_token", &self.ingest_token.as_ref().map(|_| "***"))
             .field("intake_listen", &self.intake_listen)
             .field(
                 "gitlab_webhook_secret",
                 &self.gitlab_webhook_secret.as_ref().map(|_| "***"),
+            )
+            .field(
+                "github_webhook_secret",
+                &self.github_webhook_secret.as_ref().map(|_| "***"),
             )
             .field(
                 "pagerduty_webhook_secret",
@@ -198,6 +300,16 @@ impl fmt::Debug for Args {
                 "terraform_token",
                 &self.terraform_token.as_ref().map(|_| "***"),
             )
+            .field(
+                "slack_webhook_url",
+                &self.slack_webhook_url.as_ref().map(|_| "***"),
+            )
+            .field(
+                "pagerduty_api_token",
+                &self.pagerduty_api_token.as_ref().map(|_| "***"),
+            )
+            .field("pagerduty_from", &self.pagerduty_from)
+            .field("pagerduty_api_url", &self.pagerduty_api_url)
             .field("cloudtrail_queue_url", &self.cloudtrail_queue_url)
             .field(
                 "cloudtrail_backfill_regions",
@@ -282,13 +394,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         &args.database_url
     };
-    let store = store::Store::connect(database_url)
-        .await
-        .with_context(|| {
-            format!(
-                "could not open the database at {database_url}; check --database-url or TIDEMARK_DATABASE_URL"
-            )
-        })?;
+    if database_url.starts_with("postgres") && !verifies_tls(database_url) {
+        tracing::warn!(
+            "the Postgres URL doesn't verify the server's certificate; add sslmode=verify-full"
+        );
+    }
+    let store = store::Store::connect(database_url).await.with_context(|| {
+        format!(
+            "could not open the database at {}; check --database-url or TIDEMARK_DATABASE_URL",
+            without_password(database_url)
+        )
+    })?;
     let mut state = app::AppState::new(store.clone(), args.ingest_token.take());
     state.retention = Arc::new(retention::Retention::new(
         args.retention_days,
@@ -307,6 +423,7 @@ async fn main() -> anyhow::Result<()> {
     state.alert_token = secret(args.alert_token.take(), "--alert-token")?;
     state.terraform_token = secret(args.terraform_token.take(), "--terraform-token")?;
     state.gitlab_secret = secret(args.gitlab_webhook_secret.take(), "--gitlab-webhook-secret")?;
+    state.github_secret = secret(args.github_webhook_secret.take(), "--github-webhook-secret")?;
     state.pagerduty_secret = secret(
         args.pagerduty_webhook_secret.take(),
         "--pagerduty-webhook-secret",
@@ -319,7 +436,7 @@ async fn main() -> anyhow::Result<()> {
                      TIDEMARK_INTAKE_LISTEN to a free address"
                 )
             })?;
-            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), "listening for agents and webhooks");
+            tracing::info!(addr = %addr, gitlab = state.gitlab_secret.is_some(), github = state.github_secret.is_some(), "listening for agents and webhooks");
             Some(listener)
         }
         None => None,
@@ -332,6 +449,10 @@ async fn main() -> anyhow::Result<()> {
     state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 
     tokio::spawn(expire_old_changes(store.clone(), state.retention.clone()));
+    state.notifier = notifier(&mut args)?;
+    if state.notifier.is_some() {
+        tokio::spawn(notify::run(state.clone()));
+    }
 
     let reads = axum::serve(listener, app::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
@@ -423,6 +544,23 @@ fn oidc_settings(args: &Args, issuer: &str) -> anyhow::Result<auth::OidcSettings
 
 /// Deletes changes past retention at startup and then every hour, and
 /// actors held for a day without their change.
+/// The notification channels the flags turn on, if any.
+fn notifier(args: &mut Args) -> anyhow::Result<Option<Arc<notify::Notifier>>> {
+    let slack = secret(args.slack_webhook_url.take(), "--slack-webhook-url")?;
+    let token = secret(args.pagerduty_api_token.take(), "--pagerduty-api-token")?;
+    let pagerduty = token.map(|token| notify::PagerdutyNotes {
+        api_url: args.pagerduty_api_url.clone(),
+        token: token.to_string(),
+        from: args.pagerduty_from.clone().unwrap_or_default(),
+    });
+    if slack.is_none() && pagerduty.is_none() {
+        return Ok(None);
+    }
+    let notifier = notify::Notifier::new(slack.map(|url| url.to_string()), pagerduty)?;
+    tracing::info!(?notifier, "posting alerts' likely causes");
+    Ok(Some(Arc::new(notifier)))
+}
+
 async fn expire_old_changes(store: store::Store, retention: Arc<retention::Retention>) {
     let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
     loop {
@@ -468,6 +606,76 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn database_passwords_stay_out_of_logs() {
+        use super::without_password;
+        for (url, shown) in [
+            (
+                "postgres://tidemark:s3cr%40t@db.example.com:5432/tidemark?sslmode=require",
+                "postgres://***@db.example.com:5432/tidemark",
+            ),
+            (
+                "postgres://tidemark:p@ss@db/tidemark",
+                "postgres://***@db/tidemark",
+            ),
+            (
+                "postgres://tidemark:pa/ss?w@rd@db/tidemark",
+                "<database URL hidden>",
+            ),
+            (
+                "postgres://tidemark:123/x@db/tidemark",
+                "<database URL hidden>",
+            ),
+            (
+                "postgres://db/tidemark?password=s3cr@t",
+                "<database URL hidden>",
+            ),
+            (
+                "postgres://db/tidemark?user=tidemark&password=s3cret",
+                "postgres://db/tidemark",
+            ),
+            ("postgres://db/tidemark", "postgres://db/tidemark"),
+            ("tidemark:s3cret", "<database URL hidden>"),
+            (
+                "sqlite://tidemark.db?mode=rwc",
+                "sqlite://tidemark.db?mode=rwc",
+            ),
+        ] {
+            assert_eq!(without_password(url), shown, "{url}");
+        }
+    }
+
+    #[test]
+    fn database_urls_stay_out_of_help() {
+        use clap::CommandFactory;
+        let command = super::Args::command();
+        let database = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "database_url")
+            .unwrap();
+        assert!(database.is_hide_env_values_set());
+    }
+
+    #[test]
+    fn postgres_urls_off_loopback_must_verify_certificates() {
+        use super::verifies_tls;
+        assert!(verifies_tls(
+            "postgres://u:p@db.example.com/t?sslmode=verify-full"
+        ));
+        assert!(verifies_tls("postgres://u:p@127.0.0.1:5432/t"));
+        assert!(verifies_tls("postgres://u:p@localhost/t"));
+        assert!(verifies_tls("postgres://u:p@[::1]:5432/t"));
+        assert!(!verifies_tls("postgres://u:p@db/t?a=b&sslmode=verify-ca"));
+        assert!(!verifies_tls(
+            "postgres://u:p@db.example.com/t?sslmode=require"
+        ));
+        assert!(!verifies_tls("postgres://u:p@db.example.com/t"));
+        assert!(!verifies_tls("postgres://u:p@localhost.evil.com/t"));
+        assert!(!verifies_tls(
+            "postgres://u:p@localhost/t?hostaddr=10.0.0.9"
+        ));
+    }
+
     use clap::Parser;
 
     use super::{Args, check_listen};
@@ -490,6 +698,19 @@ mod tests {
             "s3cret-value",
         ]);
         assert!(!format!("{args:?}").contains("s3cret-value"), "{args:?}");
+    }
+
+    #[test]
+    fn github_secret_needs_the_intake_listener_and_is_hidden() {
+        assert!(Args::try_parse_from(["tidemark", "--github-webhook-secret", "s3"]).is_err());
+        let args = Args::parse_from([
+            "tidemark",
+            "--intake-listen",
+            "0.0.0.0:7801",
+            "--github-webhook-secret",
+            "gh-s3cret-value",
+        ]);
+        assert!(!format!("{args:?}").contains("gh-s3cret-value"), "{args:?}");
     }
 
     #[test]

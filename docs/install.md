@@ -1,12 +1,12 @@
 # Install Tidemark on EKS
 
-This guide installs the Tidemark server and an agent on one EKS cluster, then connects CloudTrail, GitLab and sign-in. A last section adds a second cluster. Each step ends with a way to check it worked, so stop at the first one that doesn't.
+This guide installs the Tidemark server and an agent on one EKS cluster, then connects CloudTrail, GitLab, GitHub and sign-in. A last section adds a second cluster. Each step ends with a way to check it worked, so stop at the first one that doesn't.
 
 By the end you have:
 
-- the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume;
+- the server in the `tidemark` namespace, storing changes in SQLite on a 10 GiB volume, or in your own Postgres;
 - an agent that watches the cluster and names who made each change from the EKS audit log;
-- AWS write calls from CloudTrail, and GitLab merges, pipelines and deployments;
+- AWS write calls from CloudTrail, GitLab merges, pipelines and deployments, and GitHub pushes, merges, runs and deployments;
 - sign-in through your OIDC provider, with each team seeing only its own clusters, namespaces, accounts and projects.
 
 The examples use the cluster `prod-eu-1` in account `111122223333`, region `eu-west-1`, and the hostnames `tidemark.example.com` and `intake.tidemark.example.com`. Replace them with your own.
@@ -68,6 +68,17 @@ Check it: open the UI through a port-forward and browse to http://localhost:7800
 
 ```bash
 kubectl -n tidemark port-forward statefulset/tidemark 7800
+```
+
+To store changes in Postgres instead, create the database, put its URL in a Secret and name the Secret at install. Keep `sslmode=verify-full` so the server checks the database's certificate against public CAs. A database with a private CA, RDS among them, also needs `sslrootcert=` naming the CA file, which the chart doesn't mount yet; until it does, the server warns at startup about a database it can't verify. The server then runs the migrations itself and the pod has no volume. Choose before you install: data isn't copied from SQLite to Postgres.
+
+```bash
+kubectl -n tidemark create secret generic tidemark-postgres \
+  --from-literal=url="postgres://tidemark:$PASSWORD@db.example.com:5432/tidemark?sslmode=verify-full"
+helm install tidemark deploy/helm/tidemark -n tidemark --wait \
+  --set image.repository="$REGISTRY/tidemark" \
+  --set ingestToken.existingSecret=tidemark-ingest \
+  --set postgres.existingSecret=tidemark-postgres
 ```
 
 ## 3. The agent and the audit log
@@ -218,11 +229,43 @@ In GitLab, add a webhook to each group or project you want, under **Settings →
 
 Check it: **Test → Merge request events** answers 202, and the Sources screen lists GitLab. To link a rollout to its commit, set the annotation `tidemark.dev/revision` to the commit SHA on the Deployment, or tag images with the full 40-character SHA.
 
-## 7. Argo CD
+GitHub works the same way. Create a webhook secret and give it to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-github --from-literal=webhook-secret="$(openssl rand -hex 32)"
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set github.existingSecret=tidemark-github
+kubectl -n tidemark get secret tidemark-github -o jsonpath='{.data.webhook-secret}' | base64 -d
+```
+
+In GitHub, add a webhook to each organization or repository you want, under **Settings → Webhooks**, with:
+
+- payload URL `https://intake.tidemark.example.com/v1/webhooks/github` and content type `application/json`;
+- the secret from the last command;
+- the events **Pushes**, **Pull requests**, **Workflow runs** and **Deployment statuses**.
+
+Tidemark checks each delivery's signature, but it has to read the body first, so anyone who reaches the intake can make it read up to its 64 MiB budget for GitHub and refuse deliveries while that lasts. If the intake faces the internet, allow `/v1/webhooks/github` only from the `hooks` ranges GitHub lists at `https://api.github.com/meta`, in the Ingress or a security group in front of it. A refused delivery can be sent again from **Recent Deliveries**.
+
+Check it: GitHub's ping on saving the hook shows a green tick under **Recent Deliveries**, and the Sources screen lists GitHub. Give teams their repositories with `github:` in the teams file, as `gitlab:` does for GitLab.
+
+## 7. Argo CD, Flux and Helm
 
 The agent watches Argo CD's Applications on its own when the cluster serves them, and logs `Argo CD's Applications aren't served here` when it doesn't. A finished sync shows as a change in the namespace the app deploys to. Argo CD's tracking label or annotation on each resource it manages, which it adds by default, names the app, so a rollout that Argo CD wrote while a sync ran joins that sync. An agent started before Argo CD was installed finds it at its next restart.
 
 Check it: sync an app, and the Changes screen shows `Synced <app> to <commit>` with the rollout it caused in the same change.
+
+Flux works the same way: the agent watches Kustomizations when the cluster serves them, and logs `Flux's Kustomizations aren't served here` when it doesn't. A Kustomization that applies a new revision shows as `Applied <name> at <revision>` in its target namespace, with the rollouts it wrote and the GitHub or GitLab push of that commit in the same change. Flux labels what it applies, so nothing needs setting up.
+
+Helm values diffs are off by default, because Helm keeps each release's values in a Secret and values can hold credentials. To turn them on for releases in some namespaces, list them:
+
+```bash
+helm upgrade tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait --reuse-values \
+  --set 'helm.namespaces={payments,search}'
+```
+
+This grants the agent get, list and watch on Secrets in those namespaces only. Kubernetes can't narrow that to Helm's Secrets, so the agent could read any Secret there; it lists only Secrets of type `helm.sh/release.v1` and decodes nothing else. Pick namespaces where that is acceptable. A finished install, upgrade or rollback shows as `Upgraded <release> to revision <n> (<chart>)` in its namespace, and its diff shows the chart version and each values path that was added, removed or changed, never a value. Rollouts Helm wrote during it join it through Helm's annotations. Helm doesn't record who ran it, so the actor is `unknown`.
+
+Check it: `helm upgrade` a release in one of those namespaces with `--set` on any value, and the Changes screen shows the upgrade with that path marked changed.
 
 ## 8. Terraform
 
@@ -311,6 +354,59 @@ helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
 
 Check it: `GET /v1/alerts/{id}/causes` for an alert from `GET /v1/alerts` lists its causes with their reasons.
 
+## 12. Notifications
+
+To post each firing alert's likely causes to Slack, create an incoming webhook for the channel in a Slack app, under **Incoming Webhooks**, and give its URL to the server:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-slack --from-literal=webhook-url='<webhook URL>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set slack.existingSecret=tidemark-slack
+```
+
+To add them as a note on each PagerDuty incident, create a REST API key under **Integrations → API Access Keys**, and name the PagerDuty user the notes are written as:
+
+```bash
+kubectl -n tidemark create secret generic tidemark-pagerduty-notes --from-literal=api-token='<API key>'
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
+  --set pagerduty.notes.existingSecret=tidemark-pagerduty-notes \
+  --set pagerduty.notes.from=oncall@example.com
+```
+
+For an EU account, also set `pagerduty.notes.apiUrl=https://api.eu.pagerduty.com`. The channel and the incident see every alert's causes, whatever the teams file allows. Check it: fire a test alert, and the top 3 causes reach the channel within a minute. They are posted again at 5 and 15 minutes only when they change.
+
+## 13. Agents through MCP
+
+AI agents such as Claude Code, HolmesGPT or Cursor read changes and ranked causes through `tm mcp`, an MCP server that runs beside the agent and reads the API with its own token. It needs sign-in from step 5. Make a token for each agent, keep it where the agent runs, and add only its SHA-256 to the teams file with the teams it reads as:
+
+```bash
+TOKEN="$(openssl rand -hex 32)"
+printf %s "$TOKEN" | shasum -a 256
+```
+
+```yaml
+agents:
+  - name: holmes
+    token_sha256: <the SHA-256>
+    teams: [payments]
+```
+
+Upgrade the server with the new teams file as in step 5. Then install `tm` where the agent runs, with `cargo install --path crates/tidemark-cli`, and add it to the agent's MCP settings. Most agents take this form:
+
+```json
+{
+  "mcpServers": {
+    "tidemark": {
+      "command": "tm",
+      "args": ["mcp"],
+      "env": { "TIDEMARK_URL": "https://tidemark.example.com", "TIDEMARK_TOKEN": "<the token>" }
+    }
+  }
+}
+```
+
+`tm changes` and `tm causes` read with the same token from a terminal, for example `tm changes --ns payments --since 2h`. An agent sees what its teams see and is never an admin. Check it: ask the agent which changes came before the last alert. Its answer names the changes Replay ranks first, and an admin sees the question, the reads it made and what each answered on the Ask an agent screen.
+
 ## Another cluster
 
 Each cluster you watch runs its own agent, which sends to the intake over HTTPS. In that cluster, create the same two Secrets with the same ingest token and a new HMAC key, then repeat step 3 with that cluster's name, log group and role, and the intake's address:
@@ -339,4 +435,5 @@ Check it: the Sources screen lists `Kubernetes prod-us-1` and doesn't call its a
 | A cluster says **No** under "Names who" | `auditLogGroup` is unset. With it set and actors still `unknown`, look for "could not read audit events" in the agent's log, which gives AWS's reason, and check the cluster's audit log type is on |
 | A cluster's row lists permissions the agent can also use | A ClusterRoleBinding gives its service account more than the chart does. `kubectl auth can-i --list --as=system:serviceaccount:tidemark:tidemark-agent` shows what it has |
 | No CloudTrail changes | The server's log, for queue errors. Messages that fail 5 times land in the dead-letter queue, whose URL the Terraform module outputs |
+| An agent's calls answer that Tidemark refused the token | The token's SHA-256 isn't under `agents` in the server's teams file, or the server hasn't been upgraded with that file. Hash the token with no trailing newline |
 | A signed-in user sees nothing | They are in no team. Check the groups your provider sends against the teams file. Admins can read who asked for what at `GET /v1/audit` |

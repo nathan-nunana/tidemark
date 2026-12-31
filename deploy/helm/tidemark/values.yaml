@@ -19,6 +19,16 @@ persistence:
   size: 10Gi
   storageClass: ""
 
+# Secret holding a postgres:// URL, such as
+# postgres://tidemark:<password>@db.example.com/tidemark?sslmode=verify-full.
+# verify-full checks the database's certificate against public CAs; the server
+# warns at startup when a database off loopback isn't verified.
+# When set, changes are stored there instead of SQLite and no volume is made.
+# Choose at install: Tidemark doesn't copy data between the two.
+postgres:
+  existingSecret: ""
+  key: url
+
 # Without OIDC the UI and read API answer only on the pod's loopback address:
 # reach them with `kubectl port-forward`. With OIDC every read needs a sign-in
 # and the UI is served on the `http` port of the Service.
@@ -33,7 +43,7 @@ oidc:
   publicUrl: ""
   scopes: "openid,email,profile"
   # The teams file: which OIDC groups read which clusters, namespaces, AWS
-  # accounts and GitLab paths. See deploy/teams.example.yaml.
+  # accounts and GitLab and GitHub paths. See deploy/teams.example.yaml.
   teams: ""
 
 # The services file: what each service depends on, drawn as links on the
@@ -47,6 +57,12 @@ ranking: ""
 
 # GitLab webhooks. Secret holding the webhook's secret token.
 gitlab:
+  existingSecret: ""
+  key: webhook-secret
+
+# GitHub webhooks. Secret holding the webhook's secret, which GitHub signs
+# each delivery with.
+github:
   existingSecret: ""
   key: webhook-secret
 
@@ -66,6 +82,20 @@ terraform:
 pagerduty:
   existingSecret: ""
   key: webhook-secret
+  # Notes with each incident's likely causes. Secret holding a REST API
+  # token, and the email of the PagerDuty user notes are written as.
+  notes:
+    existingSecret: ""
+    key: api-token
+    from: ""
+    # https://api.eu.pagerduty.com for an EU account.
+    apiUrl: https://api.pagerduty.com
+
+# Slack. Secret holding an incoming webhook URL. Each firing alert's likely
+# causes are posted there; the channel sees every alert, whatever the teams.
+slack:
+  existingSecret: ""
+  key: webhook-url
 
 cloudtrail:
   # The SQS queue the Terraform module in deploy/terraform/cloudtrail creates.
@@ -82,7 +112,7 @@ service:
   type: ClusterIP
   # UI and read API; only in the Service when OIDC is on.
   port: 7800
-  # Agents, GitLab and PagerDuty webhooks, alerts and Terraform applies.
+  # Agents, GitLab, GitHub and PagerDuty webhooks, alerts and Terraform applies.
   intakePort: 7801
 
 resources: {}

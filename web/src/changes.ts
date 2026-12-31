@@ -199,3 +199,15 @@ export function useChanges(): ChangesState {
 
   return changes;
 }
+
+/**
+ * An actor short enough for a card: the role or user an AWS ARN names, or
+ * the actor as given. The full actor belongs in a tooltip or the panel.
+ */
+export function shortActor(actor: string): string {
+  const role = /:assumed-role\/([^/]+)/.exec(actor);
+  if (role?.[1]) return role[1];
+  const user = /^arn:aws:iam::\d+:user\/(.+)$/.exec(actor);
+  if (user?.[1]) return user[1];
+  return actor;
+}

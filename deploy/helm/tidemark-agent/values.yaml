@@ -28,6 +28,14 @@ hmacKey:
 # logs:FilterLogEvents on the group through IRSA or Pod Identity.
 auditLogGroup: ""
 
+# Namespaces whose Helm releases to show values diffs for, such as [shop].
+# Off when empty. Helm keeps releases in Secrets, so this grants get, list and
+# watch on Secrets in each namespace listed, which lets the agent read every
+# Secret there. It decodes only Helm's release Secrets and sends a values
+# change only as the paths that changed, never a value.
+helm:
+  namespaces: []
+
 # Annotate it for IRSA when auditLogGroup is set, such as
 # eks.amazonaws.com/role-arn.
 serviceAccount:

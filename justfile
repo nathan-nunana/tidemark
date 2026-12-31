@@ -36,6 +36,10 @@ build:
     cd web && pnpm install --frozen-lockfile && pnpm build
     cargo build --release --locked -p tidemark-server
 
+# Run the server tests on a throwaway Postgres in docker
+test-postgres:
+    scripts/postgres-test.sh
+
 # Run the agent against a throwaway kind cluster (needs kind and docker)
 kind-test:
     scripts/kind-test.sh

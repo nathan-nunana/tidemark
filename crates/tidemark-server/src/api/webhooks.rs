@@ -1,9 +1,11 @@
-//! `POST /v1/webhooks/gitlab`: GitLab's webhooks, on the intake listener.
+//! `POST /v1/webhooks/gitlab` and `POST /v1/webhooks/github`: GitLab's and
+//! GitHub's webhooks, on the intake listener.
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::post,
@@ -12,18 +14,112 @@ use subtle::ConstantTimeEq;
 use tidemark_core::Collector;
 use time::OffsetDateTime;
 
-use super::ApiError;
+use super::{ApiError, pagerduty::signed};
 use crate::{
     app::AppState,
+    github::{self, Github},
     gitlab::{Gitlab, Hook},
     store::{IngestError, IngestOutcome},
 };
+use std::time::Duration;
+
+use tidemark_core::IncomingChange;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// GitLab sends the webhook's secret token in this header.
 const TOKEN_HEADER: &str = "x-gitlab-token";
+/// GitHub signs each body with the webhook's secret in this header.
+const SIGNATURE_HEADER: &str = "x-hub-signature-256";
+const EVENT_HEADER: &str = "x-github-event";
+const DELIVERY_HEADER: &str = "x-github-delivery";
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+/// GitHub sends webhook bodies of up to 25 MB.
+const MAX_GITHUB_BODY_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .merge(gitlab_routes(state).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
+        .merge(
+            Router::new()
+                .route("/v1/webhooks/github", post(github))
+                .route_layer(middleware::from_fn_with_state(state.clone(), guard_github)),
+        )
+}
+
+/// Bytes of GitHub deliveries held at once, unchecked ones included. The
+/// signature covers the whole body, so each is held until it has all
+/// arrived; this bounds that memory by what senders really sent.
+const GITHUB_BUDGET_BYTES: u32 = 64 * 1024 * 1024;
+/// GitHub gives up on a delivery after 10 seconds, so a slower one isn't
+/// GitHub's.
+const GITHUB_DELIVERY_TIME: Duration = Duration::from_secs(10);
+
+/// Checks what it can before the body is read: GitHub webhooks are on and
+/// the signature header is well formed. Anyone can forge a well-formed
+/// header; the handler checks the signature itself.
+async fn guard_github(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if state.github_secret.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub webhooks are off; start the server with --github-webhook-secret",
+        ));
+    }
+    let well_formed = request
+        .headers()
+        .get(SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("sha256="))
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if well_formed {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong X-Hub-Signature-256",
+        ))
+    }
+}
+
+/// Reads a GitHub body, taking its bytes from the shared budget as they
+/// arrive, so a slow sender holds only what it has sent. The permit returns
+/// the bytes when dropped.
+async fn read_github_body(mut body: Body) -> Result<(Vec<u8>, SemaphorePermit<'static>), ApiError> {
+    use axum::body::HttpBody;
+    static BUDGET: Semaphore = Semaphore::const_new(GITHUB_BUDGET_BYTES as usize);
+    let busy = || {
+        tracing::warn!("GitHub deliveries are over their memory budget; refused one");
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many deliveries at once; redeliver this one from GitHub",
+        )
+    };
+    let mut held = BUDGET.try_acquire_many(0).map_err(|_| busy())?;
+    let mut bytes = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let frame = frame.map_err(|err| ApiError::bad_request(err.to_string()))?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if bytes.len() + chunk.len() > MAX_GITHUB_BODY_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "longer than GitHub's 25 MB",
+            ));
+        }
+        let size = u32::try_from(chunk.len()).map_err(|_| busy())?;
+        held.merge(BUDGET.try_acquire_many(size).map_err(|_| busy())?);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, held))
+}
+
+fn gitlab_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/webhooks/gitlab", post(gitlab))
         // Checks the secret before the handler reads the body. A route layer,
@@ -32,7 +128,6 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             state.clone(),
             require_gitlab_secret,
         ))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 async fn require_gitlab_secret(
@@ -68,7 +163,54 @@ async fn gitlab(
     let Json(hook) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let now = OffsetDateTime::now_utc();
-    let mut changes = Gitlab.collect(hook, now);
+    store(&state, Gitlab.collect(hook, now), now).await
+}
+
+/// GitHub's webhooks. The signature is checked before the body is parsed, and
+/// events Tidemark doesn't use are accepted and ignored, so GitHub doesn't
+/// mark the hook as failing.
+async fn github(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
+    let (body, _held) = tokio::time::timeout(GITHUB_DELIVERY_TIME, read_github_body(body))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "the delivery took too long"))??;
+    let Some(secret) = &state.github_secret else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub webhooks are off; start the server with --github-webhook-secret",
+        ));
+    };
+    let header = |name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    };
+    if !signed(
+        secret.as_bytes(),
+        &body,
+        header(SIGNATURE_HEADER),
+        "sha256=",
+    ) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong X-Hub-Signature-256",
+        ));
+    }
+    let hook = github::Hook::parse(header(EVENT_HEADER), header(DELIVERY_HEADER), &body)
+        .map_err(ApiError::bad_request)?;
+    let now = OffsetDateTime::now_utc();
+    store(&state, Github.collect(hook, now), now).await
+}
+
+async fn store(
+    state: &AppState,
+    mut changes: Vec<IncomingChange>,
+    now: OffsetDateTime,
+) -> Result<(StatusCode, Json<IngestOutcome>), ApiError> {
     if changes.is_empty() {
         return Ok((StatusCode::ACCEPTED, Json(IngestOutcome::default())));
     }
@@ -97,6 +239,7 @@ mod tests {
     use crate::{
         api::testing::send,
         app::{AppState, intake_router},
+        github::tests::push_hook,
         gitlab::tests::{SHA, merge_hook, pipeline_hook},
         store::tests::{incoming, memory_store, stored_by_ref},
     };
@@ -261,5 +404,134 @@ mod tests {
         assert_eq!(merge.change_set_id, pipeline.change_set_id);
         assert_eq!(merge.change_set_id, rollout.change_set_id);
         assert_eq!(merge.actor, "ama");
+    }
+
+    fn github(event: &str, body: &Value, secret: Option<&str>) -> Request<Body> {
+        use hmac::{Hmac, KeyInit, Mac};
+        let body = body.to_string();
+        let mut request = Request::post("/v1/webhooks/github")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-GitHub-Event", event)
+            .header("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958");
+        if let Some(secret) = secret {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(body.as_bytes());
+            let hex = crate::api::pagerduty::hex(&mac.finalize().into_bytes());
+            request = request.header("X-Hub-Signature-256", format!("sha256={hex}"));
+        }
+        request.body(Body::from(body)).unwrap()
+    }
+
+    async fn github_state() -> AppState {
+        let mut state = AppState::new(memory_store().await, None);
+        state.github_secret = Some("gh-secret".into());
+        state
+    }
+
+    #[tokio::test]
+    async fn github_hooks_need_the_right_signature() {
+        let state = github_state().await;
+        for secret in [None, Some("nope")] {
+            let (status, body) = deliver(&state, github("push", &push_hook(), secret)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
+            assert_eq!(body["error"], "missing or wrong X-Hub-Signature-256");
+        }
+        let (status, body) = deliver(&state, github("push", &push_hook(), Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body, json!({"accepted": 1, "duplicates": 0}));
+
+        let off = AppState::new(memory_store().await, None);
+        let (status, _) = deliver(&off, github("push", &push_hook(), Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn github_pings_and_other_events_are_accepted_without_storing() {
+        let state = github_state().await;
+        let ping = json!({"zen": "Keep it logically awesome.", "hook_id": 1});
+        let (status, body) = deliver(&state, github("ping", &ping, Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body, json!({"accepted": 0, "duplicates": 0}));
+        let (status, _) = deliver(&state, github("push", &json!({}), Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn github_push_and_rollout_are_one_change() {
+        let state = github_state().await;
+        deliver(&state, github("push", &push_hook(), Some("gh-secret"))).await;
+        let rollout = incoming(
+            Source::Kubernetes,
+            "k8s:prod/Deployment/shop/payments/9",
+            Some(SHA),
+        );
+        state
+            .store
+            .ingest(vec![rollout], time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let push = stored_by_ref(
+            &state.store,
+            &format!("github:github.com/1296269/push/{SHA}/72d3162e-cc78-11e3-81ab-4c9367dc0958"),
+        )
+        .await;
+        let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;
+        assert_eq!(push.change_set_id, rollout.change_set_id);
+        assert_eq!(push.actor, "ama");
+    }
+
+    #[tokio::test]
+    async fn github_push_to_any_branch_name_is_stored() {
+        let state = github_state().await;
+        let mut push = push_hook();
+        push["ref"] = json!("refs/heads/token=hunter2hunter2");
+        let (status, body) = deliver(&state, github("push", &push, Some("gh-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["accepted"], 1);
+    }
+
+    #[tokio::test]
+    async fn github_unsigned_body_is_never_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let request = |signature: &str| {
+            let flag = Arc::clone(&polled);
+            let unread = futures_util::stream::poll_fn(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(None::<Result<axum::body::Bytes, std::io::Error>>)
+            });
+            Request::post("/v1/webhooks/github")
+                .header("X-GitHub-Event", "push")
+                .header("X-Hub-Signature-256", signature)
+                .body(Body::from_stream(unread))
+                .unwrap()
+        };
+        let (status, _) = deliver(&github_state().await, request("sha256=nope")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let off = AppState::new(memory_store().await, None);
+        let (status, _) = deliver(&off, request(&format!("sha256={}", "0".repeat(64)))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "body was read before the checks"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_bodies_over_githubs_limit_are_refused() {
+        let chunk = axum::body::Bytes::from(vec![b' '; 1024 * 1024]);
+        let chunks =
+            futures_util::stream::iter(std::iter::repeat_n(chunk, 26).map(Ok::<_, std::io::Error>));
+        let request = Request::post("/v1/webhooks/github")
+            .header("X-GitHub-Event", "push")
+            .header("X-Hub-Signature-256", format!("sha256={}", "0".repeat(64)))
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        let (status, _) = deliver(&github_state().await, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

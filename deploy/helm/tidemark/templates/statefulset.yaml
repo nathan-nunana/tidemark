@@ -1,4 +1,5 @@
 {{- $oidc := .Values.oidc -}}
+{{- $postgres := (.Values.postgres).existingSecret -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -6,7 +7,8 @@ metadata:
   labels:
     {{- include "tidemark.labels" . | nindent 4 }}
 spec:
-  # SQLite has one writer, so there is one replica.
+  # One replica: SQLite has one writer, and on Postgres too only one server
+  # may post notifications and run retention.
   replicas: 1
   serviceName: {{ include "tidemark.name" . }}
   selector:
@@ -36,7 +38,9 @@ spec:
           args:
             - --listen={{ if $oidc.enabled }}0.0.0.0{{ else }}127.0.0.1{{ end }}:{{ .Values.service.port }}
             - --intake-listen=0.0.0.0:{{ .Values.service.intakePort }}
+            {{- if not $postgres }}
             - --database-url=sqlite:///data/tidemark.db?mode=rwc
+            {{- end }}
             - --retention-days={{ .Values.retentionDays }}
             {{- with .Values.sourceRetention }}
             - --source-retention={{ . }}
@@ -62,6 +66,13 @@ spec:
             - --ranking-file=/etc/tidemark-ranking/ranking.yaml
             {{- end }}
           env:
+            {{- with $postgres }}
+            - name: TIDEMARK_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.postgres).key | default "url" }}
+            {{- end }}
             - name: TIDEMARK_INGEST_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -81,6 +92,13 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.gitlab.key }}
             {{- end }}
+            {{- with (.Values.github).existingSecret }}
+            - name: TIDEMARK_GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.github).key | default "webhook-secret" }}
+            {{- end }}
             {{- with .Values.alerts.existingSecret }}
             - name: TIDEMARK_ALERT_TOKEN
               valueFrom:
@@ -94,6 +112,24 @@ spec:
                 secretKeyRef:
                   name: {{ . }}
                   key: {{ ($.Values.terraform).key | default "token" }}
+            {{- end }}
+            {{- with (.Values.slack).existingSecret }}
+            - name: TIDEMARK_SLACK_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ ($.Values.slack).key | default "webhook-url" }}
+            {{- end }}
+            {{- with ((.Values.pagerduty).notes).existingSecret }}
+            - name: TIDEMARK_PAGERDUTY_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ (($.Values.pagerduty).notes).key | default "api-token" }}
+            - name: TIDEMARK_PAGERDUTY_FROM
+              value: {{ required "pagerduty.notes.from is required with pagerduty.notes.existingSecret" (($.Values.pagerduty).notes).from | quote }}
+            - name: TIDEMARK_PAGERDUTY_API_URL
+              value: {{ (($.Values.pagerduty).notes).apiUrl | default "https://api.pagerduty.com" | quote }}
             {{- end }}
             {{- with (.Values.pagerduty).existingSecret }}
             - name: TIDEMARK_PAGERDUTY_WEBHOOK_SECRET
@@ -125,8 +161,10 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
+            {{- if not $postgres }}
             - name: data
               mountPath: /data
+            {{- end }}
             {{- if $oidc.enabled }}
             - name: teams
               mountPath: /etc/tidemark
@@ -176,6 +214,7 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+  {{- if not $postgres }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -187,3 +226,4 @@ spec:
         resources:
           requests:
             storage: {{ .Values.persistence.size }}
+  {{- end }}

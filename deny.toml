@@ -23,6 +23,8 @@ allow = [
 exceptions = [
   # Mozilla's root certificates as data, through rustls-platform-verifier.
   { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+  # The same certificates, through sqlx's rustls connection to Postgres.
+  { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
   # A build-time dependency of kube-client's JSONPath parser.
   { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "ar_archive_writer" },
 ]

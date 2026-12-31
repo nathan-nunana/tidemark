@@ -107,22 +107,26 @@ impl Revisions {
     }
 }
 
-/// One sync of one app, as long as it is the app's latest.
+/// One sync of one app, or one Flux reconcile, as long as it is the latest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Run {
-    /// The `argocd-sync:` revision its changes share.
-    revision: String,
-    started: OffsetDateTime,
-    finished: Option<OffsetDateTime>,
+pub(crate) struct Run {
+    /// The `argocd-sync:`, `flux-apply:` or `helm-release:` revision its
+    /// changes share.
+    pub(crate) revision: String,
+    pub(crate) started: OffsetDateTime,
+    pub(crate) finished: Option<OffsetDateTime>,
 }
 
-/// Each app's latest sync, by the names tracking gives it, shared between
-/// the Application watcher and the workload watchers.
+/// Each app's latest sync, by the names tracking gives it, each Flux
+/// Kustomization's latest reconcile, as `flux:<namespace>/<name>`, and each
+/// Helm release's latest deploy, as `helm:<namespace>/<name>`. Shared between
+/// the Application, Kustomization and release watchers and the workload
+/// watchers.
 #[derive(Debug, Clone, Default)]
 pub struct Syncs(Arc<Mutex<HashMap<String, Run>>>);
 
 impl Syncs {
-    fn record(&self, names: [String; 2], run: Option<&Run>) {
+    pub(crate) fn record(&self, names: impl IntoIterator<Item = String>, run: Option<&Run>) {
         let mut runs = self.0.lock().expect("no panics while held");
         for name in names {
             match &run {
@@ -132,12 +136,15 @@ impl Syncs {
         }
     }
 
-    /// The sync revision for an object Argo CD tracks, when the object was
-    /// written while that app's latest sync ran.
+    /// The sync revision for an object Argo CD, Flux or Helm tracks, when the
+    /// object was written while that app's latest sync, reconcile or deploy
+    /// ran.
     pub fn revision_for(&self, meta: &ObjectMeta, written: OffsetDateTime) -> Option<String> {
-        let app = tracked_by(meta)?;
         let runs = self.0.lock().expect("no panics while held");
-        let run = runs.get(app)?;
+        let run = tracked_by(meta)
+            .and_then(|app| runs.get(app))
+            .or_else(|| runs.get(&crate::flux::applied_by(meta)?))
+            .or_else(|| runs.get(&crate::helm::released_by(meta)?))?;
         (run.started <= written && run.finished.is_none_or(|end| written <= end))
             .then(|| run.revision.clone())
     }

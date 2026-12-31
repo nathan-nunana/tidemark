@@ -91,7 +91,7 @@ async fn receive(
         .get(SIGNATURE_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if !signed(secret.as_bytes(), &body, signatures) {
+    if !signed(secret.as_bytes(), &body, signatures, "v1=") {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "missing or wrong X-PagerDuty-Signature",
@@ -106,9 +106,10 @@ async fn receive(
     Ok((StatusCode::ACCEPTED, Json(Recorded { stored })))
 }
 
-/// Whether one of the `v1=<hex>` signatures, comma-separated while a secret
-/// rotates, is the body's HMAC-SHA256 under the secret.
-fn signed(secret: &[u8], body: &[u8], signatures: &str) -> bool {
+/// Whether one of the `<prefix><hex>` signatures, comma-separated while a
+/// secret rotates, is the body's HMAC-SHA256 under the secret. PagerDuty's
+/// prefix is `v1=` and GitHub's `sha256=`.
+pub(super) fn signed(secret: &[u8], body: &[u8], signatures: &str, prefix: &str) -> bool {
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
         return false;
     };
@@ -116,7 +117,7 @@ fn signed(secret: &[u8], body: &[u8], signatures: &str) -> bool {
     let expected = hex(&mac.finalize().into_bytes());
     signatures
         .split(',')
-        .filter_map(|signature| signature.trim().strip_prefix("v1="))
+        .filter_map(|signature| signature.trim().strip_prefix(prefix))
         .any(|hex| {
             bool::from(
                 hex.to_ascii_lowercase()
@@ -126,7 +127,7 @@ fn signed(secret: &[u8], body: &[u8], signatures: &str) -> bool {
         })
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {

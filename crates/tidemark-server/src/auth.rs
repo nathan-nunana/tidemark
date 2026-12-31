@@ -35,7 +35,7 @@ use time::{Duration, OffsetDateTime};
 use crate::{
     api::ApiError,
     app::AppState,
-    store::{Login, Read, Session},
+    store::{AgentRead, Login, Read, Session},
     teams::{Access, Scope, Teams},
 };
 
@@ -97,6 +97,8 @@ pub enum Reader {
     User {
         name: String,
         access: Access,
+        /// Signed in with an agent token from the teams file, not a session.
+        agent: bool,
     },
 }
 
@@ -434,6 +436,17 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     let Some(oidc) = state.oidc.as_deref() else {
         return Ok(Some(Reader::Local));
     };
+    // An agent sends its token as a bearer token, and has no session.
+    if let Some(token) = bearer(headers) {
+        return Ok(oidc
+            .teams
+            .agent(&token_hash(token))
+            .map(|(name, access)| Reader::User {
+                name,
+                access,
+                agent: true,
+            }));
+    }
     let Some(token) = cookie(headers, oidc.session_cookie()) else {
         return Ok(None);
     };
@@ -444,6 +457,7 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     Ok(session.map(|session| Reader::User {
         access: oidc.teams.access(&session.groups),
         name: session.name,
+        agent: false,
     }))
 }
 
@@ -464,29 +478,79 @@ pub async fn require_reader(
             "sign in at /auth/login to read changes",
         ));
     };
-    let Reader::User { name, .. } = &reader else {
+    let Reader::User { name, agent, .. } = &reader else {
         unreachable!("OIDC readers are users");
     };
     let read_by = name.clone();
+    let tags = agent.then(|| ToolTags::of(request.headers()));
     let path = request
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     request.extensions_mut().insert(reader);
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     let read = Read {
         at: OffsetDateTime::now_utc(),
         reader: read_by,
         path,
         status: response.status().as_u16(),
     };
-    if let Err(err) = state.store.record_read(&read).await {
+    // What an agent got back is kept with the read, for the Ask an agent
+    // screen. Answers are already scoped and redacted.
+    let agent_read = match tags {
+        Some(tags) => {
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX)
+                .await
+                .map_err(|err| anyhow::anyhow!("could not read an answer: {err}"))?;
+            let answer = (bytes.len() <= ANSWER_LIMIT)
+                .then(|| String::from_utf8(bytes.to_vec()).ok())
+                .flatten();
+            let agent_read = AgentRead {
+                tool: tags.tool,
+                call: tags.call,
+                answer,
+                answer_bytes: bytes.len(),
+            };
+            response = Response::from_parts(parts, axum::body::Body::from(bytes));
+            Some(agent_read)
+        }
+        None => None,
+    };
+    if let Err(err) = state.store.record_read(&read, agent_read.as_ref()).await {
         tracing::error!(
             error = format!("{err:#}"),
             "could not record a read in the audit log"
         );
     }
     Ok(response)
+}
+
+/// Answers larger than this are counted but not kept.
+pub const ANSWER_LIMIT: usize = 128 * 1024;
+
+/// What `tm mcp` says about a read: the MCP tool it serves, and the tool
+/// call that groups the reads one tool makes. Values that aren't plain
+/// names are ignored.
+struct ToolTags {
+    tool: Option<String>,
+    call: Option<String>,
+}
+
+impl ToolTags {
+    fn of(headers: &HeaderMap) -> Self {
+        let tag = |name: &str, allowed: fn(char) -> bool| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| (1..=64).contains(&value.len()) && value.chars().all(allowed))
+                .map(str::to_owned)
+        };
+        Self {
+            tool: tag("tidemark-tool", |c| c.is_ascii_lowercase() || c == '_'),
+            call: tag("tidemark-call", |c| c.is_ascii_alphanumeric() || c == '-'),
+        }
+    }
 }
 
 /// What `GET /v1/me` says about the reader.
@@ -508,7 +572,7 @@ impl From<&Reader> for Me {
                 admin: true,
                 teams: Vec::new(),
             },
-            Reader::User { name, access } => Self {
+            Reader::User { name, access, .. } => Self {
                 signed_in: true,
                 name: Some(name.clone()),
                 admin: access.admin,
@@ -532,6 +596,17 @@ fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
             let (key, value) = pair.trim().split_once('=')?;
             (key == name && !value.is_empty()).then_some(value)
         })
+}
+
+/// The token in `Authorization: Bearer <token>`, if there is one.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
 }
 
 /// Sessions are stored by this hash, so the database never holds a token

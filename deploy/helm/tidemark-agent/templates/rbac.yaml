@@ -1,7 +1,7 @@
 # What the agent may read: get, list and watch on the seven types it watches,
-# on Argo CD's Applications for syncs, and on Events for why workloads fail,
-# and nothing else. It has no access to
-# Secrets and no write access.
+# on Argo CD's Applications and Flux's Kustomizations for syncs, and on Events
+# for why workloads fail, and nothing else. It has no write access, and no
+# access to Secrets except in the namespaces helm.namespaces lists.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -33,6 +33,9 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["applications"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["get", "list", "watch"]
@@ -51,3 +54,34 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "tidemark-agent.name" . }}
     namespace: {{ .Release.Namespace }}
+{{- range .Values.helm.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "tidemark-agent.name" $ }}-helm
+  namespace: {{ . }}
+  labels:
+    {{- include "tidemark-agent.labels" $ | nindent 4 }}
+rules:
+  # Helm's release Secrets. RBAC can't narrow this to one Secret type.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "tidemark-agent.name" $ }}-helm
+  namespace: {{ . }}
+  labels:
+    {{- include "tidemark-agent.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "tidemark-agent.name" $ }}-helm
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "tidemark-agent.name" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

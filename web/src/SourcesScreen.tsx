@@ -90,7 +90,7 @@ function SourceTable({ rows }: { rows: SourceRow[] }) {
 function Status({ row }: { row: SourceRow }) {
   if (row.source !== 'kubernetes') return null;
   if (row.last_heard === undefined) {
-    return <div className="text-t3">No heartbeat from an agent</div>;
+    return <div className="text-affected">No agent heartbeat, so changes may be missing</div>;
   }
   const extra = describeExtraPermissions(row);
   return (

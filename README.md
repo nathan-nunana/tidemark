@@ -2,7 +2,7 @@
 
 # Tidemark
 
-Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab and Terraform changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
+Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD, Flux and Helm changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
 
 Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and [docs/install.md](docs/install.md) installs it on EKS.
 
@@ -14,13 +14,14 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 | --- | --- |
 | `crates/tidemark-core` | The `ChangeEvent` model that every source is normalised into, and credential redaction |
 | `crates/tidemark-agent` | The per-cluster agent, `tidemark-agent`: watches Kubernetes and pushes changes to the server |
-| `crates/tidemark-server` | The server binary, `tidemark`: SQLite change store and the v1 API |
+| `crates/tidemark-server` | The server binary, `tidemark`: SQLite or Postgres change store and the v1 API |
+| `crates/tidemark-cli` | The `tm` binary: `tm changes` and `tm causes` from a terminal, and `tm mcp`, an MCP server that lets AI agents read changes and ranked causes |
 | `web` | React web UI, embedded in the server binary by release builds |
 | `deploy/helm` | Helm charts for the server (`tidemark`) and the agent (`tidemark-agent`) |
 | `scripts` | The kind integration test and the Helm install test |
 | `docs` | Design doc and logo |
 
-The `tm` CLI and the other collectors will get their own crates when work on them starts.
+The other collectors will get their own crates when work on them starts.
 
 ## Development
 
@@ -32,6 +33,7 @@ just web      # UI with hot reload on localhost:5173, proxying API calls to the 
 just check    # everything CI runs
 just build    # release binary at target/release/tidemark, with the UI embedded
 just kind-test  # the agent against a throwaway kind cluster; needs kind and docker
+just test-postgres  # the server's tests against Postgres 17 in docker
 just ranking-cases  # rank the past incidents in the test suite; see docs/ranking-cases.md
 ```
 
@@ -43,16 +45,30 @@ cargo run -p tidemark-server -- --demo
 
 Then open http://127.0.0.1:7800. The demo uses an in-memory database, so it never touches `tidemark.db`. Debug builds serve the UI from `web/dist`, so run `pnpm build` in `web` first.
 
+## The tm CLI
+
+`tm` reads a running server. Without a token it reaches a server without sign-in at `http://127.0.0.1:7800`. With sign-in on, set `TIDEMARK_TOKEN` to an agent token from the teams file and `TIDEMARK_URL` to the server it is for; `tm` refuses a token without a URL.
+
+```bash
+cargo run -p tidemark-cli -- changes --ns payments --since 2h
+cargo run -p tidemark-cli -- causes CheckoutErrors
+```
+
 ## Server settings
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
 | `--listen` | `TIDEMARK_LISTEN` | `127.0.0.1:7800`. Loopback addresses only, unless sign-in is set up |
-| `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc` |
+| `--database-url` | `TIDEMARK_DATABASE_URL` | `sqlite://tidemark.db?mode=rwc`. Or `postgres://user:password@host/db` for Postgres |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | None. Without it, `POST /v1/events` answers 503 |
-| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents and GitLab send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
+| `--intake-listen` | `TIDEMARK_INTAKE_LISTEN` | None. Address for what agents, GitLab and GitHub send: `/v1/events`, `/v1/actors`, `/v1/heartbeat`, `/v1/health-reports`, `/v1/webhooks/gitlab`, `/v1/webhooks/github`, `POST /v1/alerts`, `/v1/alerts/pagerduty`, `/v1/terraform/applies`, and `/healthz` for probes. Nothing there reads changes, so it may face the network while `--listen` stays on loopback |
 | `--gitlab-webhook-secret` | `TIDEMARK_GITLAB_WEBHOOK_SECRET` | None. The secret token GitLab sends with each webhook. Needs `--intake-listen`; without it, GitLab webhooks answer 503 |
+| `--github-webhook-secret` | `TIDEMARK_GITHUB_WEBHOOK_SECRET` | None. The secret GitHub signs each webhook with. Needs `--intake-listen`; without it, GitHub webhooks answer 503 |
 | `--alert-token` | `TIDEMARK_ALERT_TOKEN` | None. The bearer token Alertmanager and Grafana send to `POST /v1/alerts`. Without it, alerts answer 503 |
+| `--slack-webhook-url` | `TIDEMARK_SLACK_WEBHOOK_URL` | None. A Slack incoming webhook. Each firing alert's top 3 causes are posted there within 15 seconds, and again 5 and 15 minutes after it started when they change. Every alert goes there, whatever the teams |
+| `--pagerduty-api-token` | `TIDEMARK_PAGERDUTY_API_TOKEN` | None. A PagerDuty REST API key. PagerDuty incidents get a note with their top 3 causes, posted again as for Slack. Needs `--pagerduty-from` |
+| `--pagerduty-from` | `TIDEMARK_PAGERDUTY_FROM` | The email of the PagerDuty user the notes are written as |
+| `--pagerduty-api-url` | `TIDEMARK_PAGERDUTY_API_URL` | `https://api.pagerduty.com`; `https://api.eu.pagerduty.com` for an EU account |
 | `--terraform-token` | `TIDEMARK_TERRAFORM_TOKEN` | None. The bearer token CI sends to `POST /v1/terraform/applies`. Without it, applies answer 503 |
 | `--pagerduty-webhook-secret` | `TIDEMARK_PAGERDUTY_WEBHOOK_SECRET` | None. The secret PagerDuty signs its webhooks with. Needs `--intake-listen`; without it, PagerDuty webhooks answer 503 |
 | `--retention-days` | `TIDEMARK_RETENTION_DAYS` | `90` |
@@ -65,7 +81,7 @@ Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are J
 
 ## Sources screen
 
-The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, and GitLab. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in amber. Signed-in users only see the rows their teams cover.
+The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, GitLab and GitHub. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in amber. Signed-in users only see the rows their teams cover.
 
 ## Sign-in and teams
 
@@ -77,7 +93,7 @@ Without sign-in, anyone who can reach the server reads every change, so it only 
 | `--oidc-client-id` | `TIDEMARK_OIDC_CLIENT_ID` | The client ID |
 | `--oidc-client-secret` | `TIDEMARK_OIDC_CLIENT_SECRET` | The client secret |
 | `--public-url` | `TIDEMARK_PUBLIC_URL` | Where users reach Tidemark, ending in `/`, such as `https://tidemark.example.com/`. HTTPS unless it's a loopback address |
-| `--teams-file` | `TIDEMARK_TEAMS_FILE` | Which groups read which clusters, namespaces, AWS accounts and GitLab paths. See `deploy/teams.example.yaml` |
+| `--teams-file` | `TIDEMARK_TEAMS_FILE` | Which groups read which clusters, namespaces, AWS accounts, GitLab paths and GitHub repositories. See `deploy/teams.example.yaml` |
 | `--oidc-scopes` | `TIDEMARK_OIDC_SCOPES` | `openid,email,profile`. Okta and Dex only send groups when you add `groups` |
 
 Then `--listen` may be any address, and every page and read needs a sign-in. Sessions last 12 hours. Each user sees the changes their teams cover, and someone in no team sees nothing. Groups come from the ID token's `groups` claim, or from userinfo when the token has none. The teams file is read at startup, so restart the server after changing it.
@@ -116,7 +132,7 @@ Without sign-in, the UI only answers inside the server's pod: `kubectl -n tidema
 | `--audit-tls-cert` | `TIDEMARK_AUDIT_TLS_CERT` | PEM certificate chain the audit intake serves; the webhook kubeconfig's `certificate-authority` must trust it |
 | `--audit-tls-key` | `TIDEMARK_AUDIT_TLS_KEY` | PEM private key for `--audit-tls-cert` |
 
-The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, on Argo CD's Applications and on Events, with no access to Secrets or Pods and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or on Applications, or read on Secrets, it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value.
+The agent's Helm chart creates its ServiceAccount and ClusterRole: get, list and watch on those seven types, on Argo CD's Applications and on Events, with no access to Secrets or Pods and no write access. At startup the agent asks the API server whether it can do more, across all namespaces, and logs a warning that lists any write on those types or on Applications, or read on Secrets, it has. ConfigMap values are replaced by keyed hashes as soon as they are read, so a diff says which key changed but never shows a value. Helm values diffs are off by default: `helm.namespaces` grants read on Secrets in those namespaces only, the agent decodes only Helm's release Secrets there, and their values get the same treatment.
 
 The watch API doesn't say who made a change, so the actor is `unknown` unless the agent reads the cluster's audit log. EKS writes its control-plane audit log only to CloudWatch Logs, so on EKS that means `--audit-log-group`. A self-managed cluster can post audit events to `--audit-listen`; `scripts/kind-test.sh` shows the policy, a certificate and the webhook config. The intake serves HTTPS only, because the API server reads the webhook config as a kubeconfig and client-go sends a kubeconfig's token only over TLS: with an `http://` server, every batch arrives without its token and is refused. An actor attaches to a change only when the audit event names the same object at the same `resourceVersion`. A `kubectl scale` also has to match the replica count it asked for, because Kubernetes records no write time for a scale. Audit policies usually log ConfigMaps at Metadata level, without one, so their actors stay `unknown`. Secret writes come from the audit log too, as changes that name the Secret and who wrote it, never its value.
 
@@ -139,6 +155,7 @@ The agent also reports each workload's health from its ready, desired and update
 | `POST /v1/terraform/applies` | The plan CI just applied, as `terraform show -json` prints it, with `Authorization: Bearer <Terraform token>`. Optional query values: `workspace`, `aws_account` (12 digits), `commit`, `pipeline_url` and `user`. Keeps each resource's address and action, never attribute values, and stores one infra change, `Apply to <workspace>: N to add, M to change, K to destroy`, joined to the commit and GitLab pipeline. An apply that changed nothing stores nothing. A repeat of the same plan is a duplicate. Answers `202 {"accepted", "duplicates"}` |
 | `POST /v1/alerts/pagerduty` | PagerDuty's V3 webhook, signed in `X-PagerDuty-Signature`. Intake listener only. An incident that triggers, resolves or reopens is stored as an alert; other events answer `202 {"stored": 0}` |
 | `GET /v1/alerts` | Alerts firing between `since` and `until` (as for changes): `{"alerts": [{"id", "source", "name", "summary", "severity", "cluster", "namespace", "service", "aws_account", "url", "started_at", "ended_at"}]}`, oldest first. Labels an alert lacks are left out, and so is `ended_at` while it fires. Scoped to the reader's teams |
+| `GET /v1/workloads/changes` | For `cluster`, `namespace`, `kind` (Deployment, StatefulSet or DaemonSet) and `name`: the change sets before the workload last went affected or failing within `since` (default `24h`), ranked as an alert's causes are: `{"health": {"status", "text", "since"}, "unhealthy_since", "since", "until", "causes": [...]}`. `health` is null and `unhealthy_since` left out when its agent hasn't reported it unhealthy; the causes are then ranked up to now. 404 for a namespace the reader can't see |
 | `GET /v1/alerts/{id}/causes` | The change sets before the alert, best first, at most 10: `{"alert", "since", "until", "causes": [{"change_set_id", "score", "late", "reasons": [{"rule", "points", "text"}], "changes"}]}`. Only changes the reader may see are ranked. `late` marks a change set that arrived after the alert started. 404 for an alert the reader can't see |
 | `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}` |

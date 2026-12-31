@@ -1,5 +1,6 @@
-//! `GET /v1/me`, who the reader is, and `GET /v1/audit`, the read audit
-//! log, which only admins may see.
+//! `GET /v1/me`, who the reader is, `GET /v1/audit`, the read audit log,
+//! and `GET /v1/agent-calls`, what agents asked through `tm mcp`. Only
+//! admins may see the last two.
 
 use axum::{
     Extension, Json, Router,
@@ -15,16 +16,19 @@ use super::{ApiError, changes::window};
 use crate::{
     app::AppState,
     auth::{self, Reader},
-    store::Read,
+    store::{AgentRead, Read},
 };
 
 const DEFAULT_LIMIT: u32 = 200;
 const MAX_LIMIT: u32 = 1000;
+const DEFAULT_CALLS: u32 = 50;
+const MAX_CALLS: u32 = 200;
 
 pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/me", get(auth::me))
         .route("/v1/audit", get(audit))
+        .route("/v1/agent-calls", get(agent_calls))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_reader,
@@ -70,6 +74,132 @@ async fn audit(
     Ok(Json(ReadList { reads }))
 }
 
+#[derive(Debug, Serialize)]
+struct CallList {
+    calls: Vec<Call>,
+    /// More reads were in the window than were looked through, so older
+    /// calls are missing.
+    truncated: bool,
+}
+
+/// One MCP tool call: the reads it made, oldest first, and what each got.
+#[derive(Debug, Serialize)]
+struct Call {
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    reads: Vec<AgentReadView>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentReadView {
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    path: String,
+    status: u16,
+    /// The JSON answer, or null when it was too large to keep.
+    answer: Option<serde_json::Value>,
+    answer_bytes: usize,
+}
+
+/// Reads to look through for `limit` calls. A tool call makes at most a
+/// few reads, so this rarely cuts a call short.
+const READS_PER_CALL: u32 = 4;
+/// One call id groups at most this many reads, made within `CALL_SPAN` of
+/// its newest, so an agent can't fold its other reads into one entry.
+const MAX_CALL_READS: usize = 10;
+const CALL_SPAN: time::Duration = time::Duration::minutes(1);
+
+async fn agent_calls(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+    params: Result<Query<AuditParams>, QueryRejection>,
+) -> Result<Json<CallList>, ApiError> {
+    if !reader.is_admin() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only admins can see what agents asked",
+        ));
+    }
+    let Query(params) = params.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let (since, until) = window(
+        params.since.as_deref(),
+        params.until.as_deref(),
+        OffsetDateTime::now_utc(),
+    )?;
+    let limit = params.limit.unwrap_or(DEFAULT_CALLS);
+    if !(1..=MAX_CALLS).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {MAX_CALLS}"
+        )));
+    }
+    let cap = limit * READS_PER_CALL;
+    let mut reads = state.store.agent_reads(since, until, cap + 1).await?;
+    let truncated = reads.len() > cap as usize;
+    reads.truncate(cap as usize);
+    let (calls, full) = group(reads, limit as usize);
+    Ok(Json(CallList {
+        calls,
+        truncated: truncated || full,
+    }))
+}
+
+/// Reads grouped by agent and tool call, newest call first, and whether
+/// older calls were left out to keep to `limit`. A read with no call is a
+/// call of its own.
+fn group(reads: Vec<(Read, AgentRead)>, limit: usize) -> (Vec<Call>, bool) {
+    struct Entry {
+        key: Option<(String, String)>,
+        newest: OffsetDateTime,
+        call: Call,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut full = false;
+    for (read, agent) in reads {
+        let key = agent.call.map(|call| (read.reader.clone(), call));
+        let view = AgentReadView {
+            at: read.at,
+            path: read.path,
+            status: read.status,
+            answer: agent
+                .answer
+                .and_then(|answer| serde_json::from_str(&answer).ok()),
+            answer_bytes: agent.answer_bytes,
+        };
+        // Reads arrive newest first, so each earlier one goes in front of
+        // the latest entry with its call id, while that entry has room.
+        let open = entries.iter_mut().rev().find(|entry| {
+            key.is_some()
+                && entry.key == key
+                && entry.call.reads.len() < MAX_CALL_READS
+                && entry.newest - view.at <= CALL_SPAN
+        });
+        if let Some(entry) = open {
+            entry.call.at = view.at;
+            entry.call.reads.insert(0, view);
+            continue;
+        }
+        if entries.len() == limit {
+            full = true;
+            continue;
+        }
+        let name = read.reader;
+        entries.push(Entry {
+            key,
+            newest: view.at,
+            call: Call {
+                at: view.at,
+                agent: name.strip_prefix("agent:").unwrap_or(&name).to_owned(),
+                tool: agent.tool,
+                reads: vec![view],
+            },
+        });
+    }
+    (entries.into_iter().map(|entry| entry.call).collect(), full)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -99,6 +229,11 @@ teams:
       prod: [payments]
     aws_accounts: ["111122223333"]
     gitlab: [payments]
+agents:
+  - name: holmes
+    # The SHA-256 of "agent-token".
+    token_sha256: eb47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99
+    teams: [payments]
 "#;
 
     fn change(source: Source, raw_ref: &str, target: &Value) -> IncomingChange {
@@ -243,6 +378,152 @@ teams:
             let listed = summaries(&scoped).contains(&event.summary.as_str());
             assert_eq!(scope.allows(&event), listed, "{}", event.summary);
         }
+    }
+
+    fn as_agent(path: &str, token: &str) -> Request<Body> {
+        Request::get(path)
+            .header(header::HOST, "tm.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_agent_token_reads_its_teams_scope_and_is_audited() {
+        let state = signed_in_state().await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let (_, as_ana) = send(state.clone(), get(ALL, Some(&cookie))).await;
+        let (status, as_holmes) = send(state.clone(), as_agent(ALL, "agent-token")).await;
+        assert_eq!(status, StatusCode::OK, "{as_holmes}");
+        assert_eq!(summaries(&as_holmes), summaries(&as_ana));
+
+        let (status, _) = send(state.clone(), as_agent(ALL, "wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(state.clone(), as_agent("/v1/audit", "agent-token")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent is never an admin");
+
+        let admin = session_cookie(&state, "root@example.com", &["platform"]).await;
+        let (_, body) = send(state, get("/v1/audit", Some(&admin))).await;
+        let readers: Vec<&str> = body["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|read| read["reader"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            readers.iter().filter(|&&r| r == "agent:holmes").count(),
+            2,
+            "{readers:?}"
+        );
+    }
+
+    fn tool_call(path: &str, tool: &str, call: &str) -> Request<Body> {
+        let mut request = as_agent(path, "agent-token");
+        let headers = request.headers_mut();
+        headers.insert("tidemark-tool", tool.parse().unwrap());
+        headers.insert("tidemark-call", call.parse().unwrap());
+        request
+    }
+
+    #[test]
+    fn one_call_id_cant_swallow_an_agents_other_reads() {
+        use time::macros::datetime;
+
+        use crate::store::{AgentRead, Read};
+        let read = |seconds: i64, call: &str| {
+            (
+                Read {
+                    at: datetime!(2026-12-30 12:00 UTC) - time::Duration::seconds(seconds),
+                    reader: "agent:holmes".into(),
+                    path: format!("/v1/changes?n={seconds}"),
+                    status: 200,
+                },
+                AgentRead {
+                    tool: Some("list_changes".into()),
+                    call: Some(call.into()),
+                    answer: None,
+                    answer_bytes: 0,
+                },
+            )
+        };
+        // Newest first: 12 reads under one id in 12 seconds, then the same
+        // id again 5 minutes earlier.
+        let mut reads: Vec<_> = (0..12).map(|s| read(s, "same")).collect();
+        reads.push(read(300, "same"));
+        let (calls, full) = super::group(reads.clone(), 10);
+        let sizes: Vec<usize> = calls.iter().map(|call| call.reads.len()).collect();
+        assert_eq!(sizes, [10, 2, 1]);
+        assert!(!full);
+
+        let (calls, full) = super::group(reads, 2);
+        assert_eq!(calls.len(), 2);
+        assert!(full, "older calls were left out");
+    }
+
+    #[tokio::test]
+    async fn admins_see_each_tool_call_an_agent_made_with_its_answers() {
+        let state = signed_in_state().await;
+        let (_, answer) = send(state.clone(), tool_call(ALL, "list_changes", "c1")).await;
+        send(
+            state.clone(),
+            tool_call("/v1/changes/01ARZ3NDEKTSV4RRFFQ69G5FAV", "get_change", "c2"),
+        )
+        .await;
+        send(
+            state.clone(),
+            tool_call("/v1/alerts", "changes_before_alert", "c2"),
+        )
+        .await;
+        // A person's reads and odd tags stay out of it.
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        send(state.clone(), get(ALL, Some(&cookie))).await;
+        send(state.clone(), tool_call("/v1/alerts", "Drop Table", "c3!")).await;
+
+        let (status, body) = send(state.clone(), get("/v1/agent-calls", Some(&cookie))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(state.clone(), as_agent("/v1/agent-calls", "agent-token")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        let admin = session_cookie(&state, "root@example.com", &["platform"]).await;
+        let (status, body) = send(state, get("/v1/agent-calls", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["truncated"], false);
+        let calls = body["calls"].as_array().unwrap();
+        let shape: Vec<(Value, Vec<&str>)> = calls
+            .iter()
+            .map(|call| {
+                let paths = call["reads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|read| read["path"].as_str().unwrap())
+                    .collect();
+                (call["tool"].clone(), paths)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (Value::Null, vec!["/v1/agent-calls"]),
+                (Value::Null, vec!["/v1/alerts"]),
+                (
+                    json!("changes_before_alert"),
+                    vec!["/v1/changes/01ARZ3NDEKTSV4RRFFQ69G5FAV", "/v1/alerts"]
+                ),
+                (json!("list_changes"), vec![ALL]),
+            ],
+            "newest call first, its reads oldest first, untagged reads alone, refusals too"
+        );
+        assert!(calls.iter().all(|call| call["agent"] == "holmes"));
+        assert_eq!(calls[0]["reads"][0]["status"], 403);
+        let read = &calls[3]["reads"][0];
+        assert_eq!(read["answer"], answer, "the answer the agent got");
+        assert_eq!(read["status"], 200);
+        assert_eq!(calls[2]["reads"][0]["status"], 404);
+        assert_eq!(
+            calls[2]["reads"][0]["answer"]["error"],
+            "no change with id 01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        );
     }
 
     #[tokio::test]

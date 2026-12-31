@@ -3,7 +3,9 @@ mod audit;
 mod audit_source;
 mod configmap;
 mod diff;
+mod flux;
 mod health;
+mod helm;
 mod object;
 mod permissions;
 mod push;
@@ -36,8 +38,9 @@ use crate::{
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 
 /// Tidemark agent: watches one Kubernetes cluster and pushes its changes to
-/// the Tidemark server. It only reads, and it never reads Secrets. With an
-/// audit log it also names who made each change.
+/// the Tidemark server. It only reads, and it reads no Secrets except Helm's
+/// release Secrets in the namespaces --helm-namespaces names. With an audit
+/// log it also names who made each change.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -90,6 +93,13 @@ struct Args {
     /// /aws/eks/prod/cluster. Needs logs:FilterLogEvents on the group.
     #[arg(long, env = "TIDEMARK_AUDIT_LOG_GROUP")]
     audit_log_group: Option<String>,
+
+    /// Namespaces whose Helm release Secrets to read for values diffs, comma
+    /// separated. Off when empty. Needs get, list and watch on Secrets there,
+    /// which lets the agent read every Secret in them; it decodes only
+    /// Helm's, and sends values only as the paths that changed.
+    #[arg(long, env = "TIDEMARK_HELM_NAMESPACES", value_delimiter = ',')]
+    helm_namespaces: Vec<String>,
 }
 
 // Written by hand so the token and the key never reach a log line.
@@ -105,6 +115,7 @@ impl fmt::Debug for Args {
             .field("audit_tls_cert", &self.audit_tls_cert)
             .field("audit_tls_key", &self.audit_tls_key)
             .field("audit_log_group", &self.audit_log_group)
+            .field("helm_namespaces", &self.helm_namespaces)
             .finish()
     }
 }
@@ -160,24 +171,16 @@ async fn main() -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
     let health = spawn_health(&mut tasks, &client, &server, &cluster);
     let syncs = spawn_argocd(&mut tasks, &client, &cluster, offline_since, &buffer).await;
-    let mut watch = |task: fn(Watch) -> _| {
-        tasks.spawn(task(Watch {
-            client: client.clone(),
-            cluster: cluster.clone(),
-            hasher: hasher.clone(),
-            offline_since,
-            syncs: syncs.clone(),
-            buffer: buffer.clone(),
-            health: health.clone(),
-        }));
+    let base = Watch {
+        client: client.clone(),
+        cluster: cluster.clone(),
+        hasher,
+        offline_since,
+        syncs,
+        buffer: buffer.clone(),
+        health,
     };
-    watch(watch_type::<Deployment>);
-    watch(watch_type::<StatefulSet>);
-    watch(watch_type::<DaemonSet>);
-    watch(watch_type::<Service>);
-    watch(watch_type::<ConfigMap>);
-    watch(watch_type::<HorizontalPodAutoscaler>);
-    watch(watch_type::<Node>);
+    spawn_watchers(&mut tasks, &base, &args.helm_namespaces);
     let actors = Buffer::<Attribution>::default();
     if let (Some((listener, tls)), Some(token)) = (intake, audit_token) {
         tasks.spawn(audit_source::serve_intake(
@@ -238,8 +241,9 @@ fn spawn_health(
     health
 }
 
-/// Watches Argo CD's Applications, when the cluster serves them. Returns the
-/// syncs the workload watchers join their changes to.
+/// Watches Argo CD's Applications and Flux's Kustomizations, when the cluster
+/// serves them. Returns the syncs and reconciles the workload watchers join
+/// their changes to.
 async fn spawn_argocd(
     tasks: &mut JoinSet<()>,
     client: &kube::Client,
@@ -259,7 +263,39 @@ async fn spawn_argocd(
     } else {
         tracing::info!("Argo CD's Applications aren't served here; not watching syncs");
     }
+    if flux::installed(client).await {
+        tasks.spawn(flux::run(
+            client.clone(),
+            cluster.clone(),
+            offline_since,
+            syncs.clone(),
+            buffer.clone(),
+        ));
+    } else {
+        tracing::info!("Flux's Kustomizations aren't served here; not watching reconciles");
+    }
     syncs
+}
+
+/// Watches the seven workload and config types, and Helm's release Secrets
+/// in each namespace named.
+fn spawn_watchers(tasks: &mut JoinSet<()>, base: &Watch, helm_namespaces: &[String]) {
+    let mut watch = |task: fn(Watch) -> _| {
+        tasks.spawn(task(base.clone()));
+    };
+    watch(watch_type::<Deployment>);
+    watch(watch_type::<StatefulSet>);
+    watch(watch_type::<DaemonSet>);
+    watch(watch_type::<Service>);
+    watch(watch_type::<ConfigMap>);
+    watch(watch_type::<HorizontalPodAutoscaler>);
+    watch(watch_type::<Node>);
+    for namespace in helm_namespaces.iter().map(|ns| ns.trim()) {
+        if !namespace.is_empty() {
+            tracing::info!(namespace, "reading Helm release Secrets for values diffs");
+            tasks.spawn(helm::run(namespace.to_owned(), base.clone()));
+        }
+    }
 }
 
 /// The audit log readers that are on, by the names heartbeats use.
@@ -339,6 +375,7 @@ async fn heartbeats(server: push::Server, beat: Beat) {
 }
 
 /// What each type's watcher shares.
+#[derive(Clone)]
 struct Watch {
     client: kube::Client,
     cluster: Arc<str>,

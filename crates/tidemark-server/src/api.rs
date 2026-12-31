@@ -12,6 +12,7 @@ mod services;
 mod sources;
 mod terraform;
 mod webhooks;
+mod workloads;
 
 use axum::{
     Json, Router,
@@ -36,6 +37,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(sources::routes(state))
         .merge(services::routes(state))
         .merge(alerts::routes(state))
+        .merge(workloads::routes(state))
         .merge(terraform::routes(state))
         .merge(demo::routes())
 }
@@ -74,6 +76,15 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
+        // A value the database refused is the sender's to drop, not a
+        // failure to retry.
+        let refused = err
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+            .find(|cause| crate::store::unstorable(cause));
+        if let Some(message) = refused.and_then(sqlx::Error::as_database_error) {
+            return Self::bad_request(format!("a value can't be stored: {}", message.message()));
+        }
         tracing::error!(error = format!("{err:#}"), "request failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -136,6 +136,71 @@ export function alertAt(replay: Replay, t: number): Alert | undefined {
 }
 
 /**
+ * The links on a path from one service down to another, following links
+ * the way a failure spreads. Empty when there is no such path.
+ */
+export function chainBetween(
+  links: readonly (readonly [string, string])[],
+  from: string,
+  to: string,
+): Set<string> {
+  const came = new Map<string, string>([[from, from]]);
+  const queue = [from];
+  while (queue.length > 0) {
+    const at = queue.shift() ?? from;
+    if (at === to) break;
+    for (const [a, b] of links) {
+      if (a === at && !came.has(b)) {
+        came.set(b, a);
+        queue.push(b);
+      }
+    }
+  }
+  const chain = new Set<string>();
+  if (from === to || !came.has(to)) return chain;
+  for (let at = to; at !== from;) {
+    const before = came.get(at) ?? from;
+    chain.add(`${before}>${at}`);
+    at = before;
+  }
+  return chain;
+}
+
+/**
+ * Every service upstream of `id`, each with the path from it down to `id`:
+ * `['orders-db-sg', 'orders-db', 'checkout']`. Nearest first.
+ */
+export function upstreamOf(
+  links: readonly (readonly [string, string])[],
+  id: string,
+): Map<string, string[]> {
+  const paths = new Map<string, string[]>([[id, [id]]]);
+  const queue = [id];
+  while (queue.length > 0) {
+    const at = queue.shift() ?? id;
+    const path = paths.get(at) ?? [at];
+    for (const [a, b] of links) {
+      if (b === at && !paths.has(a)) {
+        paths.set(a, [a, ...path]);
+        queue.push(a);
+      }
+    }
+  }
+  paths.delete(id);
+  return paths;
+}
+
+/** The alert that fired last at or before `t`, firing or resolved. */
+export function incidentAt(replay: Replay, t: number): Alert | undefined {
+  return replay.alerts
+    .filter((a) => ms(a.fired_at) <= t)
+    .reduce<Alert | undefined>(
+      (latest, a) => (latest && ms(latest.fired_at) > ms(a.fired_at) ? latest : a),
+      undefined,
+    );
+}
+
+/**
  * The map node a change belongs to: the node named after the change's target
  * first, then the node for its service. A change matching neither is not drawn
  * on the map.
