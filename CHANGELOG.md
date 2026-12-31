@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+Explaining alerts and reading by agents: ranked causes, service links, alert webhooks and notifications, Terraform, Argo CD, GitHub, Flux and Helm, `tm` and `tm mcp`, and Postgres, with the fixes from our own security review. There is no 0.2.0: this release covers the roadmap's v0.2 and v0.3, except the KubeNx panel, which lives in KubeNx, and the external security review, which is still to come. Before upgrading, read [Upgrading from 0.1.0](docs/install.md#upgrading-from-010): an agent whose `serverUrl` is `http://<service>.<namespace>:<port>` must change it to end in `.svc`, or it won't start.
+
 ### Added
 
 - A senders file: `--senders-file` (and `senders` in the server's chart) lists the SHA-256 of each cluster's agent token, each CI job's Terraform token and each GitLab webhook's secret. A Terraform token posts only for its `aws_accounts`, and a GitLab secret sends only for projects under its `paths`. `--terraform-token` and `--gitlab-webhook-secret` still work for anything, and the server warns while they are set. Each cluster's agent token writes changes, actors, heartbeats and health reports only for its own cluster, and only Kubernetes, Argo CD, Flux and Helm changes that name no AWS resource and no other cluster's sync, so a token taken from one cluster can't write for another or pose as GitLab, GitHub, Terraform or CloudTrail. `--ingest-token` still works, writes for any cluster, and the server warns while it is set. See `deploy/senders.example.yaml`.
@@ -29,26 +33,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - Alerts from Alertmanager and Grafana: `--alert-token`, `POST /v1/alerts` on the intake listener and `GET /v1/alerts`, and `alerts.existingSecret` in the server's chart. The Replay screen marks each alert at its start time, without `--demo`.
 - The Replay map reads as a tree, upstream to downstream, with right-angled links that end in arrows. Links of the selected service are teal, and a link between two unhealthy services is dashed red or amber and moves toward the one downstream.
 
-### Fixed
-
-- The agent chart let `helm.namespaces` include `kube-system` or the agent's own namespace, whose Secrets would make a taken agent close to cluster admin, and set no memory limit. It now refuses both namespaces and requests 10m CPU and 32 MiB, with a 256 MiB memory limit. Override `resources` if your cluster needs more.
-- The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`, plus HSTS when the public URL is HTTPS.
-- A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
-- A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
-- Slack showed a URL in a commit message or alert as a link, with a preview. Posts now turn previews off and put text from alerts and changes in code spans.
-- On Postgres, a change whose AWS ARN held a NUL character got its whole batch refused. The NUL is now replaced, as in every other field.
-- One crafted Helm release Secret could take the agent past its 256 MiB memory limit and keep it restarting: 32 MiB of small values took 560 MiB as a tree. Values are now counted while reading, before a tree is built, and the same release peaks at 50 MiB. The first list of release Secrets fetches 16 a page instead of 500.
-- A captured PagerDuty webhook could be sent again at any time. Events that occurred more than 49 hours ago, past PagerDuty's retries, are now accepted and ignored.
-- The read audit log named people by any email their provider sent, verified or not, and a person could appear as `agent:<name>`. People are now named by a verified email, else their username, a name starting with `agent:` is recorded as `user:agent:…`, and each read keeps the person's OIDC subject. `GET /v1/audit` returns it as `subject`.
-- `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
-- A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
-- Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
-- Each `GET /auth/login`, signed in or not, wrote a row to the database. A sign-in waiting for the identity provider now lives in the browser's login cookie, and migration 0015 drops the `logins` table. Sign-ins started before the upgrade must start again.
-- One read could ask for years of alerts or health reports and make the server load them all. Every route that takes `since` and `until` now answers 400 for a window over 31 days, and alerts and health spans answer 400 when a window holds more than 5,000 alerts or 20,000 health reports that the reader may see.
-- A custom EventBridge event with CloudTrail's detail-type was stored as a real AWS change, with whatever caller and account it named. The CloudTrail rules in `deploy/terraform/cloudtrail` now match only an `aws.` source, and the server ignores events without one. Apply the module again to update the rules.
-- A changed env value in a Deployment, StatefulSet or DaemonSet was stored in plain text, old and new, because the diff named it only by position. The agent now hashes env values, and container arguments that carry a credential, before comparing, and the diff says only that they changed. The server also masks any env value a diff addresses by position, PEM private keys, Stripe keys and settings whose names end in `_KEY`. Changes already stored keep what they hold; delete them or let retention expire them.
-- Long health reasons no longer make nodes on the Replay map overlap.
-
 ### Changed
 
 - A Terraform apply's diff keeps the action of a resource whose address contains a word such as "secret", "password" or "token", which used to show as `[redacted]`.
@@ -72,6 +56,28 @@ All notable changes to this project are documented here. The format follows [Kee
 - Sources lists Terraform, Argo CD, Flux and Helm once they have sent a change, and a cluster with no agent heartbeat says changes may be missing. Changes marks a change made outside CI in neutral text, since it isn't a failure.
 - The agent's ClusterRole reads Argo CD's Applications, and the agent reports it if it can write them.
 - The agent's ClusterRole reads Events. It still has no access to Secrets or Pods.
+
+### Fixed
+
+- The server chart's notes named the intake as `http://<release>.<namespace>:<port>`, which the agent now refuses. They now end the name in `.svc`.
+- Upgrading the server chart with `--reuse-values` failed to render when `services` had never been set. Upgrade with `--reset-then-reuse-values`, which also takes the new chart's defaults; see the install guide.
+- The agent chart let `helm.namespaces` include `kube-system` or the agent's own namespace, whose Secrets would make a taken agent close to cluster admin, and set no memory limit. It now refuses both namespaces and requests 10m CPU and 32 MiB, with a 256 MiB memory limit. Override `resources` if your cluster needs more.
+- The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`, plus HSTS when the public URL is HTTPS.
+- A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
+- A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
+- Slack showed a URL in a commit message or alert as a link, with a preview. Posts now turn previews off and put text from alerts and changes in code spans.
+- On Postgres, a change whose AWS ARN held a NUL character got its whole batch refused. The NUL is now replaced, as in every other field.
+- One crafted Helm release Secret could take the agent past its 256 MiB memory limit and keep it restarting: 32 MiB of small values took 560 MiB as a tree. Values are now counted while reading, before a tree is built, and the same release peaks at 50 MiB. The first list of release Secrets fetches 16 a page instead of 500.
+- A captured PagerDuty webhook could be sent again at any time. Events that occurred more than 49 hours ago, past PagerDuty's retries, are now accepted and ignored.
+- The read audit log named people by any email their provider sent, verified or not, and a person could appear as `agent:<name>`. People are now named by a verified email, else their username, a name starting with `agent:` is recorded as `user:agent:…`, and each read keeps the person's OIDC subject. `GET /v1/audit` returns it as `subject`.
+- `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
+- A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
+- Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
+- Each `GET /auth/login`, signed in or not, wrote a row to the database. A sign-in waiting for the identity provider now lives in the browser's login cookie, and migration 0015 drops the `logins` table. Sign-ins started before the upgrade must start again.
+- One read could ask for years of alerts or health reports and make the server load them all. Every route that takes `since` and `until` now answers 400 for a window over 31 days, and alerts and health spans answer 400 when a window holds more than 5,000 alerts or 20,000 health reports that the reader may see.
+- A custom EventBridge event with CloudTrail's detail-type was stored as a real AWS change, with whatever caller and account it named. The CloudTrail rules in `deploy/terraform/cloudtrail` now match only an `aws.` source, and the server ignores events without one. Apply the module again to update the rules.
+- A changed env value in a Deployment, StatefulSet or DaemonSet was stored in plain text, old and new, because the diff named it only by position. The agent now hashes env values, and container arguments that carry a credential, before comparing, and the diff says only that they changed. The server also masks any env value a diff addresses by position, PEM private keys, Stripe keys and settings whose names end in `_KEY`. Changes already stored keep what they hold; delete them or let retention expire them.
+- Long health reasons no longer make nodes on the Replay map overlap.
 
 ## [0.1.0] - 2026-12-30
 
@@ -116,5 +122,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/nathan-nunana/tidemark/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/nathan-nunana/tidemark/releases/tag/v0.1.0

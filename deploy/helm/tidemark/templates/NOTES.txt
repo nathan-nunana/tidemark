@@ -1,6 +1,6 @@
 Tidemark is starting. Agents send changes to:
 
-  http://{{ include "tidemark.name" . }}.{{ .Release.Namespace }}:{{ .Values.service.intakePort }}
+  http://{{ include "tidemark.name" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.intakePort }}
 
 {{- if .Values.oidc.enabled }}
 
