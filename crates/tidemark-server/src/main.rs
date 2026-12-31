@@ -229,8 +229,9 @@ struct Args {
     ranking_file: Option<std::path::PathBuf>,
 
     /// Start with a sample incident in a throwaway in-memory database, so the
-    /// UI has something to show before any source is connected.
-    #[arg(long, env = "TIDEMARK_DEMO")]
+    /// UI has something to show before any source is connected. It takes no
+    /// changes, so it may listen beyond loopback, as in a container.
+    #[arg(long, env = "TIDEMARK_DEMO", conflicts_with = "intake_listen")]
     demo: bool,
 }
 
@@ -500,7 +501,7 @@ async fn main() -> anyhow::Result<()> {
         .as_deref()
         .map(|issuer| oidc_settings(&args, issuer))
         .transpose()?;
-    check_listen(args.listen, oidc.is_some())?;
+    check_listen(args.listen, oidc.is_some() || args.demo)?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| {
@@ -646,10 +647,11 @@ fn spawn_cloudtrail(
 }
 
 /// Without sign-in anyone who can reach the server reads every change, so it
-/// must not be reachable from other machines.
-fn check_listen(addr: SocketAddr, sign_in: bool) -> anyhow::Result<()> {
+/// must not be reachable from other machines. `open` is true with sign-in,
+/// and for the demo, which holds only its sample incident.
+fn check_listen(addr: SocketAddr, open: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        sign_in || addr.ip().is_loopback(),
+        open || addr.ip().is_loopback(),
         "refusing to listen on {addr}: reads need no sign-in until OIDC is set up, so \
          Tidemark only listens on a loopback address such as 127.0.0.1"
     );
@@ -954,6 +956,11 @@ mod tests {
         assert!(Args::parse_from(["tidemark", "--demo"]).demo);
         assert!(
             Args::try_parse_from(["tidemark", "--demo", "--database-url", "sqlite://x.db"])
+                .is_err()
+        );
+        // The demo may listen beyond loopback because nothing can write to it.
+        assert!(
+            Args::try_parse_from(["tidemark", "--demo", "--intake-listen", "0.0.0.0:7801"])
                 .is_err()
         );
     }
