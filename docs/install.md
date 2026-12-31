@@ -24,9 +24,9 @@ You need:
 The charts are in this repository, not in a chart repository, so check out the release you install:
 
 ```bash
-git clone --branch v0.1.0 https://github.com/nathan-nunana/tidemark.git
+git clone --branch v0.3.0 https://github.com/nathan-nunana/tidemark.git
 cd tidemark
-export TIDEMARK_VERSION=0.1.0
+export TIDEMARK_VERSION=0.3.0
 ```
 
 Each `vX.Y.Z` tag publishes `ghcr.io/nathan-nunana/tidemark:X.Y.Z` and `ghcr.io/nathan-nunana/tidemark-agent:X.Y.Z`. While the repository is private, so are the images. In that case, build both from the checkout and push them to ECR in the cluster's account, where the nodes can pull them:
@@ -463,6 +463,29 @@ helm install tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait \
 The cluster's nodes must reach the intake's load balancer, through VPC peering or a transit gateway when the load balancer is internal. Add the cluster to the teams that should see it, and upgrade the server with the new teams file.
 
 Check it: the Sources screen lists `Kubernetes prod-us-1` and doesn't call its agent offline.
+
+## Upgrading from 0.1.0
+
+Check out the new tag, then upgrade the server, then each cluster's agent. Use `--reset-then-reuse-values` (Helm 3.14 or later), not `--reuse-values`: it starts from the new chart's defaults and applies the values you set before, while `--reuse-values` skips the new defaults and the server's chart fails to render. The server migrates its database when it starts, so back it up first.
+
+```bash
+helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reset-then-reuse-values \
+  --set image.tag="$TIDEMARK_VERSION"
+helm upgrade tidemark-agent deploy/helm/tidemark-agent -n tidemark --wait --reset-then-reuse-values \
+  --set image.tag="$TIDEMARK_VERSION",serverUrl=http://tidemark.tidemark.svc:7801
+```
+
+Leave out `image.tag` if you didn't set it when installing. Then check these:
+
+- **The agent's `serverUrl`.** 0.1.0's guide set `http://tidemark.tidemark:7801`. The agent now refuses plain HTTP unless the host is its own pod or a Service named `<service>.<namespace>.svc`, so the agent upgrade above sets `serverUrl=http://tidemark.tidemark.svc:7801`. Without it the agent won't start.
+- **Tokens and secrets.** The server, the agent and `tm` refuse a token or webhook secret shorter than 32 bytes. Ones made with `openssl rand -hex 32`, as this guide does, are long enough.
+- **One token per cluster.** The shared `ingestToken` still works, and the server warns while it is set. To give each cluster its own token, follow [Secrets](#1-secrets) and [Another cluster](#another-cluster).
+- **NetworkPolicies.** Both charts now install one. If your database listens on a port other than 5432, or traffic goes through a proxy, set `networkPolicy.egressPorts` or `networkPolicy.enabled=false`.
+- **CloudTrail.** Run `terraform apply` on `deploy/terraform/cloudtrail` again. The rules now match only AWS's own events, and the queues refuse requests without TLS.
+- **GitLab.** Changes are now keyed by project path. A hook GitLab redelivers from before the upgrade is stored once more.
+- **Env values stored by 0.1.0.** 0.1.0 stored a changed env value in a Deployment, StatefulSet or DaemonSet in plain text. 0.3.0 no longer does, but changes already stored keep what they hold. Delete those changes or let retention expire them.
+
+Anyone signed in keeps their session until it has been unused for an hour. A sign-in that was waiting for the identity provider during the upgrade must start again.
 
 ## When something is wrong
 

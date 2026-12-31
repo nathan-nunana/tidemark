@@ -20,7 +20,7 @@ spec:
         {{- include "tidemark.labels" . | nindent 8 }}
       annotations:
         checksum/teams: {{ $oidc.teams | sha256sum }}
-        checksum/services: {{ .Values.services | sha256sum }}
+        checksum/services: {{ .Values.services | default "" | sha256sum }}
         checksum/senders: {{ .Values.senders | default "" | sha256sum }}
         checksum/ranking: {{ .Values.ranking | default "" | sha256sum }}
     spec:

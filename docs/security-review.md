@@ -1,6 +1,6 @@
 # Threat model: Tidemark server, agent and `tm`
 
-Date: 2026-12-31   Reviewed: `e2a71dc` (main after v0.3's slices 1 to 7a)   Design: [design.md](design.md#security-permissions-and-redaction)
+Date: 2026-12-31   Reviewed: `e2a71dc` (main after v0.3's slices 1 to 7a), with the fixes below released in 0.3.0   Design: [design.md](design.md#security-permissions-and-redaction)
 
 This is the pack for v0.3's gate, an external security review. It records our own review first, so the external reviewers can spend their time on what we missed rather than on what we already know. Findings are open unless marked otherwise, and each says how to prove it fixed.
 
@@ -386,7 +386,7 @@ Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_l
 - **"With the answer."** design.md says every signed-in request is recorded with its answer. Only agents' answers are kept, up to 128 KiB.
 - **The audit webhook** on the agent isn't wired into the chart yet, so its exposure depends on how operators deploy it.
 - **Debug builds** serve the UI from disk, and the `..` check in `ui.rs` splits on `/` only. Release builds embed the files. Not checked on Windows.
-- **Extra permissions on Sources** are shown to teams that cover only some namespaces of a cluster. The code says this is intended.
+- **Extra permissions on Sources** that the agent has across the cluster are shown to teams that cover only some namespaces of it. Entries for one namespace, such as `read secrets in ledger`, are shown only to teams that cover that namespace.
 
 ## 9. Residual risk and follow-ups
 
@@ -416,7 +416,7 @@ Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_l
 
 ## What the reviewers need
 
-- The code at the commit above, and this file.
+- The code at the `v0.3.0` tag, and this file.
 - `just check` runs every test and lint. `tidemark --demo` starts a server on loopback with a sample incident and no setup.
 - `scripts/kind-test.sh` and `scripts/helm-test.sh` install both charts in kind and check what each component may do.
 - The install guide, [install.md](install.md), describes the deployment we expect: both listeners behind an Ingress with TLS, OIDC sign-in, the agent chart per cluster.
