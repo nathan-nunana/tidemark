@@ -124,6 +124,8 @@ pub enum Reader {
     Local,
     User {
         name: String,
+        /// The OIDC subject of a signed-in person; agents have none.
+        subject: Option<String>,
         access: Access,
         /// Signed in with an agent token from the teams file, not a session.
         agent: bool,
@@ -415,16 +417,35 @@ async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Sessi
         info.additional_claims().groups.clone().unwrap_or_default()
     };
     let subject = claims.subject().to_string();
-    let name = claims
+    let email = claims
         .email()
-        .map(|email| email.to_string())
-        .or_else(|| claims.preferred_username().map(|name| name.to_string()))
-        .unwrap_or_else(|| subject.clone());
+        .filter(|_| claims.email_verified() == Some(true));
+    let name = person_name(
+        email.map(|email| email.as_str()),
+        claims.preferred_username().map(|name| name.as_str()),
+        &subject,
+    );
     Ok(Session {
         subject,
         name,
         groups,
     })
+}
+
+/// What a signed-in person is called in the audit log: their verified
+/// email, else their username, else their subject. A name that would read as
+/// an agent's is marked as a person's. The audit log also keeps the subject,
+/// which the provider assigns and the person can't change.
+fn person_name(verified_email: Option<&str>, username: Option<&str>, subject: &str) -> String {
+    let name = verified_email
+        .or(username)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(subject);
+    if name.starts_with("agent:") {
+        format!("user:{name}")
+    } else {
+        name.to_owned()
+    }
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -475,6 +496,7 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
             .agent(&token_hash(token))
             .map(|(name, access)| Reader::User {
                 name,
+                subject: None,
                 access,
                 agent: true,
             }));
@@ -489,6 +511,7 @@ pub async fn signed_in(state: &AppState, headers: &HeaderMap) -> anyhow::Result<
     Ok(session.map(|session| Reader::User {
         access: oidc.teams.access(&session.groups),
         name: session.name,
+        subject: Some(session.subject),
         agent: false,
     }))
 }
@@ -511,10 +534,16 @@ pub async fn require_reader(
             "sign in at /auth/login to read changes",
         ));
     };
-    let Reader::User { name, agent, .. } = &reader else {
+    let Reader::User {
+        name,
+        subject,
+        agent,
+        ..
+    } = &reader
+    else {
         unreachable!("OIDC readers are users");
     };
-    let read_by = name.clone();
+    let (read_by, subject) = (name.clone(), subject.clone());
     let tags = agent.then(|| ToolTags::of(request.headers()));
     let path = request
         .uri()
@@ -525,6 +554,7 @@ pub async fn require_reader(
     let read = Read {
         at: OffsetDateTime::now_utc(),
         reader: read_by,
+        subject,
         path,
         status: response.status().as_u16(),
     };
@@ -749,6 +779,22 @@ pub(crate) mod tests {
         );
         let local = offline(Teams::default(), "http://localhost:7800/");
         assert_eq!(local.session_cookie(), "tidemark_session");
+    }
+
+    #[test]
+    fn a_person_is_named_by_verified_claims_and_never_as_an_agent() {
+        assert_eq!(
+            person_name(Some("ana@example.com"), Some("ana"), "s1"),
+            "ana@example.com"
+        );
+        // An unverified email never reaches here; the username comes next.
+        assert_eq!(person_name(None, Some("ana"), "s1"), "ana");
+        assert_eq!(person_name(None, Some(" "), "s1"), "s1");
+        assert_eq!(person_name(None, None, "s1"), "s1");
+        assert_eq!(
+            person_name(None, Some("agent:holmes"), "s1"),
+            "user:agent:holmes"
+        );
     }
 
     #[test]

@@ -237,6 +237,8 @@ Fix: Record the subject too, use the email only when `email_verified` is true, a
 
 Verify: A session named `agent:x` is recorded with its subject and not shown as an agent.
 
+Status: fixed on the `fix/audit-reader-names` branch. Sign-in uses the email only when `email_verified` is true, then the username, then the subject (`auth.rs` `person_name`). A name starting with `agent:` is recorded as `user:agent:…`. Each person's read keeps their OIDC subject in a new `subject` column (migration 0016), and `GET /v1/audit` returns it. The username is still the provider's claim, so where users can choose it, the subject is what to trust. Tests cover the name rule and a session named `agent:holmes`, which is recorded with its subject and stays out of `/v1/agent-calls`.
+
 ### [LOW] L2: The login cookie lacks the `__Host-` prefix
 
 Location: `crates/tidemark-server/src/auth.rs:46`, `auth.rs:260`.
@@ -380,7 +382,8 @@ Verify: A test that URLs in the message are inside backticks.
 | M6 audit fails open | Fixed | Maintainers | Done |
 | M7 untrusted text to models | Fixed in `tm mcp`; a model can still be steered by what it reads | Agent owners | Limit agents' other tools |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
-| L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L1 audit names | Fixed | Maintainers | Done |
+| L3 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 

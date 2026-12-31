@@ -266,6 +266,11 @@ pub struct Read {
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
     pub reader: String,
+    /// The person's OIDC subject, which their provider assigns and they
+    /// can't change. `reader` is a name they may be able to choose. Agents
+    /// have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub path: String,
     pub status: u16,
 }
@@ -1066,8 +1071,9 @@ impl Store {
 
     pub async fn record_read(&self, read: &Read, agent: Option<&AgentRead>) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO read_audit (at, reader, path, status, agent, tool, call, answer, answer_bytes) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO read_audit \
+             (at, reader, path, status, agent, tool, call, answer, answer_bytes, subject) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(unix_millis(read.at))
         .bind(&read.reader)
@@ -1078,6 +1084,7 @@ impl Store {
         .bind(agent.and_then(|a| a.call.as_deref()))
         .bind(agent.and_then(|a| a.answer.as_deref()))
         .bind(agent.map(|a| i64::try_from(a.answer_bytes).unwrap_or(i64::MAX)))
+        .bind(read.subject.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1114,6 +1121,7 @@ impl Store {
                 let read = Read {
                     at: from_unix_millis(at)?,
                     reader,
+                    subject: None,
                     path,
                     status: u16::try_from(status).context("stored status is out of range")?,
                 };
@@ -1136,8 +1144,8 @@ impl Store {
         until: OffsetDateTime,
         limit: u32,
     ) -> anyhow::Result<Vec<Read>> {
-        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-            "SELECT at, reader, path, status FROM read_audit \
+        let rows: Vec<(i64, String, Option<String>, String, i64)> = sqlx::query_as(
+            "SELECT at, reader, subject, path, status FROM read_audit \
              WHERE at >= $1 AND at <= $2 ORDER BY at DESC LIMIT $3",
         )
         .bind(unix_millis(since))
@@ -1146,10 +1154,11 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(at, reader, path, status)| {
+            .map(|(at, reader, subject, path, status)| {
                 Ok(Read {
                     at: from_unix_millis(at)?,
                     reader,
+                    subject,
                     path,
                     status: u16::try_from(status).context("stored status is out of range")?,
                 })
@@ -2640,6 +2649,7 @@ pub(crate) mod tests {
     async fn agents_answers_go_with_the_shortest_kept_source() {
         let store = memory_store().await;
         let read = |hour: u8| Read {
+            subject: None,
             at: datetime!(2026-12-30 00:00 UTC) + time::Duration::hours(hour.into()),
             reader: "agent:holmes".into(),
             path: "/v1/changes".into(),

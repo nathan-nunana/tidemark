@@ -99,7 +99,7 @@ Without sign-in, anyone who can reach the server reads every change, so it only 
 
 Then `--listen` may be any address, and every page and read needs a sign-in. Sessions last 12 hours. Each user sees the changes their teams cover, and someone in no team sees nothing. Groups come from the ID token's `groups` claim, or from userinfo when the token has none. The teams file is read at startup, so restart the server after changing it.
 
-Every signed-in request under `/v1` is written to the read audit log with the user, path and status. Admins read it at `GET /v1/audit`. It expires with `--retention-days`. `--demo` can't be combined with sign-in.
+Every signed-in request under `/v1` is written to the read audit log with the user, path and status. People are named by their verified email, else their username, and each of their reads also carries their OIDC `subject`, which they can't change. Admins read it at `GET /v1/audit`. It expires with `--retention-days`. `--demo` can't be combined with sign-in.
 
 ## Install with Helm
 

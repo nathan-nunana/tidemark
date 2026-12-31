@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The read audit log named people by any email their provider sent, verified or not, and a person could appear as `agent:<name>`. People are now named by a verified email, else their username, a name starting with `agent:` is recorded as `user:agent:…`, and each read keeps the person's OIDC subject. `GET /v1/audit` returns it as `subject`.
 - `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
 - A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
 - Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
