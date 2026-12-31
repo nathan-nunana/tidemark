@@ -35,7 +35,9 @@ auditLogGroup: ""
 # Off when empty. Helm keeps releases in Secrets, so this grants get, list and
 # watch on Secrets in each namespace listed, which lets the agent read every
 # Secret there. It decodes only Helm's release Secrets and sends a values
-# change only as the paths that changed, never a value.
+# change only as the paths that changed, never a value. kube-system and the
+# agent's own namespace are refused: their Secrets include controller and
+# service account tokens that would make a taken agent close to cluster admin.
 helm:
   namespaces: []
 
@@ -44,7 +46,15 @@ helm:
 serviceAccount:
   annotations: {}
 
-resources: {}
+# The agent keeps hashes, not objects, and decodes one Helm release at a time
+# (at most 32 MiB), so it runs in tens of MiB. The limit stops a flood of
+# crafted release Secrets from taking the node's memory.
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 256Mi
 nodeSelector: {}
 tolerations: []
 affinity: {}

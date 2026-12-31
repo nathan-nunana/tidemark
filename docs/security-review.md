@@ -309,6 +309,8 @@ Fix: Fail the template when the list holds `kube-system` or the agent's own name
 
 Verify: `helm template --set helm.namespaces={kube-system}` errors.
 
+Status: fixed on the `fix/audit-reader-names` branch. The agent chart fails to render when `helm.namespaces` holds `kube-system` or the release's own namespace (`rbac.yaml`), and ships `resources` of 10m CPU and 32 MiB memory requested with a 256 MiB memory limit. Measured against OrbStack with Helm on for 16 releases, the release build ran at about 13 MiB resident, so the limit leaves room for one 32 MiB decoded release on a large cluster's state. `helm template` with each refused namespace errors and with `shop` renders the Role, and `scripts/helm-test.sh` passes with the limit in place. The agent binary itself doesn't refuse the namespaces, since it reads only what its RBAC grants; installs without the chart carry that choice.
+
 ### [LOW] L8: The image job runs an action not pinned to a commit
 
 Location: `.github/workflows/ci.yml:94` (`actions/checkout@v5` in the job with `packages: write`).
@@ -395,7 +397,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L4 callback text | Fixed | Maintainers | Done |
 | L5 security headers | Fixed | Maintainers | Done |
 | L6 Argo CD actor and Events | Documented; operators keep patch on Applications and create on Events narrow | Operators | Check the claim against the audit log if teams ask |
-| L7 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L7 Helm namespaces and agent memory | Fixed | Maintainers | Done |
+| L8 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 

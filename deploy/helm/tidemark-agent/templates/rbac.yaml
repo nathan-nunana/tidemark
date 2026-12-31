@@ -55,6 +55,9 @@ subjects:
     name: {{ include "tidemark-agent.name" . }}
     namespace: {{ .Release.Namespace }}
 {{- range .Values.helm.namespaces }}
+{{- if or (eq . "kube-system") (eq . $.Release.Namespace) }}
+{{- fail (printf "helm.namespaces may not include %s: reading its Secrets would give the agent controller or its own service account tokens" .) }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

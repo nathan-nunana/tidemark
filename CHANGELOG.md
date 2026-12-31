@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The agent chart let `helm.namespaces` include `kube-system` or the agent's own namespace, whose Secrets would make a taken agent close to cluster admin, and set no memory limit. It now refuses both namespaces and requests 10m CPU and 32 MiB, with a 256 MiB memory limit. Override `resources` if your cluster needs more.
 - The UI could be framed by another site, and no Content-Security-Policy limited what a page may load. Every answer on the read listener now carries a strict CSP that forbids framing, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`, plus HSTS when the public URL is HTTPS.
 - A link to `/auth/callback` could put its own text on Tidemark's sign-in failure page. The page now shows a fixed message, and the identity provider's error goes only to the log.
 - A page on another site could sign a user out by posting to `/auth/logout`. Logout now answers 403 unless the browser posted it from Tidemark's public URL.
