@@ -21,11 +21,12 @@ docker run --rm -p 127.0.0.1:7800:7800 tidemark:local --demo --listen 0.0.0.0:78
 
 Open http://localhost:7800. Use `localhost`, not the machine's address: until sign-in is set up, Tidemark only answers requests addressed to `localhost`.
 
-The demo is a 30-minute checkout outage that ends when the server starts. It lives in memory and takes no changes, so stopping the container throws it away.
+The demo is a 30-minute checkout outage that ends when the server starts, and the two hours around it. It has two clusters, all eight sources, alerts from Alertmanager, Grafana and PagerDuty, a time when one cluster's agent was away, and the questions two people's agents asked. It lives in memory and takes no changes, so stopping the container throws it away.
 
 - On **Replay**, press **Play** or drag the slider. Services turn red or amber while they are failing or affected, and markers on the timeline show each change and the alert.
 - Stop at the alert. The panel lists the changes most likely to have caused it, each with the points every rule gave and why.
-- **Changes** lists the same changes newest first, grouped so that a merge, its pipeline and the rollout it caused show as one change.
+- **Changes** lists the same changes newest first, grouped so that a merge, its pipeline and the rollout it caused show as one change. It also shows a GitHub merge followed through Flux to its rollout, Helm upgrades that name which values changed but not to what, a change found late after the agent came back, and a Slack webhook in a commit message masked before it was stored.
+- **Ask an agent** shows what the agents asked through `tm mcp` and what Tidemark answered. **Sources** shows each source and cluster, and whether it can say who made a change.
 
 Stop it with Ctrl-C.
 

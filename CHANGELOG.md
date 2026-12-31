@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `--demo` holds more than the checkout outage: the two hours around it, a second cluster watched with Flux and Helm, GitHub merges, pushes, CI runs and deployments, alerts from Alertmanager, Grafana and PagerDuty each with a clear cause, twelve minutes when one cluster's agent was away and a change found late after it, a Slack webhook in a commit message masked before storage, and six reads two people's agents made through `tm mcp`, answered by the server's own API.
 - Replay opens where the latest alert fired, with its most likely cause selected, and the banner names that cause: what changed, when and who. Likely causes is a compact list that always shows all three, with the open cause's reasons below it, and while an alert fires the line by the clock shows the top cause instead of the newest change. **Play from start** replays from the beginning.
 - `--demo` may listen on any address, so `docker run -p 127.0.0.1:7800:7800 … --demo --listen 0.0.0.0:7800` works. It now refuses `--intake-listen`, `--ingest-token`, `--senders-file`, `--terraform-token` and `--alert-token`, so nothing can write to it, and stays on loopback when given `--services-file` or `--ranking-file`.
 

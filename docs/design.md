@@ -70,7 +70,7 @@ Why now: AI agents are moving into incident response, and “what changed in the
 5. Search and filter by time, source, cluster, namespace, service, AWS account, resource and actor.
 6. Show before and after for Kubernetes objects. Secret values are never stored, and the only Secrets read are Helm's release Secrets in namespaces chosen for values diffs.
 7. Accept alerts from Alertmanager, Grafana and PagerDuty, and update the ranking when late events arrive.
-8. Ship with a built-in demo incident, because real history only starts at install.
+8. Ship with a built-in demo, because real history only starts at install: an incident and the two hours around it, with every source, two clusters, alerts from each alert source, an agent outage and agent questions, so every screen has something to show.
 
 **Non-functional**
 

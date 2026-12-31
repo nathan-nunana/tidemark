@@ -39,7 +39,7 @@ just ranking-cases  # rank the past incidents in the test suite; see docs/rankin
 just docs     # build the user docs into target/book and check their links
 ```
 
-To see Tidemark with data before any source is connected, start it with the built-in demo incident, a 30-minute checkout outage that ends when the server starts:
+To see Tidemark with data before any source is connected, start it with the built-in demo: a 30-minute checkout outage that ends when the server starts, and the two hours around it in a second cluster, with changes from every source, four alerts and what people's agents asked:
 
 ```bash
 cargo run -p tidemark-server -- --demo

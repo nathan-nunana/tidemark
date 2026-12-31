@@ -419,24 +419,18 @@ impl fmt::Debug for Args {
     }
 }
 
-/// Loads the demo incident and its alert. Without a services file, the demo's
-/// map says what depends on what.
+/// Loads the demo and keeps its agents beating. Without a services file,
+/// the demo's map says what depends on what.
 async fn load_demo(
     store: &store::Store,
     state: &mut app::AppState,
     own_services: bool,
 ) -> anyhow::Result<()> {
-    let now = time::OffsetDateTime::now_utc();
-    let loaded = demo::load_changes(store, &state.redactor, now).await?;
-    let mut replay = demo::replay(now)?;
-    demo::record_alert(store, &mut replay).await?;
-    if own_services {
-        state.services = Arc::new(demo::services(&replay));
-    }
-    state.demo = Some(Arc::new(replay));
+    let loaded = demo::load(state, own_services, time::OffsetDateTime::now_utc()).await?;
+    tokio::spawn(demo::keep_agents_running(store.clone()));
     tracing::info!(
         changes = loaded,
-        "loaded the demo incident into an in-memory database"
+        "loaded the demo into an in-memory database"
     );
     Ok(())
 }
