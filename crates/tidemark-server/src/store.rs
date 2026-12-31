@@ -405,6 +405,7 @@ impl Store {
         observed_at: OffsetDateTime,
     ) -> Result<IngestOutcome, IngestError> {
         for (index, change) in changes.iter_mut().enumerate() {
+            normalise(change);
             // A blank revision would join every change that carries one.
             change.revisions.retain(|r| !r.trim().is_empty());
             let mut seen = std::collections::HashSet::new();
@@ -602,6 +603,18 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let mut stored = 0;
         for report in reports {
+            let mut report = report.clone();
+            [
+                &mut report.cluster,
+                &mut report.namespace,
+                &mut report.workload_kind,
+                &mut report.workload,
+                &mut report.service,
+                &mut report.status,
+                &mut report.text,
+            ]
+            .into_iter()
+            .for_each(without_nul);
             let latest: Option<(String, String)> = sqlx::query_as(
                 "SELECT status, text FROM health \
                  WHERE cluster = $1 AND namespace = $2 AND workload_kind = $3 AND workload = $4 \
@@ -644,6 +657,21 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let mut changed = 0;
         for alert in alerts {
+            let mut alert = alert.clone();
+            [
+                &mut alert.source,
+                &mut alert.fingerprint,
+                &mut alert.name,
+                &mut alert.summary,
+            ]
+            .into_iter()
+            .chain(&mut alert.severity)
+            .chain(&mut alert.cluster)
+            .chain(&mut alert.namespace)
+            .chain(&mut alert.service)
+            .chain(&mut alert.aws_account)
+            .chain(&mut alert.url)
+            .for_each(without_nul);
             changed += sqlx::query(
                 "INSERT INTO alerts (source, fingerprint, name, summary, severity, cluster, \
                  namespace, service, aws_account, url, started_at, ended_at) \
@@ -805,11 +833,13 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let mut outcome = AttributeOutcome::default();
         for Attribution {
-            raw_ref,
-            actor,
+            mut raw_ref,
+            mut actor,
             replicas,
         } in attributions
         {
+            without_nul(&mut raw_ref);
+            without_nul(&mut actor);
             let stored: Option<(String, String, Option<String>)> = sqlx::query_as(
                 "SELECT actor, kind, diff FROM change_events WHERE source = $1 AND raw_ref = $2",
             )
@@ -1292,39 +1322,52 @@ fn validate(position: usize, change: &IncomingChange) -> Result<(), IngestError>
             "change {position}: has more than {MAX_REVISIONS} revisions"
         )));
     }
-    let keys = std::iter::once(&change.raw_ref)
-        .chain(&change.service)
-        .chain(&change.revisions);
-    if keys.into_iter().any(|key| key.len() > MAX_KEY_BYTES) {
+    if change.raw_ref.len() > MAX_KEY_BYTES {
         return Err(IngestError::Invalid(format!(
-            "change {position}: raw_ref, service or a revision is longer than {MAX_KEY_BYTES} bytes"
-        )));
-    }
-    // Postgres can't store a NUL character in text, so neither database
-    // takes one.
-    let target = &change.target;
-    let text = [
-        &change.action,
-        &change.actor,
-        &change.summary,
-        &change.raw_ref,
-    ]
-    .into_iter()
-    .chain(&change.service)
-    .chain(&change.links)
-    .chain(&change.revisions)
-    .chain(&target.cluster)
-    .chain(&target.namespace)
-    .chain(&target.resource_type)
-    .chain(&target.name)
-    .chain(&target.aws_account)
-    .chain(&target.region);
-    if text.into_iter().any(|text| text.contains('\0')) {
-        return Err(IngestError::Invalid(format!(
-            "change {position}: has a NUL character"
+            "change {position}: raw_ref is longer than {MAX_KEY_BYTES} bytes"
         )));
     }
     Ok(())
+}
+
+/// Makes a change storable in both databases without dropping it, so a
+/// value someone chose can't keep their change out of the record: NUL
+/// characters, which Postgres can't store, become U+FFFD, a revision too
+/// long to index is dropped, and a service name too long to index is cut.
+fn normalise(change: &mut IncomingChange) {
+    let target = &mut change.target;
+    let text = [
+        &mut change.action,
+        &mut change.actor,
+        &mut change.summary,
+        &mut change.raw_ref,
+    ]
+    .into_iter()
+    .chain(&mut change.service)
+    .chain(&mut change.links)
+    .chain(&mut change.revisions)
+    .chain(&mut target.cluster)
+    .chain(&mut target.namespace)
+    .chain(&mut target.resource_type)
+    .chain(&mut target.name)
+    .chain(&mut target.aws_account)
+    .chain(&mut target.region);
+    text.for_each(without_nul);
+    change.revisions.retain(|r| r.len() <= MAX_KEY_BYTES);
+    if let Some(service) = &mut change.service {
+        let mut end = service.len().min(MAX_KEY_BYTES);
+        while !service.is_char_boundary(end) {
+            end -= 1;
+        }
+        service.truncate(end);
+    }
+}
+
+/// Replaces NUL characters, which Postgres can't store in text, with U+FFFD.
+fn without_nul(text: &mut String) {
+    if text.contains('\0') {
+        *text = text.replace('\0', "\u{fffd}");
+    }
 }
 
 /// The change set for a change's revisions, created on first sight. Change
@@ -1588,23 +1631,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn changes_postgres_cant_store_are_refused_on_both_databases() {
+    async fn values_postgres_cant_store_never_drop_a_change() {
         let store = memory_store().await;
-        let mut nul = incoming(Source::Kubernetes, "k8s:nul", None);
-        nul.summary = "data.a: x\0y".into();
-        let mut long = incoming(Source::Kubernetes, "k8s:long", None);
-        long.revisions = vec!["r".repeat(MAX_KEY_BYTES + 1)];
-        for change in [nul, long] {
-            let err = store
-                .ingest(vec![change], datetime!(2026-12-30 02:15 UTC))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, IngestError::Invalid(_)), "{err}");
-        }
+        let mut change = incoming(Source::Kubernetes, "k8s:nul", Some("rev-1"));
+        change.summary = "data.a: x\0y".into();
+        change.target.name = Some("web\0".into());
+        change.revisions.push("r".repeat(MAX_KEY_BYTES + 1));
+        change.service = Some("é".repeat(MAX_KEY_BYTES));
+        store
+            .ingest(vec![change], datetime!(2026-12-30 02:15 UTC))
+            .await
+            .unwrap();
+        let stored = stored_by_ref(&store, "k8s:nul").await;
+        assert_eq!(stored.summary, "data.a: x\u{fffd}y");
+        assert_eq!(stored.target.name.as_deref(), Some("web\u{fffd}"));
+        assert_eq!(stored.revisions, ["rev-1"]);
+        assert_eq!(
+            stored.service.as_ref().map(String::len),
+            Some(MAX_KEY_BYTES)
+        );
     }
 
     #[tokio::test]
     async fn values_postgres_refuses_are_told_apart_from_failures() {
+        let store = memory_store().await;
+        let refused = sqlx::query("SELECT CAST($1 AS TEXT)")
+            .bind("a\0b")
+            .execute(&store.pool)
+            .await;
+        if store.postgres {
+            let err = refused.unwrap_err();
+            assert!(unstorable(&err), "{err}");
+            assert!(matches!(IngestError::from(err), IngestError::Invalid(_)));
+        } else {
+            refused.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_alerts_keep_text_postgres_cant_store() {
         let store = memory_store().await;
         let report = HealthReport {
             cluster: "prod".into(),
@@ -1616,14 +1681,7 @@ pub(crate) mod tests {
             text: "Back-off \0 restarting".into(),
             at: datetime!(2026-12-30 00:00 UTC),
         };
-        let stored = store.record_health(&[report]).await;
-        if store.postgres {
-            let err = stored.unwrap_err();
-            let err = err.downcast_ref::<sqlx::Error>().unwrap();
-            assert!(unstorable(err), "{err}");
-        } else {
-            stored.unwrap();
-        }
+        assert_eq!(store.record_health(&[report]).await.unwrap(), 1);
     }
 
     /// A store of its own for one test: in-memory SQLite, or a new schema
