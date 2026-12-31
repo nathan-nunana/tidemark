@@ -23,7 +23,8 @@ use crate::{
     app::AppState,
     senders::Bound,
     store::{IngestError, IngestOutcome},
-    terraform::{Apply, Context, Plan, Terraform},
+    teams::covers,
+    terraform::{Apply, Context, Plan, Terraform, pipeline_parts},
 };
 
 /// A plan carries every attribute before and after, so it can be large.
@@ -103,6 +104,21 @@ async fn record(
                 ),
             ));
         }
+    }
+    let mut context = context;
+    // A GitLab pipeline joins the apply to that pipeline's change set, so a
+    // CI job's token keeps one only from a project under its gitlab_paths.
+    // The commit still joins it.
+    if let Some(bound) = &sender
+        && let Some(url) = &context.pipeline_url
+        && pipeline_parts(url).is_some_and(|(_, project, _)| {
+            !bound
+                .pipelines
+                .iter()
+                .any(|path| covers(path, &project.to_ascii_lowercase()))
+        })
+    {
+        context.pipeline_url = None;
     }
     let now = OffsetDateTime::now_utc();
     let mut changes = Terraform.collect(Apply { plan, context }, now);
@@ -185,7 +201,7 @@ mod tests {
         let mut state = AppState::new(memory_store().await, None);
         let text = format!(
             "terraform:\n  - name: payments-ci\n    token_sha256: {}\n    \
-             aws_accounts: ['111122223333']\n",
+             aws_accounts: ['111122223333']\n    gitlab_paths: [Payments]\n",
             crate::auth::token_hash("pay-ci-token")
         );
         state.senders = Some(std::sync::Arc::new(
@@ -206,8 +222,28 @@ mod tests {
                  of them"
             );
         }
-        let (status, _) = send_intake(state, apply(ours, &plan_json(), Some("tf-token"))).await;
+        let (status, _) =
+            send_intake(state.clone(), apply(ours, &plan_json(), Some("tf-token"))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Its pipeline joins only from a project under its gitlab_paths.
+        for (workspace, project, kept) in [
+            ("one", "payments/infra", true),
+            ("two", "search/infra", false),
+        ] {
+            let query = format!(
+                "?aws_account=111122223333&workspace={workspace}\
+                 &pipeline_url=https://gitlab.example.com/{project}/-/pipelines/77"
+            );
+            let (status, body) =
+                send_intake(state.clone(), apply(&query, &plan_json(), token)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let raw_ref = format!("terraform:111122223333/{workspace}/2026-12-30T11:58:02Z");
+            let stored = stored_by_ref(&state.store, &raw_ref).await;
+            let wanted = format!("gitlab-pipeline:gitlab.example.com/{project}/77");
+            assert_eq!(stored.revisions.contains(&wanted), kept, "{project}");
+            assert_eq!(stored.links.is_empty(), !kept, "{project}");
+        }
     }
 
     #[tokio::test]
@@ -262,7 +298,7 @@ mod tests {
         let terraform = stored_by_ref(&state.store, "terraform:/prod/2026-12-30T11:58:02Z").await;
         let pipeline = stored_by_ref(
             &state.store,
-            "gitlab:gitlab.example.com:8443/30/pipeline/9113/success",
+            "gitlab:gitlab.example.com:8443/shop/payments/pipeline/9113/success",
         )
         .await;
         let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;

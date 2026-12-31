@@ -29,6 +29,9 @@ pub struct Senders {
 pub struct Bound {
     pub name: Arc<str>,
     pub allowed: Arc<BTreeSet<String>>,
+    /// For Terraform, the GitLab paths whose pipelines its applies may join;
+    /// empty otherwise.
+    pub pipelines: Arc<BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +58,8 @@ struct TerraformEntry {
     name: String,
     token_sha256: String,
     aws_accounts: BTreeSet<String>,
+    #[serde(default)]
+    gitlab_paths: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,24 +134,23 @@ impl Senders {
                      leading zeros"
                 );
             }
+            check_paths(&what, &entry.gitlab_paths)?;
             let hash = hashes.take(&what, &entry.token_sha256)?;
-            senders
-                .terraform
-                .insert(hash, bound(entry.name, entry.aws_accounts));
+            let mut sender = bound(entry.name, entry.aws_accounts);
+            sender.pipelines = Arc::new(lowercase(entry.gitlab_paths));
+            senders.terraform.insert(hash, sender);
         }
         let mut names = HashSet::new();
         for entry in file.gitlab {
             checked_name("GitLab sender", &entry.name, &mut names)?;
             let what = format!("GitLab sender {}", entry.name);
             ensure!(!entry.paths.is_empty(), "{what} lists no paths");
-            for path in &entry.paths {
-                ensure!(
-                    !path.trim().is_empty() && !path.starts_with('/') && !path.ends_with('/'),
-                    "{what}: path {path:?} must be a group or project path such as payments/api"
-                );
-            }
+            check_paths(&what, &entry.paths)?;
             let hash = hashes.take(&what, &entry.secret_sha256)?;
-            senders.gitlab.insert(hash, bound(entry.name, entry.paths));
+            // GitLab paths are case-insensitive.
+            senders
+                .gitlab
+                .insert(hash, bound(entry.name, lowercase(entry.paths)));
         }
         Ok(senders)
     }
@@ -187,7 +191,22 @@ fn bound(name: String, allowed: BTreeSet<String>) -> Bound {
     Bound {
         name: name.into(),
         allowed: Arc::new(allowed),
+        pipelines: Arc::default(),
     }
+}
+
+fn lowercase(paths: BTreeSet<String>) -> BTreeSet<String> {
+    paths.into_iter().map(|p| p.to_ascii_lowercase()).collect()
+}
+
+fn check_paths(what: &str, paths: &BTreeSet<String>) -> anyhow::Result<()> {
+    for path in paths {
+        ensure!(
+            !path.trim().is_empty() && !path.starts_with('/') && !path.ends_with('/'),
+            "{what}: path {path:?} must be a group or project path such as payments/api"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -184,12 +184,24 @@ async fn gitlab(
     let Json(hook) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let now = OffsetDateTime::now_utc();
+    if sender.is_some() && !hook.url_matches_path() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the project's web_url doesn't match its path_with_namespace",
+        ));
+    }
     let changes = Gitlab.collect(hook, now);
-    // A hook's secret sends for its own groups and projects only.
+    // A hook's secret sends for its own groups and projects only. Keys and
+    // pipeline references carry the same path, so it can't borrow another's.
     if let Some(bound) = &sender {
         for change in &changes {
-            let path = change.target.name.as_deref().unwrap_or_default();
-            if !bound.allowed.iter().any(|allowed| covers(allowed, path)) {
+            let path = change
+                .target
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !bound.allowed.iter().any(|allowed| covers(allowed, &path)) {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     format!(
@@ -349,6 +361,37 @@ mod tests {
         );
         let (status, _) = deliver(&state, hook(&merge_hook(), Some("hook-secret"))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // An allowed path can't carry another project's page.
+        state.senders = senders("[SHOP]");
+        let mut borrowed = merge_hook();
+        borrowed["project"]["web_url"] = json!("https://gitlab.example.com:8443/search/api");
+        let (status, body) = deliver(&state, hook(&borrowed, Some("shop-secret"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "the project's web_url doesn't match its path_with_namespace"
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_and_pipelines_carry_the_project_path() {
+        let state = state().await;
+        let (status, body) =
+            deliver(&state, hook(&pipeline_hook("success"), Some("hook-secret"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let stored = stored_by_ref(
+            &state.store,
+            "gitlab:gitlab.example.com:8443/shop/payments/pipeline/9113/success",
+        )
+        .await;
+        assert!(
+            stored
+                .revisions
+                .contains(&"gitlab-pipeline:gitlab.example.com:8443/shop/payments/9113".to_owned()),
+            "{:?}",
+            stored.revisions
+        );
     }
 
     #[tokio::test]
@@ -461,12 +504,12 @@ mod tests {
 
         let merge = stored_by_ref(
             &state.store,
-            "gitlab:gitlab.example.com:8443/30/merge_request/16/merge",
+            "gitlab:gitlab.example.com:8443/shop/payments/merge_request/16/merge",
         )
         .await;
         let pipeline = stored_by_ref(
             &state.store,
-            "gitlab:gitlab.example.com:8443/30/pipeline/9113/success",
+            "gitlab:gitlab.example.com:8443/shop/payments/pipeline/9113/success",
         )
         .await;
         let rollout = stored_by_ref(&state.store, "k8s:prod/Deployment/shop/payments/9").await;

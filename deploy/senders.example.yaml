@@ -21,16 +21,20 @@ clusters:
 
 # Each CI job that posts Terraform applies to /v1/terraform/applies. Its token
 # posts only with aws_account set to one of these, so a job can't write an
-# apply into another team's account. The user in the query string is still
-# whatever the job says.
+# apply into another team's account. gitlab_paths names the GitLab projects
+# its CI runs in: an apply joins its pipeline only when pipeline_url is under
+# one of them, and otherwise joins through its commit alone. The user in the
+# query string is still whatever the job says.
 terraform:
   - name: payments-infra
     token_sha256: 2222222222222222222222222222222222222222222222222222222222222222
     aws_accounts: ["111122223333"]
+    gitlab_paths: [payments/infra]
 
 # Each GitLab webhook. Its secret, sent as X-Gitlab-Token, sends merges,
 # pipelines and deployments only for projects under these group or project
-# paths. Give each group's hook its own secret.
+# paths, and only when the project's web_url matches its path. Paths are
+# compared without case. Give each group's hook its own secret.
 gitlab:
   - name: payments
     secret_sha256: 3333333333333333333333333333333333333333333333333333333333333333

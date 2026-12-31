@@ -295,6 +295,7 @@ terraform:
   - name: payments-infra
     token_sha256: $(printf %s "$token" | shasum -a 256 | cut -d' ' -f1)
     aws_accounts: ["111122223333"]
+    gitlab_paths: [payments/infra]
 EOF
 helm upgrade tidemark deploy/helm/tidemark -n tidemark --wait --reuse-values \
   --set-file senders=senders.yaml
