@@ -751,7 +751,7 @@ mod tests {
         assert!(
             change
                 .revisions
-                .contains(&"helm-release:prod/shop/payments/2".to_owned()),
+                .contains(&"helm-release:prod/shop/payments/2/1798717920".to_owned()),
             "{:?}",
             change.revisions
         );

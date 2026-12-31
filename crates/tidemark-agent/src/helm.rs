@@ -48,6 +48,10 @@ const NAMESPACE_ANNOTATION: &str = "meta.helm.sh/release-namespace";
 /// fill the agent's memory. Kubernetes caps a Secret at 1 MiB.
 const MAX_RELEASE_BYTES: u64 = 32 << 20;
 
+/// Most values leaves hashed one by one. Past this a release's values are
+/// kept as one hash, so a huge values tree can't fill the agent's memory.
+const MAX_LEAVES: usize = 10_000;
+
 /// What a decoded release says that this reads. Everything else in it, the
 /// chart's templates and default values and the rendered manifest included,
 /// is skipped while parsing.
@@ -143,7 +147,20 @@ impl Tracker {
     /// Keeps a revision, and returns it when it has just finished deploying.
     fn seen(&mut self, secret: &Secret, now: OffsetDateTime) -> Option<(String, u32)> {
         let release = decode(secret)?;
-        let key = format!("{}/{}", release.namespace, release.name);
+        // Anyone who can write a Secret here can write any release into it,
+        // so it must name the namespace and object that hold it.
+        let namespace = secret.namespace()?;
+        let held = format!("sh.helm.release.v1.{}.v{}", release.name, release.version);
+        if release.namespace != namespace || secret.metadata.name.as_deref() != Some(held.as_str())
+        {
+            tracing::warn!(
+                namespace,
+                secret = secret.name_any(),
+                "ignoring a Helm release Secret whose release names another place"
+            );
+            return None;
+        }
+        let key = format!("{namespace}/{}", release.name);
         let version = release.version;
         let revision = Revision {
             status: release.info.status,
@@ -153,7 +170,17 @@ impl Tracker {
                 .chart
                 .and_then(|c| c.metadata)
                 .and_then(|m| Some(format!("{}-{}", m.name?, m.version?))),
-            values: self.hasher.hash_leaves(&release.config),
+            values: if fewer_leaves_than(&release.config, MAX_LEAVES) {
+                self.hasher.hash_leaves(&release.config)
+            } else {
+                // Too many to keep a hash each; the diff says only that the
+                // values changed.
+                Value::String(
+                    self.hasher
+                        .hash_leaves(&Value::String(release.config.to_string()))
+                        .to_string(),
+                )
+            },
         };
         let started = revision.deployed.unwrap_or(now);
         let pending = revision.status.starts_with("pending-");
@@ -221,7 +248,7 @@ impl Tracker {
             raw_ref: format!(
                 "helm:{}/{}",
                 self.cluster,
-                key_safe(&format!("{key}/{version}"))
+                key_safe(&format!("{key}/{version}/{}", at.unix_timestamp()))
             ),
             revisions: vec![self.run(key, version, at, None).revision],
             found_late,
@@ -239,7 +266,7 @@ impl Tracker {
             revision: format!(
                 "helm-release:{}/{}",
                 self.cluster,
-                key_safe(&format!("{key}/{version}"))
+                key_safe(&format!("{key}/{version}/{}", started.unix_timestamp()))
             ),
             started,
             finished,
@@ -357,6 +384,25 @@ fn name_and_version(secret: &Secret) -> Option<(String, u32)> {
     Some((format!("{}/{name}", secret.namespace()?), version))
 }
 
+/// Whether `value` has fewer than `max` leaves, counting no further.
+fn fewer_leaves_than(value: &Value, max: usize) -> bool {
+    let mut left = max;
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => stack.extend(map.values()),
+            Value::Array(items) => stack.extend(items),
+            _ => {
+                left = match left.checked_sub(1) {
+                    Some(0) | None => return false,
+                    Some(n) => n,
+                };
+            }
+        }
+    }
+    true
+}
+
 fn time(text: Option<&str>) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(text?, &Rfc3339).ok()
 }
@@ -472,8 +518,11 @@ pub(crate) mod tests {
         );
         assert_eq!(change.occurred_at, datetime!(2026-12-31 11:52 UTC));
         assert_eq!(change.target.namespace.as_deref(), Some("shop"));
-        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2");
-        assert_eq!(change.revisions, ["helm-release:prod/shop/payments/2"]);
+        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2/1798717920");
+        assert_eq!(
+            change.revisions,
+            ["helm-release:prod/shop/payments/2/1798717920"]
+        );
         assert_eq!(
             change.diff,
             Some(json!([
@@ -556,7 +605,7 @@ pub(crate) mod tests {
         }
         let [change] = tracker.collect(Event::InitDone, NOW).try_into().unwrap();
         assert!(change.found_late);
-        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2");
+        assert_eq!(change.raw_ref, "helm:prod/shop/payments/2/1798717920");
         // Diffed against revision 1, listed after it.
         assert_eq!(change.diff.unwrap().as_array().unwrap().len(), 3);
     }
@@ -569,6 +618,66 @@ pub(crate) mod tests {
         tracker.collect(Event::InitDone, NOW);
         assert!(tracker.collect(Event::Apply(other), NOW).is_empty());
         assert!(tracker.releases.is_empty());
+    }
+
+    #[test]
+    fn a_release_naming_another_namespace_or_object_is_ignored() {
+        let mut tracker = Tracker::new("prod".into(), hasher(), None, Syncs::default());
+        tracker.collect(Event::InitDone, NOW);
+        let mut moved = secret(1, "deployed", &values("x", 2));
+        moved.metadata.namespace = Some("other".to_owned());
+        assert!(tracker.collect(Event::Apply(moved), NOW).is_empty());
+        let mut renamed = secret(1, "deployed", &values("x", 2));
+        renamed.metadata.name = Some("sh.helm.release.v1.search.v1".to_owned());
+        assert!(tracker.collect(Event::Apply(renamed), NOW).is_empty());
+        assert!(tracker.releases.is_empty());
+    }
+
+    #[test]
+    fn a_reinstall_is_a_new_change() {
+        let mut tracker = Tracker::new("prod".into(), hasher(), None, Syncs::default());
+        tracker.collect(Event::InitDone, NOW);
+        let first = tracker
+            .collect(Event::Apply(secret(1, "deployed", &values("x", 2))), NOW)
+            .pop()
+            .unwrap();
+        tracker.collect(Event::Delete(secret(1, "deployed", &json!({}))), NOW);
+        let mut again = secret(1, "deployed", &values("x", 2));
+        let mut release: Value = {
+            let data = &again.data.as_ref().unwrap()["release"].0;
+            let mut json = Vec::new();
+            GzDecoder::new(STANDARD.decode(data).unwrap().as_slice())
+                .read_to_end(&mut json)
+                .unwrap();
+            serde_json::from_slice(&json).unwrap()
+        };
+        release["info"]["last_deployed"] = json!("2026-12-31T11:59:30Z");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(release.to_string().as_bytes()).unwrap();
+        again.data.as_mut().unwrap().insert(
+            "release".to_owned(),
+            ByteString(STANDARD.encode(gz.finish().unwrap()).into_bytes()),
+        );
+        let second = tracker.collect(Event::Apply(again), NOW).pop().unwrap();
+        assert_ne!(first.raw_ref, second.raw_ref);
+    }
+
+    #[test]
+    fn huge_values_are_kept_as_one_hash() {
+        let many: Vec<u32> = (0..20_000).collect();
+        assert!(!fewer_leaves_than(&json!({ "a": many }), MAX_LEAVES));
+        assert!(fewer_leaves_than(&values("x", 2), MAX_LEAVES));
+        let mut tracker = listed(&Syncs::default());
+        let change = tracker
+            .collect(
+                Event::Apply(secret(2, "deployed", &json!({ "a": many }))),
+                NOW,
+            )
+            .pop()
+            .unwrap();
+        let diff = change.diff.unwrap().to_string();
+        assert!(diff.contains("/values"), "{diff}");
+        assert!(!diff.contains("hmac-sha256"), "{diff}");
     }
 
     #[test]
