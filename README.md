@@ -78,7 +78,7 @@ cargo run -p tidemark-cli -- causes CheckoutErrors
 | `--source-retention` | `TIDEMARK_SOURCE_RETENTION` | None. Days per source that override `--retention-days`, such as `kubernetes=30,cloudtrail=180`. Agent gaps follow the Kubernetes value |
 | `--services-file` | `TIDEMARK_SERVICES_FILE` | None. What each service depends on, drawn as links on the Replay map and used by ranking, and the workloads and AWS resources without a label or tag that belong to each. See `deploy/services.example.yaml`. Read at startup |
 | `--ranking-file` | `TIDEMARK_RANKING_FILE` | None, which means the defaults in `deploy/ranking.example.yaml`: the ranking rules' weights, the window before an alert, and which actors are automation. Read at startup |
-| `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url` or `--intake-listen`, so nothing can write to it, and may listen on any address, as in a container |
+| `--demo` | `TIDEMARK_DEMO` | Off. Loads the demo incident into an in-memory database. Can't be combined with `--database-url`, `--intake-listen` or any write token, so nothing can write to it. Without `--services-file` or `--ranking-file` it may listen on any address, as in a container |
 
 Set `RUST_LOG` to change the log level, for example `RUST_LOG=debug`. Logs are JSON.
 

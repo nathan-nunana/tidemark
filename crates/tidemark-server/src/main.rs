@@ -230,8 +230,13 @@ struct Args {
 
     /// Start with a sample incident in a throwaway in-memory database, so the
     /// UI has something to show before any source is connected. It takes no
-    /// changes, so it may listen beyond loopback, as in a container.
-    #[arg(long, env = "TIDEMARK_DEMO", conflicts_with = "intake_listen")]
+    /// changes, so without a services or ranking file it may listen beyond
+    /// loopback, as in a container.
+    #[arg(
+        long,
+        env = "TIDEMARK_DEMO",
+        conflicts_with_all = ["intake_listen", "ingest_token", "senders_file", "terraform_token", "alert_token"]
+    )]
     demo: bool,
 }
 
@@ -501,7 +506,7 @@ async fn main() -> anyhow::Result<()> {
         .as_deref()
         .map(|issuer| oidc_settings(&args, issuer))
         .transpose()?;
-    check_listen(args.listen, oidc.is_some() || args.demo)?;
+    check_listen(args.listen, oidc.is_some() || args.holds_only_the_demo())?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| {
@@ -646,9 +651,18 @@ fn spawn_cloudtrail(
     args.cloudtrail_queue_url.is_some() || backfill
 }
 
+impl Args {
+    /// A demo given none of your own services or ranking, so all it serves
+    /// is its sample incident. It can't take changes: `--demo` refuses every
+    /// write token.
+    fn holds_only_the_demo(&self) -> bool {
+        self.demo && self.services_file.is_none() && self.ranking_file.is_none()
+    }
+}
+
 /// Without sign-in anyone who can reach the server reads every change, so it
 /// must not be reachable from other machines. `open` is true with sign-in,
-/// and for the demo, which holds only its sample incident.
+/// and for a demo that holds only its sample incident.
 fn check_listen(addr: SocketAddr, open: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         open || addr.ip().is_loopback(),
@@ -959,10 +973,31 @@ mod tests {
                 .is_err()
         );
         // The demo may listen beyond loopback because nothing can write to it.
-        assert!(
-            Args::try_parse_from(["tidemark", "--demo", "--intake-listen", "0.0.0.0:7801"])
-                .is_err()
-        );
+        let secret = "x".repeat(32);
+        for flag in [
+            "--intake-listen",
+            "--ingest-token",
+            "--senders-file",
+            "--terraform-token",
+            "--alert-token",
+        ] {
+            let value = if flag == "--intake-listen" {
+                "0.0.0.0:7801"
+            } else {
+                secret.as_str()
+            };
+            assert!(
+                Args::try_parse_from(["tidemark", "--demo", flag, value]).is_err(),
+                "{flag}"
+            );
+        }
+        // Nor may it serve your own services or ranking beyond loopback.
+        assert!(Args::parse_from(["tidemark", "--demo"]).holds_only_the_demo());
+        for flag in ["--services-file", "--ranking-file"] {
+            assert!(
+                !Args::parse_from(["tidemark", "--demo", flag, "f.yaml"]).holds_only_the_demo()
+            );
+        }
     }
 
     #[test]

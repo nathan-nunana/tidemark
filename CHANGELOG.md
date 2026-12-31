@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- `--demo` may listen on any address, so `docker run -p 127.0.0.1:7800:7800 … --demo --listen 0.0.0.0:7800` works. It holds only the sample incident and now refuses `--intake-listen`, so nothing can write to it.
+- `--demo` may listen on any address, so `docker run -p 127.0.0.1:7800:7800 … --demo --listen 0.0.0.0:7800` works. It now refuses `--intake-listen`, `--ingest-token`, `--senders-file`, `--terraform-token` and `--alert-token`, so nothing can write to it, and stays on loopback when given `--services-file` or `--ranking-file`.
 
 ## [0.3.0] - 2026-12-31
 
