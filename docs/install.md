@@ -217,7 +217,7 @@ spec:
 
 `internal` keeps both on your network. GitLab.com can't reach an internal load balancer; if you use it, put the intake on a separate Ingress with `scheme: internet-facing`, and leave the UI internal. The intake only takes changes with the ingest token or the webhook secret, and serves nothing that reads. Point DNS for both hostnames at the load balancer.
 
-The intake listener itself speaks plain HTTP, so anything that reaches it from outside the cluster must come through TLS, here the Ingress's certificate. Don't expose the intake port with a `LoadBalancer` or `NodePort` Service: tokens and webhook secrets would cross the network in the clear. The agent enforces its side: it sends only to an `https://` URL, or over plain HTTP to its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and it never follows a redirect.
+The intake listener itself speaks plain HTTP, so anything that reaches it from outside the cluster must come through TLS, here the Ingress's certificate. Don't expose the intake port with a `LoadBalancer` or `NodePort` Service: tokens and webhook secrets would cross the network in the clear. The agent enforces its side: it sends only to an `https://` URL, or over plain HTTP to its own pod or a Service in its cluster named `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`, and it never follows a redirect.
 
 Check it: browse to https://tidemark.example.com, sign in, and your name shows in the header. A user in a team limited to some namespaces sees only those on the Changes and Sources screens.
 

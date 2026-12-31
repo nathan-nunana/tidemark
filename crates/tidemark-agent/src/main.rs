@@ -45,7 +45,7 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 #[command(version)]
 struct Args {
     /// Base URL of the Tidemark server's intake. Must be https://, or http:// to
-    /// this pod or a Service in this cluster (<service>.<namespace>.svc).
+    /// this pod or a Service in this cluster (<service>.<namespace>.svc, or .svc.cluster.local).
     #[arg(long, env = "TIDEMARK_SERVER_URL")]
     server_url: String,
 

@@ -204,8 +204,15 @@ fn plain_http_allowed(url: &reqwest::Url) -> bool {
         return ip.is_loopback();
     }
     let name = host.trim_end_matches('.').to_ascii_lowercase();
-    // <service>.<namespace>.svc, then the cluster's domain if any.
-    name == "localhost" || name.split('.').skip(2).any(|label| label == "svc")
+    // <service>.<namespace>.svc, with or without the default cluster domain. A
+    // custom cluster domain could be a public name, so it needs https://.
+    let labels: Vec<&str> = name.split('.').collect();
+    name == "localhost"
+        || matches!(
+            labels.as_slice(),
+            [service, namespace, "svc"] | [service, namespace, "svc", "cluster", "local"]
+                if !service.is_empty() && !namespace.is_empty()
+        )
 }
 
 impl Server {
@@ -426,6 +433,10 @@ mod tests {
             "http://intake.tidemark.example.com",
             "http://svc.example.com",
             "http://intake.svc.example.com",
+            "http://intake.prod.svc.example.com",
+            "http://a.b.c.svc.example.com",
+            "http://a.b.c.svc",
+            "http://.tidemark.svc",
             "ftp://intake.tidemark.example.com",
             "intake.tidemark.example.com",
         ] {
