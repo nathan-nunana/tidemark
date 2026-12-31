@@ -4,6 +4,7 @@
 use axum::{
     Extension, Json, Router,
     extract::{Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    http::StatusCode,
     middleware,
     routing::{get, post},
 };
@@ -18,7 +19,7 @@ use super::{
 use crate::{
     app::AppState,
     auth::{self, Reader},
-    store::{AgentReport, Gap},
+    store::{AgentReport, Gap, TooManyClusters},
 };
 
 /// Kubernetes object names are at most 253 bytes; a cluster name is no
@@ -127,7 +128,11 @@ async fn heartbeat(
     let previous = state
         .store
         .heartbeat(&cluster, &report, OffsetDateTime::now_utc())
-        .await?;
+        .await
+        .map_err(|err| match err.downcast_ref::<TooManyClusters>() {
+            Some(too_many) => ApiError::new(StatusCode::FORBIDDEN, too_many.to_string()),
+            None => err.into(),
+        })?;
     Ok(Json(HeartbeatReply { previous }))
 }
 
@@ -167,7 +172,7 @@ mod tests {
     use crate::{
         api::testing::send,
         app::AppState,
-        store::{AgentReport, tests::memory_store},
+        store::{AgentReport, MAX_CLUSTERS, tests::memory_store},
     };
 
     fn beat(cluster: &str, token: Option<&str>) -> Request<Body> {
@@ -207,6 +212,28 @@ mod tests {
             body["error"],
             "the heartbeat is for cluster prod-eu-1, but this token writes for dev only"
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeats_add_at_most_max_clusters() {
+        let store = memory_store().await;
+        let now = OffsetDateTime::now_utc();
+        for n in 0..MAX_CLUSTERS {
+            store
+                .heartbeat(&format!("c{n}"), &AgentReport::default(), now)
+                .await
+                .unwrap();
+        }
+        let state = AppState::new(store, Some("dev".into()));
+        let (status, body) = send(state.clone(), beat("one-too-many", Some("dev"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"],
+            "Tidemark already has 1000 clusters, so a heartbeat can't add another"
+        );
+        // Clusters it already has keep beating.
+        let (status, _) = send(state, beat("c7", Some("dev"))).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

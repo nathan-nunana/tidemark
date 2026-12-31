@@ -126,6 +126,7 @@ async fn report(
         )));
     }
     let mut stored = Vec::with_capacity(reports.len());
+    let now = OffsetDateTime::now_utc();
     for (index, report) in reports.into_iter().enumerate() {
         ingester.check_cluster(Some(&report.cluster), &format!("report {}", index + 1))?;
         let names = [
@@ -155,7 +156,9 @@ async fn report(
             workload: name(&report.workload),
             service: name(&report.service),
             status: report.status.wire_name().to_owned(),
-            at: report.at,
+            // A report from the future would stay the workload's latest
+            // until that time came, hiding every real one after it.
+            at: report.at.min(now),
         });
     }
     let stored = state.store.record_health(&stored).await?;
@@ -318,6 +321,45 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_report_from_the_future_is_stored_as_now() {
+        let state = AppState::new(memory_store().await, Some("dev".into()));
+        let now = OffsetDateTime::now_utc();
+        let tomorrow = now + Duration::days(1);
+        let failing = json!([report(
+            "shop",
+            "checkout",
+            "failing",
+            "0 of 3 ready",
+            tomorrow
+        )]);
+        let (status, _) = send(state.clone(), post(&failing)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // A real report after it still counts.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let healthy = json!([report(
+            "shop",
+            "checkout",
+            "healthy",
+            "3 of 3 ready",
+            OffsetDateTime::now_utc()
+        )]);
+        let (status, _) = send(state.clone(), post(&healthy)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let request = Request::get("/v1/health-spans?since=1h")
+            .body(Body::empty())
+            .unwrap();
+        let (_, body) = send(state, request).await;
+        let span = &body["spans"][0];
+        let from = OffsetDateTime::parse(span["from"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!(from < tomorrow - Duration::hours(1), "{body}");
+        assert!(
+            span["to"].is_string(),
+            "the healthy report ended it: {body}"
+        );
     }
 
     #[tokio::test]

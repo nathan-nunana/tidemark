@@ -28,6 +28,16 @@ const MAX_REVISIONS: usize = 8;
 const MAX_KEY_BYTES: usize = 1024;
 /// Longest action, actor or target field; longer ones are cut.
 const MAX_NAME_BYTES: usize = 1024;
+/// Most clusters heartbeats may create. The shared `--ingest-token` can name
+/// any cluster, so without a limit one taken token could fill the Sources
+/// list and the gap checks with made-up clusters.
+pub const MAX_CLUSTERS: i64 = 1000;
+
+/// A heartbeat named a new cluster when there were already [`MAX_CLUSTERS`].
+#[derive(Debug, thiserror::Error)]
+#[error("Tidemark already has {MAX_CLUSTERS} clusters, so a heartbeat can't add another")]
+pub struct TooManyClusters;
+
 /// How stale a session's stored last use may get before a read updates it,
 /// so a busy user's reads don't each write.
 const LAST_USED_STEP: Duration = Duration::minutes(1);
@@ -1235,6 +1245,9 @@ impl Store {
     /// Records a heartbeat from the agent for `cluster` and returns the one
     /// before it. A heartbeat more than [`GAP_AFTER`] after the last records
     /// the time between them as a gap.
+    /// Stores a heartbeat and returns the one before, refusing with
+    /// [`TooManyClusters`] a new cluster once there are [`MAX_CLUSTERS`].
+    /// Counted inside the write lock, so heartbeats at once can't pass it.
     pub async fn heartbeat(
         &self,
         cluster: &str,
@@ -1248,6 +1261,14 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
         let previous = previous.map(from_unix_millis).transpose()?;
+        if previous.is_none() {
+            let clusters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+                .fetch_one(&mut *tx)
+                .await?;
+            if clusters >= MAX_CLUSTERS {
+                return Err(TooManyClusters.into());
+            }
+        }
         sqlx::query(
             "INSERT INTO agents (cluster, last_seen, audit, extra_permissions) \
              VALUES ($1, $2, $3, $4) \

@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- A health report dated in the future is stored at the time it arrived, and heartbeats create at most 1,000 clusters.
 - `/healthz` on the intake listener answers only `{"status": "ok"}`, without the version.
 - The server logs every 401 and 403 as a warning, with the listener, method and path, and a bearer token only as the start of its SHA-256, so wrong tokens and failed sign-ins can be alerted on.
 - A session unused for an hour ends, so leaving a group takes effect soon after someone stops using Tidemark. Sessions still last at most 12 hours.
