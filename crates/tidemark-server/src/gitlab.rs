@@ -132,10 +132,18 @@ impl Project {
     /// Whether `web_url` points at the project its path names, so a hook
     /// can't link a change to another project's page.
     /// Whether `link` is one of the project's pages: under its `web_url`,
-    /// then `/-/`, over HTTP or HTTPS.
+    /// then `/-/`, over HTTP or HTTPS, with no dot segment or backslash that
+    /// a browser would resolve to somewhere outside it.
     fn owns_link(&self, link: &str) -> bool {
         let base = self.web_url.trim().trim_end_matches('/');
-        (base.starts_with("https://") || base.starts_with("http://"))
+        let path = link.split(['?', '#']).next().unwrap_or(link);
+        let wanders = path.contains('\\')
+            || path.to_ascii_lowercase().contains("%2e")
+            || path
+                .split('/')
+                .any(|segment| segment == "." || segment == "..");
+        !wanders
+            && (base.starts_with("https://") || base.starts_with("http://"))
             && link
                 .get(..base.len() + 3)
                 .is_some_and(|start| start.eq_ignore_ascii_case(&format!("{base}/-/")))
@@ -464,6 +472,9 @@ pub(crate) mod tests {
             "https://phish.example.com/shop/payments/-/merge_requests/16",
             "https://gitlab.example.com:8443/search/api/-/merge_requests/16",
             "https://gitlab.example.com:8443/shop/payments-evil/-/merge_requests/16",
+            "https://gitlab.example.com:8443/shop/payments/-/../../../search/api/-/jobs/1",
+            "https://gitlab.example.com:8443/shop/payments/-/%2e%2e/%2E%2E/search/api",
+            "https://gitlab.example.com:8443/shop/payments/-/..\\..\\search",
             "javascript:alert(1)",
         ] {
             let mut hook = merge_hook();
