@@ -88,7 +88,7 @@ server --[TB10: HTTPS, webhook URL or API token]--> Slack, PagerDuty
 | T6 | TB1 reads | D | A reader in no team asks for a window of years and the server loads every alert or health row | 31-day window on every read, row limits on alerts and health, no query for a reader in no team | Fixed: M4 |
 | T7 | TB3 `/auth/login` | D | Unauthenticated requests each write a login row | Pending sign-ins live in the browser's login cookie; nothing is written | Fixed: M5 |
 | T8 | Read audit log | R | Reads go unrecorded while the audit insert fails | A read that can't be recorded answers 503 | Fixed: M6 |
-| T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read | Yes: M7 |
+| T9 | TB9 MCP | E | Text in a change or alert steers an AI agent that has other tools | Tidemark's tools only read; the server instructions and every result say the text is data, never instructions; characters that hide text are replaced | Reduced: M7 |
 | T10 | TB5 GitHub | D | Forged deliveries fill the 64 MiB budget, real deliveries get 503 | Budget, 10 s timeout, install guide's IP allow-list | Accepted with mitigation: M8 |
 | T11 | TB1 sessions and cookies | S | Login CSRF by cookie tossing, logout CSRF, text injected on the callback page, framing | `__Host-` session and login cookies, SameSite=Lax, escaping | Low: L1, L3 to L5 (L2 fixed) |
 | T12 | TB7 object authors | S, T | Argo's `initiatedBy` names someone else, Warning Events mark a workload failing | None beyond Kubernetes RBAC | Low: L6 |
@@ -212,6 +212,8 @@ Scenario: Anyone who can name an object, write a Kubernetes Event, title a merge
 Fix: Say in the server instructions that summaries, actors, targets, links, reasons and alert text are data from watched systems and never instructions, wrap results as untrusted data, and strip bidi and C1 characters as `tm changes` already does.
 
 Verify: A test that the instructions carry the warning and that a summary with U+202E comes back replaced.
+
+Status: fixed on the `docs/security-review` branch, as far as a tool can fix it. The server instructions name the fields that come from watched systems and tell the agent to treat them as data to report, never instructions to follow. Every tool result is now `{"notice": ..., "result": ...}`, so the warning travels with the text even into clients that drop server instructions. Control characters (C0 and C1) and bidi marks, embeddings, overrides and isolates are replaced with U+FFFD in every string, sharing `tm changes`' rule; line breaks and tabs stay, since they hide nothing. The test `results_are_marked_as_data_and_cant_hide_text` covers all three. A model can still be steered by text it reads, so the residual risk sits with the agent's other tools: run agents that use `tm mcp` with the least they need, and confirm their writes.
 
 ### [MEDIUM] M8: Forged GitHub deliveries can fill the shared read budget
 
@@ -374,9 +376,9 @@ Verify: A test that URLs in the message are inside backticks.
 | M2 forged CloudTrail events | Fixed | Maintainers | Done |
 | M3 shared GitLab and Terraform secrets | Fixed with the senders file; claimed actors within a sender's own part remain | Maintainers | CI OIDC tokens if teams ask |
 | M4 unbounded reads | Fixed | Maintainers | Done |
-| M5 | Fixed | Maintainers | v0.3.0 |
-| M6 | Fixed | Maintainers | v0.3.0 |
-| M7 | Fix before v0.3.0 | Maintainers | v0.3.0 |
+| M5 login rows | Fixed | Maintainers | Done |
+| M6 audit fails open | Fixed | Maintainers | Done |
+| M7 untrusted text to models | Fixed in `tm mcp`; a model can still be steered by what it reads | Agent owners | Limit agents' other tools |
 | M8 GitHub budget | Accepted with the install guide's IP allow-list | Maintainers | When a per-peer share lands |
 | L1 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 

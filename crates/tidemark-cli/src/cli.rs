@@ -311,15 +311,18 @@ fn inert(value: &mut Value) {
 
 pub fn clean(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
+        .map(|c| if hides(c) { '\u{FFFD}' } else { c })
         .collect()
+}
+
+/// Control characters, C0 and C1, and the bidirectional marks, embeddings,
+/// overrides and isolates, which can hide or reorder text around them.
+pub fn hides(c: char) -> bool {
+    let bidi = matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    );
+    c.is_control() || bidi
 }
 
 fn str_of(value: &Value) -> &str {

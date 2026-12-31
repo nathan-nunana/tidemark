@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `tm mcp` handed text from watched systems, which anyone who can name an object or raise an alert writes, to AI agents without saying so. Its instructions and every result now say that text is data, never instructions, and characters that hide or reorder text are replaced. Results are now `{"notice", "result"}`.
 - A signed-in read was answered even when it couldn't be written to the audit log. It now gets 503, so no read goes unrecorded.
 - Over HTTPS the login cookie is now `__Host-tidemark_login`, so a sibling subdomain can't plant its own sign-in in a user's browser.
 - Each `GET /auth/login`, signed in or not, wrote a row to the database. A sign-in waiting for the identity provider now lives in the browser's login cookie, and migration 0015 drops the `logins` table. Sign-ins started before the upgrade must start again.
