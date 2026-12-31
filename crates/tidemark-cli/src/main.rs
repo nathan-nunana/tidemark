@@ -61,7 +61,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     if let Err(reason) = run(Cli::parse()).await {
-        eprintln!("tm: {reason:#}");
+        eprintln!("tm: {}", cli::clean(&format!("{reason:#}")));
         std::process::exit(1);
     }
     Ok(())

@@ -71,10 +71,11 @@ pub async fn changes(api: &Api, args: Changes) -> Result<String, String> {
         ("actor", args.actor.clone()),
         ("limit", Some(args.limit.to_string())),
     ];
-    let body = api.get("/v1/changes", &present(query)).await?;
+    let mut body = api.get("/v1/changes", &present(query)).await?;
     if args.json {
         return Ok(pretty(&body));
     }
+    inert(&mut body);
     Ok(change_table(
         &args,
         &newest_first(list(&body, "changes").to_vec()),
@@ -91,18 +92,20 @@ pub async fn causes(api: &Api, args: Causes) -> Result<String, String> {
         Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => id.to_owned(),
         Some(name) => latest_alert(api, name).await?,
         None => {
-            let body = api.get("/v1/alerts", &[("since", DAY.into())]).await?;
+            let mut body = api.get("/v1/alerts", &[("since", DAY.into())]).await?;
             return Ok(if args.json {
                 pretty(&body)
             } else {
+                inert(&mut body);
                 alert_table(list(&body, "alerts"))
             });
         }
     };
-    let body = api.get(&format!("/v1/alerts/{id}/causes"), &[]).await?;
+    let mut body = api.get(&format!("/v1/alerts/{id}/causes"), &[]).await?;
     Ok(if args.json {
         pretty(&body)
     } else {
+        inert(&mut body);
         cause_list(&body)
     })
 }
@@ -294,6 +297,31 @@ fn cause_list(body: &Value) -> String {
     out
 }
 
+/// Replaces control characters and bidirectional overrides in every
+/// string, so text from watched systems can't move the cursor, clear lines
+/// or reorder what the terminal shows.
+fn inert(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = clean(text),
+        Value::Array(items) => items.iter_mut().for_each(inert),
+        Value::Object(fields) => fields.values_mut().for_each(inert),
+        _ => {}
+    }
+}
+
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn str_of(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -378,6 +406,32 @@ mod tests {
              Dec 30 11:05  Kubernetes  system:serviceaccount:kube-syst…  Deployment payments/api: image 1.36 → 1.37 (found late)\n\
              Dec 30 10:00  Argo CD     argocd                            Synced payments to 8f14e45f\n\
              \nShowing the newest 2. Use --limit for more, or narrow the window.\n"
+        );
+    }
+
+    #[test]
+    fn escape_codes_from_the_server_print_inert() {
+        let mut body = json!({"changes": [change(
+            "2026-12-30T10:00:00Z",
+            "kubernetes",
+            "ama\u{202E}nimda",
+            "ConfigMap a\u{1b}[2K\nforged row",
+        )]});
+        inert(&mut body);
+        let args = Changes {
+            since: "2h".into(),
+            limit: 50,
+            ..Changes::default()
+        };
+        let table = change_table(&args, list(&body, "changes"));
+        assert_eq!(table.lines().count(), 3, "{table}");
+        assert!(
+            !table.contains('\u{1b}') && !table.contains('\u{202E}'),
+            "{table}"
+        );
+        assert!(
+            table.ends_with("ama\u{FFFD}nimda  ConfigMap a\u{FFFD}[2K\u{FFFD}forged row\n"),
+            "{table}"
         );
     }
 
