@@ -917,8 +917,13 @@ impl Store {
             replicas,
         } in attributions
         {
+            // Ingest refuses a longer raw_ref, so no change could match it.
+            if raw_ref.len() > MAX_KEY_BYTES {
+                continue;
+            }
             without_nul(&mut raw_ref);
             without_nul(&mut actor);
+            cut(&mut actor, MAX_NAME_BYTES);
             let stored: Option<(String, String, Option<String>)> = sqlx::query_as(
                 "SELECT actor, kind, diff FROM change_events WHERE source = $1 AND raw_ref = $2",
             )

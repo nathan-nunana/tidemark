@@ -1,7 +1,7 @@
 //! `POST /v1/events`: agents and webhook bridges push batches of changes.
 //! `POST /v1/actors`: agents name who made changes they sent earlier.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -178,7 +178,7 @@ async fn actors(
     Extension(ingester): Extension<Ingester>,
     body: Result<Json<Vec<Attribution>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AttributeOutcome>), ApiError> {
-    let Json(attributions) =
+    let Json(mut attributions) =
         body.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     if attributions.is_empty() || attributions.len() > MAX_BATCH {
         return Err(ApiError::bad_request(format!(
@@ -186,7 +186,7 @@ async fn actors(
             attributions.len()
         )));
     }
-    for (index, attribution) in attributions.iter().enumerate() {
+    for (index, attribution) in attributions.iter_mut().enumerate() {
         let position = index + 1;
         if attribution.raw_ref.trim().is_empty() || attribution.actor.trim().is_empty() {
             return Err(ApiError::bad_request(format!(
@@ -201,6 +201,10 @@ async fn actors(
             ref_cluster(&attribution.raw_ref),
             &format!("actor {position}"),
         )?;
+        // As on POST /v1/events: a token in an actor is masked.
+        if let Cow::Owned(actor) = state.redactor.redact_identifier(&attribution.actor) {
+            attribution.actor = actor;
+        }
     }
     let outcome = state
         .store
@@ -498,6 +502,35 @@ pub(crate) mod tests {
         assert_eq!(
             stored_by_ref(&state.store, "k8s:0").await.actor,
             "kubernetes-admin"
+        );
+    }
+
+    #[tokio::test]
+    async fn actors_are_masked_and_bounded_as_on_ingest() {
+        let state = state(Some("dev")).await;
+        send(state.clone(), post(&batch(1), Some("dev"))).await;
+        let body = json!([
+            {"raw_ref": "k8s:0", "actor": "deploy glpat-aaaaaaaaaaaaaaaaaaaa"},
+            // Held until its change arrives, so it is cut before it is kept.
+            {"raw_ref": "k8s:later", "actor": "a".repeat(5000)},
+            // No stored change can have a raw_ref this long.
+            {"raw_ref": format!("k8s:{}", "r".repeat(2000)), "actor": "alice"},
+        ]);
+        let (status, reply) = send(state.clone(), post_actors(&body, Some("dev"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"attributed": 1, "pending": 1, "unchanged": 0})
+        );
+        assert_eq!(
+            stored_by_ref(&state.store, "k8s:0").await.actor,
+            "deploy [redacted]"
+        );
+        let later = incoming(Source::Kubernetes, "k8s:later", None);
+        send(state.clone(), post(&json!([later]), Some("dev"))).await;
+        assert_eq!(
+            stored_by_ref(&state.store, "k8s:later").await.actor.len(),
+            1024
         );
     }
 
