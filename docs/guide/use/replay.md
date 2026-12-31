@@ -1,0 +1,42 @@
+# Replay
+
+Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs 30 minutes of the incident in 30 seconds. With `--demo` it opens at the start of the sample incident; otherwise it opens at the present, so drag back to see what led up to it.
+
+## Colours
+
+Teal marks what you selected and what changed. Red and amber mark trouble, and the words beside them always say which:
+
+- **Failing**, in red: none of the workload's pods are ready.
+- **Affected**, in amber: only some pods are ready, or a rollout is stuck while its old pods still serve.
+- No colour: healthy. The card shows its normal state, such as "4 of 4 ready".
+
+The card's text gives the counts and the first Warning Event that explains them, such as `0 of 1 ready: Failed to pull image …`.
+
+A card that changed in the last 3 minutes of replay time gets a teal **Changed** tag with the time. Links between services come from the [services file](../alerts/service-links.md). A link is teal when it touches the selected card, and dashed red or amber when both ends are unhealthy, moving the way the failure spreads. While an alert fires, the links from the selected card to the alerting service are drawn thicker and the others fade.
+
+The timeline has a row of change markers, an **Alert** marker for each alert, and a row for each service that was unhealthy, coloured for as long as it was. Each marker names its sources, such as `GitLab+Argo+K8s` for a change that went from a merge to a rollout. Click a marker to jump to it and select the service it changed.
+
+## The banner
+
+The banner says, at the slider's time:
+
+- the alert's title and when it fired, and which services weren't healthy, while an alert fires;
+- which services weren't healthy and why, with no alert;
+- when the alert fired and resolved, how long it lasted, and the last change before it resolved, once it has resolved;
+- "All services are healthy" otherwise.
+
+If no agent reports health yet, it says so, and Replay shows changes without colours.
+
+## Then and now
+
+Click a card to see that service on the right. The table compares its status at the slider's time with its latest status, so you can tell whether something you're looking at is still broken. Under it is the last change to the service up to that time, with its diff and who made it. When a source can't say who made it, it reads "Who made it is unknown"; see [why the actor is unknown](changes.md#who-made-it).
+
+**Upstream changes** lists up to 3 recent changes to services this one depends on, with the path between them, such as `orders-db → checkout`. Click one to select it.
+
+## Likely causes
+
+While an alert fires, the panel above the map ranks the changes before it. The top 3 show, numbered, and the same numbers appear on the timeline markers. See [Likely causes](causes.md) for how to read them.
+
+## Share a moment
+
+**Copy link to this moment** copies a link that opens Replay at the slider's time with the same service selected. It works for anyone who can see those services, while the moment is still in the last 2 hours. An older link opens at the start of the window.

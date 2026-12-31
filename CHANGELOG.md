@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
-- User docs in `docs/guide`, built with mdBook by `just docs`: a quickstart that runs the demo in Docker and then watches a kind cluster, the EKS install, a page for each source and for explaining alerts, upgrading and troubleshooting. They replace `docs/install.md`, which now points to them. CI builds them and checks every link.
+- User docs in `docs/guide`, built with mdBook by `just docs`: a quickstart that runs the demo in Docker and then watches a kind cluster, the EKS install, a page for each source and for explaining alerts, upgrading and troubleshooting, and a guide to each screen: how to read Replay, change sets and their labels, why an actor is `unknown`, the points and reasons of a likely cause, Sources and Ask an agent. They replace `docs/install.md`, which now points to them. CI builds them and checks every link.
 - The agent's chart has a readiness probe: the agent is ready once the server accepts its first heartbeat, so `helm install` or `helm upgrade --wait` fails when it can't reach the server or is refused. `--ready-file` and `--check-ready` on the agent back it.
 
 ### Changed
