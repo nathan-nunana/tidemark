@@ -15,7 +15,7 @@ use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum_server::tls_rustls::RustlsConfig;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, StatefulSet},
     autoscaling::v2::HorizontalPodAutoscaler,
@@ -121,6 +121,24 @@ impl fmt::Debug for Args {
     }
 }
 
+/// The secret flags given on the command line, where `ps` shows them to
+/// everyone on the machine, each with the variable to set instead. A secret
+/// flag is one whose variable's value `--help` hides.
+fn secrets_on_command_line(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Vec<(String, String)> {
+    command
+        .get_arguments()
+        .filter(|arg| arg.is_hide_env_values_set())
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| {
+            let env = arg.get_env()?.to_string_lossy().into_owned();
+            Some((arg.get_long()?.to_owned(), env))
+        })
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -128,7 +146,15 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let args = Args::parse();
+    let command = Args::command();
+    let matches = command.clone().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    for (flag, env) in secrets_on_command_line(&command, &matches) {
+        tracing::warn!(
+            "--{flag} was given on the command line, where ps shows it to everyone on this \
+             machine; set {env} instead"
+        );
+    }
     anyhow::ensure!(
         !args.cluster.trim().is_empty(),
         "--cluster must not be blank"
@@ -402,6 +428,36 @@ fn watch_type<K: Watched>(w: Watch) -> std::pin::Pin<Box<dyn Future<Output = ()>
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn secrets_given_as_flags_are_named_with_their_variable() {
+        let command = <Args as clap::CommandFactory>::command();
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "tidemark-agent",
+                "--server-url",
+                "https://tm.test",
+                "--cluster",
+                "prod",
+                "--ingest-token",
+                "t",
+                "--hmac-key",
+                "k",
+            ])
+            .unwrap();
+        let named: Vec<_> = super::secrets_on_command_line(&command, &matches)
+            .into_iter()
+            .map(|(flag, env)| format!("--{flag} {env}"))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "--ingest-token TIDEMARK_INGEST_TOKEN",
+                "--hmac-key TIDEMARK_HMAC_KEY"
+            ]
+        );
+    }
 
     use super::Args;
 

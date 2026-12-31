@@ -9,7 +9,7 @@ mod mcp;
 
 use std::io::Write as _;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
@@ -55,6 +55,24 @@ struct Server {
 /// `just server` runs it.
 const LOCAL: &str = "http://127.0.0.1:7800";
 
+/// The secret flags given on the command line, where `ps` shows them to
+/// everyone on the machine, each with the variable to set instead. A secret
+/// flag is one whose variable's value `--help` hides.
+fn secrets_on_command_line(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Vec<(String, String)> {
+    command
+        .get_arguments()
+        .filter(|arg| arg.is_hide_env_values_set())
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| {
+            let env = arg.get_env()?.to_string_lossy().into_owned();
+            Some((arg.get_long()?.to_owned(), env))
+        })
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Stdout carries the output or the MCP protocol, so logs go to stderr.
@@ -62,7 +80,16 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
-    if let Err(reason) = run(Cli::parse()).await {
+    let command = Cli::command();
+    let matches = command.clone().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    for (flag, env) in secrets_on_command_line(&command, &matches) {
+        tracing::warn!(
+            "--{flag} was given on the command line, where ps shows it to everyone on this \
+             machine; set {env} instead"
+        );
+    }
+    if let Err(reason) = run(cli).await {
         eprintln!("tm: {}", cli::clean(&format!("{reason:#}")));
         std::process::exit(1);
     }
@@ -90,4 +117,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
     std::io::stdout().write_all(text.map_err(anyhow::Error::msg)?.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_given_as_a_flag_is_named_before_or_after_the_command() {
+        let command = Cli::command();
+        for argv in [["tm", "--token", "t", "mcp"], ["tm", "mcp", "--token", "t"]] {
+            let matches = command.clone().try_get_matches_from(argv).unwrap();
+            assert_eq!(
+                secrets_on_command_line(&command, &matches),
+                [("token".to_owned(), "TIDEMARK_TOKEN".to_owned())],
+                "{argv:?}"
+            );
+        }
+        let matches = command.clone().try_get_matches_from(["tm", "mcp"]).unwrap();
+        assert!(secrets_on_command_line(&command, &matches).is_empty());
+    }
 }

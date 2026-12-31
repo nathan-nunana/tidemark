@@ -51,6 +51,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The server, the agent and `tm` warn when a token, secret or database password is given as a flag, where `ps` shows it, and name the environment variable to set instead.
 - The agent refuses an `http://` server URL unless it is its own pod or a Service in its cluster named `<service>.<namespace>.svc`, and no longer follows redirects, so its token can't cross the network in the clear or be sent to another host. An agent set to `http://tidemark.tidemark:7801` must change to `http://tidemark.tidemark.svc:7801` before upgrading.
 - GitLab changes are keyed by project path instead of project ID, and pipeline links read `gitlab-pipeline:<host>/<project path>/<id>` on both GitLab and Terraform changes, so a hook or CI job can't borrow another project's keys or pipelines. A GitLab change keeps a link only when it points to one of its project's own pages. A redelivered hook from before the upgrade is stored once more, and changes stored before it don't join pipelines that arrive after it.
 - The server's chart takes `senders` or `ingestToken.existingSecret`, and needs one of them; the install guide now gives each cluster its own token.

@@ -362,7 +362,7 @@ Status: fixed on the `fix/audit-reader-names` branch. Slack posts send `unfurl_l
 ## 7. Hardening suggestions
 
 - Write `Debug` by hand for `AppState` and `OidcSettings`, which derive it over raw tokens and the client secret. Done on the `fix/audit-reader-names` branch: secrets print as `***`, and `debug_output_names_no_secret` checks both, with sign-in on.
-- Add `--*-file` variants for every secret flag, since flags show in `ps`.
+- Add `--*-file` variants for every secret flag, since flags show in `ps`. Done differently on the `fix/audit-reader-names` branch: every secret flag already has a variable whose value `--help` hides, and both charts pass every secret that way from a Kubernetes Secret, so file flags would be options no install uses. Instead the server, the agent and `tm` warn when a secret is given on the command line and name the variable to set, and the server's `--database-url` counts only when it holds a password.
 - Refuse secrets and tokens shorter than 32 bytes, and document that agent tokens need high entropy because their unsalted SHA-256 sits in a ConfigMap.
 - Limit the length of actor, action, target fields, links and diff size on ingest, and run the redactor over `actor`.
 - Add header-read timeouts, a concurrency limit and a per-client limit on failed auth to both listeners and the agent's audit webhook.

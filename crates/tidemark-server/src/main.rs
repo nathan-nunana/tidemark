@@ -20,7 +20,7 @@ mod ui;
 use std::{fmt, future::IntoFuture, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use tracing_subscriber::EnvFilter;
 
 /// Tidemark server: receives change events from agents and webhooks and
@@ -286,6 +286,44 @@ fn verifies_tls(url: &str) -> bool {
             ))
 }
 
+/// Parses the command line, warning about each secret given on it.
+fn parse_args() -> Args {
+    let command = Args::command();
+    let matches = command.clone().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    for (flag, env) in secrets_on_command_line(&command, &matches)
+        .into_iter()
+        // A SQLite path or a URL without a password is no secret.
+        .filter(|(flag, _)| {
+            flag != "database-url" || without_password(&args.database_url) != args.database_url
+        })
+    {
+        tracing::warn!(
+            "--{flag} was given on the command line, where ps shows it to everyone on this \
+             machine; set {env} instead"
+        );
+    }
+    args
+}
+
+/// The secret flags given on the command line, where `ps` shows them to
+/// everyone on the machine, each with the variable to set instead. A secret
+/// flag is one whose variable's value `--help` hides.
+fn secrets_on_command_line(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Vec<(String, String)> {
+    command
+        .get_arguments()
+        .filter(|arg| arg.is_hide_env_values_set())
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| {
+            let env = arg.get_env()?.to_string_lossy().into_owned();
+            Some((arg.get_long()?.to_owned(), env))
+        })
+        .collect()
+}
+
 // Written by hand so the ingest token never reaches a log line.
 impl fmt::Debug for Args {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -426,7 +464,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let mut args = Args::parse();
+    let mut args = parse_args();
     let oidc = args
         .oidc_issuer
         .as_deref()
@@ -696,6 +734,25 @@ mod tests {
         ] {
             assert_eq!(without_password(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn secrets_given_as_flags_are_named_with_their_variable() {
+        let command = <Args as clap::CommandFactory>::command();
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "tidemark",
+                "--intake-listen",
+                "0.0.0.0:7801",
+                "--alert-token",
+                "a",
+            ])
+            .unwrap();
+        assert_eq!(
+            super::secrets_on_command_line(&command, &matches),
+            [("alert-token".to_owned(), "TIDEMARK_ALERT_TOKEN".to_owned())]
+        );
     }
 
     #[test]
