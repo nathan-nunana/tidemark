@@ -297,6 +297,8 @@ Fix: Say in design.md that the Argo CD actor is Argo CD's claim, and consider sh
 
 Verify: Doc review.
 
+Status: fixed in the docs on the `fix/audit-reader-names` branch. design.md says the Argo CD actor is Argo CD's claim, who can forge it, and that whoever may create Events can mark a rolling-out workload affected and choose its text. The install guide says to keep patch on Applications to Argo CD and create on Events to controllers. The Sources screen already says "Who Argo CD says started the sync". I didn't record the actor as `argocd (as alice)`: in the usual case Argo CD sets the name from the signed-in user, and the change would break `who_changed` and actor filters for every honest sync. With the Kubernetes audit log on, who patched the Application could be checked against the claim; that is a larger change for later.
+
 ### [LOW] L7: Helm namespaces may include kube-system, and the agent has no memory limit
 
 Location: `deploy/helm/tidemark-agent/templates/rbac.yaml:57`, `deploy/helm/tidemark-agent/values.yaml` (`resources: {}`), `crates/tidemark-agent/src/helm.rs:48`.
@@ -392,7 +394,8 @@ Verify: A test that URLs in the message are inside backticks.
 | L3 logout origin | Fixed | Maintainers | Done |
 | L4 callback text | Fixed | Maintainers | Done |
 | L5 security headers | Fixed | Maintainers | Done |
-| L6 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
+| L6 Argo CD actor and Events | Documented; operators keep patch on Applications and create on Events narrow | Operators | Check the claim against the audit log if teams ask |
+| L7 to L11, hardening | Fix when convenient, most are small | Maintainers | v1.0 |
 
 ## What the reviewers need
 
