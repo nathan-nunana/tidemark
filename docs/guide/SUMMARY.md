@@ -39,6 +39,10 @@
 
 - [AI agents and tm](agents.md)
 
+# Run Tidemark
+
+- [Operations](operations.md)
+
 # Reference
 
 - [Server flags](reference/server.md)

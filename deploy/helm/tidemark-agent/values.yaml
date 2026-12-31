@@ -19,8 +19,8 @@ ingestToken:
   existingSecret: ""
   key: token
 
-# Secret holding the key ConfigMap values are hashed with: 32 bytes or more,
-# kept the same across restarts. Required. Create it with:
+# Secret holding the key ConfigMap values are hashed with: 32 bytes or more.
+# Required. A new key takes effect when the agent restarts. Create it with:
 #   kubectl create secret generic tidemark-hmac --from-literal=key=$(openssl rand -hex 32)
 hmacKey:
   existingSecret: ""

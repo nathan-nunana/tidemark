@@ -7,7 +7,7 @@
 | `--server-url` | `TIDEMARK_SERVER_URL` | Required. The server's intake URL. `https://`, or `http://` only to the agent's own pod or a Service in its cluster, such as `http://tidemark.tidemark.svc:7801`. Redirects aren't followed |
 | `--ingest-token` | `TIDEMARK_INGEST_TOKEN` | Required. This cluster's token, whose SHA-256 the server's senders file lists under the same `--cluster` |
 | `--cluster` | `TIDEMARK_CLUSTER` | Required. The name the cluster is shown under |
-| `--hmac-key` | `TIDEMARK_HMAC_KEY` | Required. 32 bytes or more, such as from `openssl rand -hex 32`, for the keyed hashes of ConfigMap values. Keep it the same across restarts, or every ConfigMap looks changed |
+| `--hmac-key` | `TIDEMARK_HMAC_KEY` | Required. 32 bytes or more, such as from `openssl rand -hex 32`, for the keyed hashes of ConfigMap values. The hashes stay in the agent's memory, so a new key takes effect at its next restart without marking anything changed |
 | `--audit-log-group` | `TIDEMARK_AUDIT_LOG_GROUP` | Optional. An EKS cluster's CloudWatch Logs group, such as `/aws/eks/prod/cluster`, to name who made each change. Needs the cluster's `audit` log type on, and `logs:FilterLogEvents` on the group |
 | `--audit-listen` | `TIDEMARK_AUDIT_LISTEN` | Optional. An address to take audit events on over HTTPS as the API server's audit webhook, such as `0.0.0.0:7900`. Needs the three flags below. See [a cluster that isn't on EKS](../install/another-cluster.md#a-cluster-that-isnt-on-eks) |
 | `--audit-token` | `TIDEMARK_AUDIT_TOKEN` | The bearer token the audit webhook sends, set as the user token in the webhook config |
