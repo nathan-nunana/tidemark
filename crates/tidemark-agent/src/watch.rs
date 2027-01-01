@@ -64,6 +64,7 @@ struct Known {
     compared: Value,
     service: Option<String>,
     resource_version: Option<String>,
+    uid: Option<String>,
 }
 
 impl<K: Watched> Collector for Tracker<K> {
@@ -146,6 +147,7 @@ impl<K: Watched> Tracker<K> {
             compared: object.compared(&self.hasher),
             service: object.labels().get(SERVICE_LABEL).cloned(),
             resource_version: object.resource_version(),
+            uid: object.meta().uid.clone(),
         }
     }
 
@@ -202,6 +204,7 @@ impl<K: Watched> Tracker<K> {
         meta.namespace = Some(namespace.to_owned()).filter(|ns| !ns.is_empty());
         meta.name = Some(name.to_owned());
         meta.resource_version.clone_from(&gone.resource_version);
+        meta.uid.clone_from(&gone.uid);
         meta.labels = gone
             .service
             .clone()
@@ -256,7 +259,7 @@ impl<K: Watched> Tracker<K> {
                 &self.cluster,
                 &resource_type,
                 &qualified,
-                &object.resource_version().unwrap_or_default(),
+                &version(object, action),
                 action == "delete",
             ),
             revisions,
@@ -265,18 +268,25 @@ impl<K: Watched> Tracker<K> {
     }
 }
 
+/// What a change's key names the object at: its `resourceVersion`, or for a
+/// delete its UID, because the audit event of a delete usually names only
+/// that.
+fn version<K: Watched>(object: &K, action: &str) -> String {
+    let version = if action == "delete" {
+        object.meta().uid.clone()
+    } else {
+        object.resource_version()
+    };
+    version.unwrap_or_default()
+}
+
 /// The key the server dedupes a Kubernetes change on. The audit reader builds
-/// the same key, so an actor finds its change.
-pub fn raw_ref(
-    cluster: &str,
-    kind: &str,
-    qualified: &str,
-    resource_version: &str,
-    deleted: bool,
-) -> String {
+/// the same key, so an actor finds its change. `version` is the object's
+/// `resourceVersion`, or its UID when `deleted`.
+pub fn raw_ref(cluster: &str, kind: &str, qualified: &str, version: &str, deleted: bool) -> String {
     let suffix = if deleted { "/deleted" } else { "" };
     let qualified = key_safe(qualified);
-    format!("k8s:{cluster}/{kind}/{qualified}/{resource_version}{suffix}")
+    format!("k8s:{cluster}/{kind}/{qualified}/{version}{suffix}")
 }
 
 /// `part` as it can go in a `raw_ref`. The server refuses a `raw_ref` that
@@ -404,6 +414,7 @@ mod tests {
         d.metadata.name = Some("payments".into());
         d.metadata.namespace = Some("shop".into());
         d.metadata.resource_version = Some(rv.into());
+        d.metadata.uid = Some("uid-payments".into());
         d.metadata.labels = Some([(SERVICE_LABEL.to_owned(), "payments".to_owned())].into());
         d
     }
@@ -515,6 +526,7 @@ mod tests {
     fn relist_reports_differences_as_found_late() {
         let mut cart = named(deployment("cart:1.0", 2), "1");
         cart.metadata.name = Some("cart".into());
+        cart.metadata.uid = Some("uid-cart".into());
         let mut tracker = listed(vec![named(deployment("payments:1.42", 3), "1"), cart]);
 
         let mut search = named(deployment("search:1.0", 1), "9");
@@ -546,7 +558,10 @@ mod tests {
         let delete = found.iter().find(|c| c.action == "delete").unwrap();
         assert_eq!(delete.occurred_at, NOW);
         assert_eq!(delete.service.as_deref(), Some("payments"));
-        assert_eq!(delete.raw_ref, "k8s:kind/Deployment/shop/cart/1/deleted");
+        assert_eq!(
+            delete.raw_ref,
+            "k8s:kind/Deployment/shop/cart/uid-cart/deleted"
+        );
 
         // The next list finds nothing new.
         let mut search = named(deployment("search:1.0", 1), "9");
@@ -621,7 +636,11 @@ mod tests {
         assert_eq!(change.action, "delete");
         assert_eq!(change.summary, "Deployment shop/payments: deleted");
         assert!(change.diff.is_none());
-        assert!(change.raw_ref.ends_with("/deleted"));
+        // Keyed by UID, the one thing a delete's audit event always names.
+        assert_eq!(
+            change.raw_ref,
+            "k8s:kind/Deployment/shop/payments/uid-payments/deleted"
+        );
     }
 
     #[test]
