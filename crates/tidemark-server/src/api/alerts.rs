@@ -39,7 +39,9 @@ const SERVICE_LABELS: [&str; 3] = ["service", "app_kubernetes_io_name", "app"];
 /// Prometheus Operator labels every series it scrapes with the target's
 /// `endpoint` and `service`, so on such an alert `service` names the exporter
 /// that reported it, such as kube-state-metrics or node-exporter. Its service
-/// comes from the workload kube-state-metrics names instead, if any.
+/// comes from the workload kube-state-metrics names instead, if any. So does
+/// an alert about a pod's container, as some rules sum without `endpoint` but
+/// keep the reporting target's `service`, such as the kubelet's.
 const SCRAPED_SERVICE_LABELS: [&str; 3] = ["deployment", "statefulset", "daemonset"];
 
 /// `POST /v1/alerts`, which the intake listener serves too.
@@ -179,7 +181,10 @@ fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, St
             || name.clone(),
             |text| masked_text(state, text, MAX_SUMMARY_CHARS),
         );
-    let service_labels: &[&str] = if incoming.labels.contains_key("endpoint") {
+    let labels = &incoming.labels;
+    let scraped = labels.contains_key("endpoint")
+        || (labels.contains_key("pod") && labels.contains_key("container"));
+    let service_labels: &[&str] = if scraped {
         &SCRAPED_SERVICE_LABELS
     } else {
         &SERVICE_LABELS
@@ -459,6 +464,17 @@ mod tests {
             alert["fingerprint"] = json!(name);
             alert
         };
+        // CPUThrottlingHigh sums without endpoint but keeps the kubelet's
+        // service; it names a pod's container, so `service` is still the
+        // target that reported it.
+        let mut throttled = incoming(
+            "firing",
+            &json!({"alertname": "CPUThrottlingHigh",
+            "cluster": "contabo", "severity": "info", "namespace": "craverite",
+            "service": "kube-prometheus-stack-kubelet", "instance": "37.60.234.56:10250",
+            "pod": "craverite-787545b57f-tsbrs", "container": "cron"}),
+        );
+        throttled["fingerprint"] = json!("CPUThrottlingHigh");
         let alerts = json!({"status": "firing", "alerts": [
             scraped("KubeDeploymentReplicasMismatch",
                 json!({"namespace": "craverite", "deployment": "craverite"})),
@@ -469,6 +485,7 @@ mod tests {
             // A rule that sums by service keeps no endpoint, and there
             // `service` is the metric's own label.
             incoming("firing", &json!({"alertname": "HighErrorRate", "service": "checkout"})),
+            throttled,
         ]});
         let (status, body) = send(state.clone(), post(Some("alerts"), &alerts)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -480,6 +497,7 @@ mod tests {
         assert_eq!(
             services,
             BTreeMap::from([
+                ("CPUThrottlingHigh".to_owned(), Value::Null),
                 ("HighErrorRate".to_owned(), json!("checkout")),
                 (
                     "KubeDeploymentReplicasMismatch".to_owned(),

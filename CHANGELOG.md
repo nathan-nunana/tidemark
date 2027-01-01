@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Container alerts such as CPUThrottlingHigh no longer land on the kubelet. Their rules sum without the `endpoint` label but keep the `service` of the kubelet that reported the container, so 0.4.2's fix for exporters missed them. An alert naming a `pod` and a `container` now takes its service from its workload label, and has none without one.
+
 ## [0.4.4] - 2027-01-01
 
 ### Added
