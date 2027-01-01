@@ -75,10 +75,12 @@ github:
   key: webhook-secret
 
 # Alertmanager and Grafana webhooks. Secret holding the bearer token they
-# send to /v1/alerts.
+# send to /v1/alerts. staleHours ends an alert they stop sending, such as one
+# lost when Alertmanager restarts; set it well above their repeat_interval.
 alerts:
   existingSecret: ""
   key: token
+  staleHours: ""
 
 # Terraform applies from CI. Secret holding one bearer token CI sends to
 # /v1/terraform/applies, which posts for any AWS account; prefer a token per

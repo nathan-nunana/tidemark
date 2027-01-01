@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `--alert-stale-hours` (chart value `alerts.staleHours`) ends an open Alertmanager or Grafana alert that hasn't been sent again for that many hours, at when it was last sent. Both resend a firing alert every repeat interval, so an alert that stops coming lost its resolution, as when Alertmanager restarts before sending it. Off unless set.
+
 ## [0.4.3] - 2027-01-01
 
 ### Fixed
