@@ -36,6 +36,11 @@ pub(super) const MAX_SUMMARY_CHARS: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
 /// Labels that can name the service an alert is about, in order.
 const SERVICE_LABELS: [&str; 3] = ["service", "app_kubernetes_io_name", "app"];
+/// Prometheus Operator labels every series it scrapes with the target's
+/// `endpoint` and `service`, so on such an alert `service` names the exporter
+/// that reported it, such as kube-state-metrics or node-exporter. Its service
+/// comes from the workload kube-state-metrics names instead, if any.
+const SCRAPED_SERVICE_LABELS: [&str; 3] = ["deployment", "statefulset", "daemonset"];
 
 /// `POST /v1/alerts`, which the intake listener serves too.
 pub fn receive_routes(state: &AppState) -> Router<AppState> {
@@ -174,7 +179,12 @@ fn alert(state: &AppState, source: &str, incoming: Incoming) -> Result<Alert, St
             || name.clone(),
             |text| masked_text(state, text, MAX_SUMMARY_CHARS),
         );
-    let service = SERVICE_LABELS
+    let service_labels: &[&str] = if incoming.labels.contains_key("endpoint") {
+        &SCRAPED_SERVICE_LABELS
+    } else {
+        &SERVICE_LABELS
+    };
+    let service = service_labels
         .iter()
         .find_map(|key| incoming.labels.get(*key))
         .map(name_of)
@@ -352,7 +362,7 @@ pub(super) fn visible(scope: &Scope, alert: &Alert) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use axum::{
         body::Body,
@@ -429,6 +439,57 @@ mod tests {
         }
         let (status, _) = send(state().await, get("/v1/alerts?since=31d", None)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_scraped_alert_is_about_its_workload_not_the_exporter() {
+        // Prometheus Operator labels every scraped series with the target's
+        // endpoint and service, so on these `service` names an exporter.
+        let state = state().await;
+        let scraped = |name: &str, extra: Value| {
+            let mut labels = json!({"alertname": name, "cluster": "contabo",
+                "severity": "warning", "endpoint": "http",
+                "service": "kube-prometheus-stack-kube-state-metrics",
+                "job": "kube-state-metrics", "container": "kube-state-metrics",
+                "pod": "kube-prometheus-stack-kube-state-metrics-6b8d9c7f5-x2x4q"});
+            for (key, value) in extra.as_object().unwrap() {
+                labels[key] = value.clone();
+            }
+            let mut alert = incoming("firing", &labels);
+            alert["fingerprint"] = json!(name);
+            alert
+        };
+        let alerts = json!({"status": "firing", "alerts": [
+            scraped("KubeDeploymentReplicasMismatch",
+                json!({"namespace": "craverite", "deployment": "craverite"})),
+            scraped("KubeJobFailed",
+                json!({"namespace": "databases", "job_name": "pg-dump-29979450"})),
+            scraped("NodeRebootRequired", json!({"namespace": "monitoring",
+                "service": "kube-prometheus-stack-prometheus-node-exporter"})),
+            // A rule that sums by service keeps no endpoint, and there
+            // `service` is the metric's own label.
+            incoming("firing", &json!({"alertname": "HighErrorRate", "service": "checkout"})),
+        ]});
+        let (status, body) = send(state.clone(), post(Some("alerts"), &alerts)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let services: BTreeMap<String, Value> = listed(state, None)
+            .await
+            .into_iter()
+            .map(|a| (a["name"].as_str().unwrap().to_owned(), a["service"].clone()))
+            .collect();
+        assert_eq!(
+            services,
+            BTreeMap::from([
+                ("HighErrorRate".to_owned(), json!("checkout")),
+                (
+                    "KubeDeploymentReplicasMismatch".to_owned(),
+                    json!("craverite")
+                ),
+                // No label names a workload the agent watches: no service.
+                ("KubeJobFailed".to_owned(), Value::Null),
+                ("NodeRebootRequired".to_owned(), Value::Null),
+            ])
+        );
     }
 
     #[tokio::test]

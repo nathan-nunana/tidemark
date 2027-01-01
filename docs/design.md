@@ -208,7 +208,7 @@ When an alert arrives, Tidemark ranks the change sets before it using simple rul
 Alertmanager and Grafana post their webhook format to `/v1/alerts` on the intake listener, with `Authorization: Bearer` and the token from `--alert-token`. It is a separate token from the ingest token, so an alerting tool can't post changes. Grafana's format is Alertmanager's with a few more fields; `orgId` tells them apart. Tidemark keeps, from each alert:
 
 - the `alertname` label as its name, and the `summary` or `description` annotation as its summary, with credentials masked and cut to 1024 characters;
-- the labels `severity`, `cluster`, `namespace` and `aws_account`, and the service from the first of `service`, `app_kubernetes_io_name` and `app`, masked like a change's target names;
+- the labels `severity`, `cluster`, `namespace` and `aws_account`, and the service from the first of `service`, `app_kubernetes_io_name` and `app`, masked like a change's target names. On an alert with an `endpoint` label, which Prometheus Operator puts on every series it scrapes, `service` names the exporter that reported it, such as kube-state-metrics or node-exporter, so the service is the first of `deployment`, `statefulset` and `daemonset` instead, and none when it has none of them;
 - `generatorURL` when it is an http or https address;
 - its start, and its end once a resolved notification arrives.
 
