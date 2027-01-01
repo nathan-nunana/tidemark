@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-01
+
+### Fixed
+
+- Deleting a Deployment, Service, ConfigMap or other watched object now names who did it. Most kinds answer a delete with a status that names only the object's UID, not its `resourceVersion`, so the audit event never matched and the actor stayed `unknown`. Deletes are now matched on the UID.
+- Alerts from kube-prometheus-stack no longer land on the exporter that reported them. Prometheus Operator labels every scraped series with the target's `endpoint` and `service`, so a failed Job showed on kube-state-metrics and a host alert on node-exporter. With an `endpoint` label, an alert's service now comes from its `deployment`, `statefulset` or `daemonset` label, and is left out without one.
+
 ## [0.4.1] - 2027-01-01
 
 ### Changed

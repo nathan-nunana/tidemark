@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.1 to 0.4.2
+
+Upgrade the server and the agents, in either order. There is no migration. Alerts stored before the upgrade keep the service they were stored with; only new alerts take theirs from the workload labels.
+
 ## From 0.4.0 to 0.4.1
 
 Upgrade the server with the new image tag. Nothing else changes: there is no migration, and 0.4.0 agents keep working with it.
