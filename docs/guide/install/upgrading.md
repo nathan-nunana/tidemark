@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.2 to 0.4.3
+
+Upgrade the server. The agents don't change. The server runs a migration when it starts, which ends each alert left firing after a newer copy of the same alert, as happens when Prometheus restarts.
+
 ## From 0.4.1 to 0.4.2
 
 Upgrade the server and the agents, in either order. There is no migration. Alerts stored before the upgrade keep the service they were stored with; only new alerts take theirs from the workload labels.
