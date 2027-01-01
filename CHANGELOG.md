@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Replay's timeline no longer turns solid red when several alerts fire at once. Each alert drew its own light band, so overlapping alerts stacked until the whole window looked failing. The time any alert was firing is now shaded once.
 - An alert no longer stays firing for ever after Prometheus restarts. A restart fires a still-true alert again with a new start time, and the first copy never got its resolution, so Replay kept marking its service failing. An alert that fires again now ends the earlier copy when the new one starts, and upgrading ends the copies already left open this way.
 
 ## [0.4.2] - 2027-01-01
