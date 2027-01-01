@@ -78,12 +78,17 @@ rules:
     resources:
       - group: ""
         resources: [secrets, configmaps]
+  # Only the kinds the agent reads, so no credential-bearing subresource, such as
+  # serviceaccounts/token, is ever sent with its response.
   - level: RequestResponse
     verbs: [create, update, patch, delete]
     resources:
       - group: ""
+        resources: [services, nodes]
       - group: apps
+        resources: [deployments, deployments/scale, statefulsets, statefulsets/scale, daemonsets]
       - group: autoscaling
+        resources: [horizontalpodautoscalers]
   - level: None
 ```
 
