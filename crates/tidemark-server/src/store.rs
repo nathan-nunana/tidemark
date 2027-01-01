@@ -680,7 +680,8 @@ impl Store {
     }
 
     /// Stores alerts. A repeat of one already stored changes nothing,
-    /// except that the first one to say it resolved sets when. Returns how
+    /// except that the first one to say it resolved sets when. A copy that
+    /// starts later ends any open earlier copy when it starts. Returns how
     /// many were new or newly resolved.
     pub async fn record_alerts(&self, alerts: &[Alert]) -> anyhow::Result<u64> {
         let mut tx = self.begin_write().await?;
@@ -721,6 +722,22 @@ impl Store {
             .bind(&alert.url)
             .bind(unix_millis(alert.started_at))
             .bind(alert.ended_at.map(unix_millis))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            // One fingerprint fires once at a time, so a later copy means an
+            // earlier one ended, even if its resolution never came, as when
+            // Prometheus restarts and fires a still-true alert again.
+            changed += sqlx::query(
+                "UPDATE alerts SET ended_at = (SELECT MIN(later.started_at) FROM alerts later \
+                 WHERE later.source = alerts.source AND later.fingerprint = alerts.fingerprint \
+                 AND later.started_at > alerts.started_at) \
+                 WHERE source = $1 AND fingerprint = $2 AND ended_at IS NULL \
+                 AND started_at < (SELECT MAX(started_at) FROM alerts \
+                 WHERE source = $1 AND fingerprint = $2)",
+            )
+            .bind(&alert.source)
+            .bind(&alert.fingerprint)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -2694,6 +2711,111 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_ends_alerts_left_open_by_a_later_copy() {
+        let store = memory_store().await;
+        let [first, again, end] = [
+            datetime!(2026-12-30 05:30 UTC),
+            datetime!(2026-12-30 13:04 UTC),
+            datetime!(2026-12-30 13:05 UTC),
+        ];
+        // Stored as before the fix: the first copy is still open.
+        for (fingerprint, started, ended) in [
+            ("a1", first, None),
+            ("a1", again, Some(end)),
+            ("other", first, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO alerts (source, fingerprint, name, summary, started_at, ended_at) \
+                 VALUES ('alertmanager', $1, 'OrdersDown', 's', $2, $3)",
+            )
+            .bind(fingerprint)
+            .bind(unix_millis(started))
+            .bind(ended.map(unix_millis))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/sqlite/0019_end_refired_alerts.sql"
+        ))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let mut ends: Vec<_> = store
+            .alerts_between(first, end, &Scope::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.alert.fingerprint, a.alert.started_at, a.alert.ended_at))
+            .collect();
+        ends.sort();
+        assert_eq!(
+            ends,
+            [
+                ("a1".to_owned(), first, Some(again)),
+                ("a1".to_owned(), again, Some(end)),
+                ("other".to_owned(), first, None),
+            ]
+        );
+        assert_eq!(
+            include_str!("../migrations/sqlite/0019_end_refired_alerts.sql"),
+            include_str!("../migrations/postgres/0019_end_refired_alerts.sql"),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alert_that_fires_again_ends_the_earlier_copy() {
+        // After a restart, Prometheus fires a still-true alert again with a
+        // new start, and no resolution ever comes for the first copy.
+        let store = memory_store().await;
+        let first = datetime!(2026-12-30 05:30 UTC);
+        let again = datetime!(2026-12-30 13:04 UTC);
+        let end = datetime!(2026-12-30 13:05 UTC);
+        store
+            .record_alerts(&[alert("a1", first, None), alert("other", first, None)])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .record_alerts(&[alert("a1", again, Some(end))])
+                .await
+                .unwrap(),
+            2,
+            "the new copy, and the first one ending"
+        );
+        // A late firing message for an older copy is ended as it arrives.
+        let older = datetime!(2026-12-30 04:00 UTC);
+        store
+            .record_alerts(&[alert("a1", older, None)])
+            .await
+            .unwrap();
+
+        let found = store.alerts_between(older, end, &Scope::All).await.unwrap();
+        let mut ends: Vec<_> = found
+            .iter()
+            .map(|a| {
+                (
+                    a.alert.fingerprint.as_str(),
+                    a.alert.started_at,
+                    a.alert.ended_at,
+                )
+            })
+            .collect();
+        ends.sort();
+        assert_eq!(
+            ends,
+            [
+                ("a1", older, Some(first)),
+                ("a1", first, Some(again)),
+                ("a1", again, Some(end)),
+                ("other", first, None),
+            ]
         );
     }
 
