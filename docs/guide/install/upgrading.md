@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.4 to 0.4.5
+
+Upgrade the server. The agents don't change, and there is no migration. Container alerts stored before the upgrade keep the service they were stored with; only new ones take theirs from the workload labels.
+
 ## From 0.4.3 to 0.4.4
 
 Upgrade the server. The agents don't change. The server runs a migration when it starts, which counts every open alert as sent at that moment. To end alerts that Alertmanager or Grafana stop sending, set `alerts.staleHours` well above their repeat interval; alerts already stale end that many hours after the upgrade.

@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.5] - 2027-01-01
+
 ### Fixed
 
 - Container alerts such as CPUThrottlingHigh no longer land on the kubelet. Their rules sum without the `endpoint` label but keep the `service` of the kubelet that reported the container, so 0.4.2's fix for exporters missed them. An alert naming a `pod` and a `container` now takes its service from its workload label, and has none without one.
@@ -179,7 +181,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/nathan-nunana/tidemark/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/nathan-nunana/tidemark/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nathan-nunana/tidemark/compare/v0.4.1...v0.4.2
