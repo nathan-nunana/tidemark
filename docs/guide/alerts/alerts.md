@@ -22,6 +22,8 @@ receivers:
             credentials_file: /etc/tidemark/token
 ```
 
+Alertmanager sends a firing alert again at every `repeat_interval`, 4 hours by default. If it restarts before an alert resolves, the resolution never comes and the alert stays firing in Tidemark. To end such alerts, set `alerts.staleHours` well above the repeat interval, such as `--set alerts.staleHours=12`. An alert not sent for that long ends at when it was last sent. The same applies to Grafana, which repeats on its notification policy's interval.
+
 In Grafana, add a **Webhook** contact point with that URL, method POST, and the token under **Authorization header credentials**, with scheme `Bearer`.
 
 For PagerDuty, add a **Generic Webhook (v3)** under **Integrations → Generic Webhooks**, with the URL `https://intake.tidemark.example.com/v1/alerts/pagerduty`, the scope you want, and the events **incident.triggered**, **incident.resolved** and **incident.reopened**. Copy the signing secret PagerDuty shows once, and give it to the server:

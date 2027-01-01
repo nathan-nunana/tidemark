@@ -175,6 +175,16 @@ struct Args {
     #[arg(long, env = "TIDEMARK_SOURCE_RETENTION", value_delimiter = ',')]
     source_retention: Vec<retention::SourceDays>,
 
+    /// Hours after which an open Alertmanager or Grafana alert that hasn't
+    /// been sent again ends, at when it was last sent. Both resend a firing
+    /// alert every repeat interval, so set this well above that interval.
+    #[arg(
+        long,
+        env = "TIDEMARK_ALERT_STALE_HOURS",
+        value_parser = clap::value_parser!(u16).range(1..=720)
+    )]
+    alert_stale_hours: Option<u16>,
+
     /// OIDC issuer URL. With the other --oidc flags, --public-url and
     /// --teams-file, reads need a sign-in and --listen may be any address.
     #[arg(
@@ -403,6 +413,7 @@ impl fmt::Debug for Args {
             .field("cloudtrail_backfill_days", &self.cloudtrail_backfill_days)
             .field("retention_days", &self.retention_days)
             .field("source_retention", &self.source_retention)
+            .field("alert_stale_hours", &self.alert_stale_hours)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_client_id", &self.oidc_client_id)
             .field(
@@ -570,7 +581,11 @@ async fn main() -> anyhow::Result<()> {
 
     state.cloudtrail = spawn_cloudtrail(&args, &store, &state.redactor);
 
-    tokio::spawn(expire_old_changes(store.clone(), state.retention.clone()));
+    tokio::spawn(expire_old_changes(
+        store.clone(),
+        state.retention.clone(),
+        args.alert_stale_hours,
+    ));
     state.notifier = notifier(&mut args)?;
     if state.notifier.is_some() {
         tokio::spawn(notify::run(state.clone()));
@@ -714,7 +729,11 @@ fn notifier(args: &mut Args) -> anyhow::Result<Option<Arc<notify::Notifier>>> {
     Ok(Some(Arc::new(notifier)))
 }
 
-async fn expire_old_changes(store: store::Store, retention: Arc<retention::Retention>) {
+async fn expire_old_changes(
+    store: store::Store,
+    retention: Arc<retention::Retention>,
+    alert_stale_hours: Option<u16>,
+) {
     let mut every_hour = tokio::time::interval(std::time::Duration::from_hours(1));
     loop {
         every_hour.tick().await;
@@ -731,6 +750,16 @@ async fn expire_old_changes(store: store::Store, retention: Arc<retention::Reten
         let now = time::OffsetDateTime::now_utc();
         if let Err(err) = store.expire_sessions(now, now - auth::SESSION_IDLE).await {
             tracing::error!(error = format!("{err:#}"), "could not expire sessions");
+        }
+        if let Some(hours) = alert_stale_hours {
+            let cutoff = now - time::Duration::hours(i64::from(hours));
+            match store.end_silent_alerts(cutoff).await {
+                Ok(0) => {}
+                Ok(ended) => tracing::info!(ended, "ended alerts no longer sent"),
+                Err(err) => {
+                    tracing::error!(error = format!("{err:#}"), "could not end stale alerts");
+                }
+            }
         }
     }
 }

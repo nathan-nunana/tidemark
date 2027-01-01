@@ -51,6 +51,8 @@ Once an hour the server deletes changes older than `retentionDays`, or the day c
 - health reports, except each workload's latest, so a workload that is still failing keeps showing as failing;
 - agents' answers on the Ask an agent screen, at the shortest cutoff of any source, since an answer can quote any of them.
 
+With `alerts.staleHours` set, the same hourly run ends Alertmanager and Grafana alerts that haven't been sent for that long. See [Alerts](alerts/alerts.md).
+
 SQLite reuses the space deleted rows leave but doesn't give it back, so the file stays at its largest size. Size the volume for your busiest retention window.
 
 ## Rotate tokens and keys

@@ -686,6 +686,7 @@ impl Store {
     pub async fn record_alerts(&self, alerts: &[Alert]) -> anyhow::Result<u64> {
         let mut tx = self.begin_write().await?;
         let mut changed = 0;
+        let sent_at = unix_millis(OffsetDateTime::now_utc());
         for alert in alerts {
             let mut alert = alert.clone();
             [
@@ -725,6 +726,18 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            // A repeat still says the alert is firing, so it counts as sent
+            // even though it changes nothing else.
+            sqlx::query(
+                "UPDATE alerts SET last_sent_at = $1 \
+                 WHERE source = $2 AND fingerprint = $3 AND started_at = $4",
+            )
+            .bind(sent_at)
+            .bind(&alert.source)
+            .bind(&alert.fingerprint)
+            .bind(unix_millis(alert.started_at))
+            .execute(&mut *tx)
+            .await?;
             // One fingerprint fires once at a time, so a later copy means an
             // earlier one ended, even if its resolution never came, as when
             // Prometheus restarts and fires a still-true alert again.
@@ -744,6 +757,26 @@ impl Store {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// Ends each open Alertmanager or Grafana alert last sent before
+    /// `cutoff`, at when it was last sent. Both send a firing alert again at
+    /// every repeat interval, so one that stops coming lost its resolution,
+    /// as when Alertmanager restarts. PagerDuty sends no repeats. Returns
+    /// how many ended.
+    pub async fn end_silent_alerts(&self, cutoff: OffsetDateTime) -> anyhow::Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let ended = sqlx::query(
+            "UPDATE alerts SET ended_at = last_sent_at \
+             WHERE ended_at IS NULL AND source IN ('alertmanager', 'grafana') \
+             AND last_sent_at < $1",
+        )
+        .bind(unix_millis(cutoff))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(ended)
     }
 
     /// What a channel was told about an alert so far, latest check first.
@@ -2767,6 +2800,73 @@ pub(crate) mod tests {
             include_str!("../migrations/sqlite/0019_end_refired_alerts.sql"),
             include_str!("../migrations/postgres/0019_end_refired_alerts.sql"),
         );
+    }
+
+    #[tokio::test]
+    async fn an_alert_no_longer_sent_ends_when_it_was_last_sent() {
+        let store = memory_store().await;
+        let start = datetime!(2026-12-30 05:30 UTC);
+        let mut paged = alert("incident", start, None);
+        paged.source = "pagerduty".into();
+        store
+            .record_alerts(&[alert("a1", start, None), paged])
+            .await
+            .unwrap();
+        let sent: i64 =
+            sqlx::query_scalar("SELECT last_sent_at FROM alerts WHERE fingerprint = 'a1'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        let sent = OffsetDateTime::from_unix_timestamp_nanos(i128::from(sent) * 1_000_000).unwrap();
+
+        assert_eq!(
+            store.end_silent_alerts(sent).await.unwrap(),
+            0,
+            "sent at the cutoff"
+        );
+        let later = sent + time::Duration::milliseconds(1);
+        assert_eq!(
+            store.end_silent_alerts(later).await.unwrap(),
+            1,
+            "PagerDuty sends no repeats, so it stays"
+        );
+        let mut ends: Vec<_> = store
+            .alerts_between(start, later, &Scope::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.alert.source, a.alert.ended_at))
+            .collect();
+        ends.sort();
+        assert_eq!(
+            ends,
+            [
+                ("alertmanager".to_owned(), Some(sent)),
+                ("pagerduty".to_owned(), None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_counts_as_sent() {
+        let store = memory_store().await;
+        let start = datetime!(2026-12-30 05:30 UTC);
+        store
+            .record_alerts(&[alert("a1", start, None)])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE alerts SET last_sent_at = 0")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        store
+            .record_alerts(&[alert("a1", start, None)])
+            .await
+            .unwrap();
+
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        assert_eq!(store.end_silent_alerts(cutoff).await.unwrap(), 0);
     }
 
     #[tokio::test]

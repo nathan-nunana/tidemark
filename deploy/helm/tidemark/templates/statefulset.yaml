@@ -46,6 +46,9 @@ spec:
             {{- with .Values.sourceRetention }}
             - --source-retention={{ . }}
             {{- end }}
+            {{- with .Values.alerts.staleHours }}
+            - --alert-stale-hours={{ . }}
+            {{- end }}
             {{- with .Values.cloudtrail.queueUrl }}
             - --cloudtrail-queue-url={{ . }}
             {{- end }}
