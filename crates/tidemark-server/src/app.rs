@@ -224,6 +224,12 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        // Other tests reach the same log lines on their own threads, where
+        // nothing listens. One that reaches a line for the first time while
+        // this subscriber is being registered can leave that line marked as
+        // never wanted, so this subscriber would miss it. Asking every line
+        // again now undoes that.
+        tracing::callsite::rebuild_interest_cache();
         run.await;
         String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
     }
