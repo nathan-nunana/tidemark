@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.3 to 0.4.4
+
+Upgrade the server. The agents don't change. The server runs a migration when it starts, which counts every open alert as sent at that moment. To end alerts that Alertmanager or Grafana stop sending, set `alerts.staleHours` well above their repeat interval; alerts already stale end that many hours after the upgrade.
+
 ## From 0.4.2 to 0.4.3
 
 Upgrade the server. The agents don't change. The server runs a migration when it starts, which ends each alert left firing after a newer copy of the same alert, as happens when Prometheus restarts.

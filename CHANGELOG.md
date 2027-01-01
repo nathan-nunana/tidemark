@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.4] - 2027-01-01
+
 ### Added
 
 - `--alert-stale-hours` (chart value `alerts.staleHours`) ends an open Alertmanager or Grafana alert that hasn't been sent again for that many hours, at when it was last sent. Both resend a firing alert every repeat interval, so an alert that stops coming lost its resolution, as when Alertmanager restarts before sending it. Off unless set.
@@ -173,7 +175,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/nathan-nunana/tidemark/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/nathan-nunana/tidemark/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nathan-nunana/tidemark/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nathan-nunana/tidemark/compare/v0.4.0...v0.4.1
