@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Replay's timeline no longer turns solid red when several alerts fire at once. Each alert drew its own light band, so overlapping alerts stacked until the whole window looked failing. The time any alert was firing is now shaded once.
+
 ## [0.4.2] - 2027-01-01
 
 ### Fixed

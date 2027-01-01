@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   alertAt,
+  alertSpans,
   chainBetween,
   deploysOf,
   diffLines,
@@ -84,6 +85,37 @@ describe('alertAt', () => {
     expect(alertAt(testReplay, ms('2026-12-30T02:15:59Z'))).toBeUndefined();
     expect(alertAt(testReplay, ms('2026-12-30T02:16:00Z'))?.title).toBe('Checkout is failing');
     expect(alertAt(testReplay, ms('2026-12-30T02:27:00Z'))).toBeUndefined();
+  });
+});
+
+describe('alertSpans', () => {
+  const at = (time: string) => ms(`2026-12-30T${time}Z`);
+  const alert = (fired: string, resolved?: string) => ({
+    service: 'checkout',
+    title: 'Checkout is failing',
+    fired_at: `2026-12-30T${fired}Z`,
+    ...(resolved === undefined ? {} : { resolved_at: `2026-12-30T${resolved}Z` }),
+  });
+  const spans = (alerts: ReturnType<typeof alert>[]) =>
+    alertSpans({ ...testReplay, alerts }, at('02:00:00'), at('02:30:00'));
+
+  it('shades overlapping alerts once, so the shade never deepens', () => {
+    expect(
+      spans([alert('02:05:00', '02:12:00'), alert('02:10:00', '02:20:00'), alert('02:11:00')]),
+    ).toEqual([{ from: at('02:05:00'), to: at('02:30:00') }]);
+  });
+
+  it('keeps alerts that never overlap apart', () => {
+    expect(spans([alert('02:20:00', '02:25:00'), alert('02:05:00', '02:10:00')])).toEqual([
+      { from: at('02:05:00'), to: at('02:10:00') },
+      { from: at('02:20:00'), to: at('02:25:00') },
+    ]);
+  });
+
+  it('clips to the window and leaves out alerts outside it', () => {
+    expect(
+      spans([alert('01:50:00', '02:04:00'), alert('01:00:00', '01:10:00'), alert('02:31:00')]),
+    ).toEqual([{ from: at('02:00:00'), to: at('02:04:00') }]);
   });
 });
 

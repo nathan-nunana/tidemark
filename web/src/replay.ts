@@ -245,6 +245,32 @@ export function alertAt(replay: Replay, t: number): Alert | undefined {
 }
 
 /**
+ * When any alert was firing between `begin` and `end`, as sorted spans that
+ * don't overlap: the timeline shades each span once however many alerts
+ * fired in it.
+ */
+export function alertSpans(
+  replay: Replay,
+  begin: number,
+  end: number,
+): { from: number; to: number }[] {
+  const spans = replay.alerts
+    .map((a) => ({
+      from: Math.max(begin, ms(a.fired_at)),
+      to: Math.min(end, a.resolved_at === undefined ? end : ms(a.resolved_at)),
+    }))
+    .filter((s) => s.from < s.to)
+    .sort((a, b) => a.from - b.from);
+  const merged: { from: number; to: number }[] = [];
+  for (const span of spans) {
+    const last = merged.at(-1);
+    if (last && span.from <= last.to) last.to = Math.max(last.to, span.to);
+    else merged.push({ ...span });
+  }
+  return merged;
+}
+
+/**
  * The links on a path from one service down to another, following links
  * the way a failure spreads. Empty when there is no such path.
  */

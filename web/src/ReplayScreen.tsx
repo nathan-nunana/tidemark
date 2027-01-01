@@ -19,6 +19,7 @@ import {
   type Replay,
   SHARED,
   alertAt,
+  alertSpans,
   chainBetween,
   diffLines,
   eventsOf,
@@ -1759,19 +1760,14 @@ function TimeSlider({
           {lanes.map((s) => (
             <Lane key={s.id} replay={replay} service={s} pct={pct} />
           ))}
-          {replay.alerts.map((alert) => {
-            const from = Math.max(begin, ms(alert.fired_at));
-            const to = Math.min(end, alert.resolved_at ? ms(alert.resolved_at) : end);
-            if (to <= from) return null;
-            return (
-              <div
-                key={`band${alert.fired_at}${alert.service}`}
-                aria-hidden="true"
-                style={{ left: pct(from), width: pct(begin + to - from) }}
-                className="bg-failing-bg border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
-              />
-            );
-          })}
+          {alertSpans(replay, begin, end).map(({ from, to }) => (
+            <div
+              key={`band${String(from)}`}
+              aria-hidden="true"
+              style={{ left: pct(from), width: pct(begin + to - from) }}
+              className="bg-failing-bg border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
+            />
+          ))}
           {gaps.map((gap) => {
             const from = Math.max(begin, ms(gap.from));
             const to = Math.min(end, gap.to === undefined ? end : ms(gap.to));
