@@ -3,7 +3,7 @@
 //!
 //! An audit event names its actor exactly, but it attaches to a watched
 //! change only when the resource, namespace, name and `resourceVersion` all
-//! match. Audit policies usually log `ConfigMap`s and Secrets at Metadata
+//! match, or for a delete the object's UID. Audit policies usually log `ConfigMap`s and Secrets at Metadata
 //! level, without a `resourceVersion`, so `ConfigMap` actors stay unknown.
 //!
 //! Events can carry request and response bodies, env values included. Only
@@ -100,13 +100,20 @@ enum DryRun {
     Maybe,
 }
 
-/// Only the response's metadata is read, and from a Scale its replica
-/// count; never any other spec or data.
+/// Only the response's metadata is read, from a Scale its replica count,
+/// and from the Status most kinds answer a delete with, the object's UID;
+/// never any other spec or data.
 #[derive(Debug, Deserialize)]
 struct ResponseObject {
     metadata: Option<ResponseMetadata>,
     #[serde(default, deserialize_with = "scale_replicas")]
     spec: Option<i64>,
+    details: Option<StatusDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusDetails {
+    uid: Option<String>,
 }
 
 /// `spec.replicas` when it is a number. Any other spec, such as a
@@ -123,6 +130,7 @@ fn scale_replicas<'de, D: serde::Deserializer<'de>>(
 struct ResponseMetadata {
     name: Option<String>,
     resource_version: Option<String>,
+    uid: Option<String>,
     #[serde(default)]
     managed_fields: Vec<ManagedField>,
 }
@@ -226,7 +234,8 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
         // Naming someone for a write that may not have happened would guess.
         return None;
     }
-    let metadata = event.response_object.as_ref()?.metadata.as_ref()?;
+    let response = event.response_object.as_ref()?;
+    let metadata = response.metadata.as_ref();
     // An update that wrote nothing answers with an earlier change's version,
     // so an update names its actor only when a write time shows it wrote.
     // A scale answers with a Scale, which has no write times, and Kubernetes
@@ -234,24 +243,28 @@ pub fn read(event: AuditEvent, cluster: &str) -> Option<Found> {
     // replicas to exactly what the scale asked for.
     let mut replicas = None;
     if object.subresource.as_deref() == Some("scale") {
-        replicas = Some(event.response_object.as_ref()?.spec?);
+        replicas = Some(response.spec?);
     } else if action == "update"
         && !event
             .request_received_timestamp
-            .is_some_and(|requested| metadata.written_since(requested))
+            .zip(metadata)
+            .is_some_and(|(requested, metadata)| metadata.written_since(requested))
     {
         return None;
     }
-    let name = object.name.clone().or_else(|| metadata.name.clone())?;
+    let name = object.name.clone().or_else(|| metadata?.name.clone())?;
     let qualified = qualify(object.namespace.as_deref(), &name);
+    // Most kinds answer a delete with a Status that names only the object's
+    // UID, so the watcher keys a delete by UID too.
+    let version = if action == "delete" {
+        metadata
+            .and_then(|m| m.uid.clone())
+            .or_else(|| response.details.as_ref()?.uid.clone())?
+    } else {
+        metadata?.resource_version.clone()?
+    };
     Some(Found::Actor(Attribution {
-        raw_ref: raw_ref(
-            cluster,
-            kind,
-            &qualified,
-            metadata.resource_version.as_deref()?,
-            action == "delete",
-        ),
+        raw_ref: raw_ref(cluster, kind, &qualified, &version, action == "delete"),
         actor: event.user.username,
         replicas,
     }))
@@ -461,6 +474,7 @@ pub(crate) mod tests {
             "responseObject": {
                 "metadata": {
                     "name": "payments", "namespace": "shop", "resourceVersion": "812",
+                    "uid": "uid-payments",
                     "managedFields": [
                         {"manager": "kubectl", "operation": "Update", "time": "2026-12-30T02:14:07Z"},
                         {"manager": "kube-controller-manager", "operation": "Update",
@@ -506,14 +520,34 @@ pub(crate) mod tests {
                 replicas: None,
             }))
         );
-        let deleted = read(event(&json!({"verb": "delete"})), "kind").unwrap();
-        let Found::Actor(deleted) = deleted else {
-            panic!("expected an actor")
-        };
-        assert_eq!(
-            deleted.raw_ref,
-            "k8s:kind/Deployment/shop/payments/812/deleted"
-        );
+    }
+
+    #[test]
+    fn delete_names_its_actor_by_uid() {
+        // Most kinds, Deployments among them, answer a delete with a Status
+        // that names only the object's UID. This is k3s's answer, verbatim.
+        let status = json!({
+            "verb": "delete",
+            "requestObject": null,
+            "responseObject": {
+                "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
+                "details": {"name": "payments", "group": "apps", "kind": "deployments", "uid": "uid-payments"}
+            }
+        });
+        // A delete that waits on finalizers answers with the object itself.
+        let object = json!({"verb": "delete"});
+        for response in [status, object] {
+            assert_eq!(
+                read(event(&response), "kind"),
+                Some(Found::Actor(Attribution {
+                    // See `watch::tests::delete_emits_delete_change`.
+                    raw_ref: "k8s:kind/Deployment/shop/payments/uid-payments/deleted".into(),
+                    actor: "kubernetes-admin".into(),
+                    replicas: None,
+                })),
+                "{response}"
+            );
+        }
     }
 
     #[test]
