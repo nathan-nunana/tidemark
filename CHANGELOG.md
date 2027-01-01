@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-01
+
 ### Changed
 
 - Slack posts and PagerDuty notes name each likely cause by its merge, with who merged it and when, as the screens do, instead of by its last event. With sign-in on, a Slack post ends with an **Open in Tidemark** link to Replay at the minute the alert started.
@@ -153,7 +155,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/nathan-nunana/tidemark/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nathan-nunana/tidemark/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nathan-nunana/tidemark/compare/v0.1.0...v0.3.0
 [0.1.0]: https://github.com/nathan-nunana/tidemark/releases/tag/v0.1.0
