@@ -117,7 +117,22 @@ export function App() {
         </main>
       ) : screen === 'replay' ? (
         <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">
-          <ReplayScreen key={replayStart.key} start={replayStart.start} />
+          <ReplayScreen
+            key={replayStart.key}
+            start={replayStart.start}
+            onGo={(at) => {
+              const start = at === undefined ? undefined : { at: new Date(at).toISOString() };
+              setReplayStart(({ key }) => ({ ...(start ? { start } : {}), key: key + 1 }));
+              // The address names the moment, so reloading or sharing it opens the same one.
+              window.history.replaceState(
+                null,
+                '',
+                start
+                  ? `?${new URLSearchParams({ screen: 'replay', t: start.at }).toString()}`
+                  : '?',
+              );
+            }}
+          />
         </main>
       ) : screen === 'alerts' ? (
         <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">

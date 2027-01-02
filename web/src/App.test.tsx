@@ -346,6 +346,9 @@ describe('Changes screen', () => {
 });
 
 describe('Replay screen', () => {
+  /** Every address Replay has fetched. */
+  const asked = () => vi.mocked(fetch).mock.calls.map(([url]) => url as string);
+
   const revoke = change({
     id: 'revoke',
     source: 'cloudtrail',
@@ -625,6 +628,51 @@ describe('Replay screen', () => {
     expect(first).toHaveAttribute('aria-pressed', 'true');
     expect(first).toHaveTextContent('Changed orders, the service that alerted +50');
     expect(first).toHaveTextContent('Arrived late');
+  });
+
+  it('replays the 2 hours around an older moment, and goes back to now', async () => {
+    const hour = 60 * 60_000;
+    const at = new Date(Math.floor((Date.now() - 3 * 24 * hour) / 60_000) * 60_000).toISOString();
+    window.history.replaceState(null, '', `/?screen=replay&t=${at}`);
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
+      change({ id: 'old', service: 'orders', summary: 'ConfigMap orders-config', occurred_at: at }),
+    ]);
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    expect(slider).toHaveValue(String(ms(at)));
+    const since = new Date(ms(at) - hour).toISOString();
+    const until = new Date(ms(at) + hour + 1).toISOString();
+    expect(asked()).toContain(
+      `/v1/changes?${new URLSearchParams({ since, until, limit: '1000' }).toString()}`,
+    );
+    expect(asked()).toContain(`/v1/alerts?${new URLSearchParams({ since, until }).toString()}`);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to now' }));
+    await waitFor(() => {
+      expect(asked()).toContain('/v1/changes?since=2h&limit=1000');
+    });
+    expect(await screen.findByRole('slider', { name: 'Time in the incident' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Back to now' })).not.toBeInTheDocument();
+  });
+
+  it('goes to a time picked on Replay', async () => {
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
+      change({ id: 'now', service: 'orders', summary: 'ConfigMap orders-config' }),
+    ]);
+    render(<App />);
+    const picker = await screen.findByLabelText('Go to a time');
+    fireEvent.change(picker, { target: { value: '2026-12-20T09:30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    const at = new Date('2026-12-20T09:30').getTime();
+    await waitFor(() => {
+      expect(asked()).toContain(
+        `/v1/alerts?${new URLSearchParams({
+          since: new Date(at - 60 * 60_000).toISOString(),
+          until: new Date(at + 60 * 60_000 + 1).toISOString(),
+        }).toString()}`,
+      );
+    });
+    expect(window.location.search).toContain(`t=${encodeURIComponent(new Date(at).toISOString())}`);
   });
 
   it('shows a failing workload from the health an agent reported', async () => {

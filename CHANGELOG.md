@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Replay can look further back than 2 hours. Pick a date and time with **Go to a time** and it shows the 2 hours around it, as far back as the server keeps changes; **Back to now** returns. A link to an older moment, or an alert older than 2 hours opened from another screen, now opens the 2 hours around it instead of the start of the current window.
+
 ## [0.4.8] - 2027-01-02
 
 ### Fixed

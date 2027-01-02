@@ -7,6 +7,7 @@ import {
   changeListSchema,
   changeSchema,
   fetchGaps,
+  formatWhen,
   groupChangeSets,
   sourceLabels,
 } from './changes.ts';
@@ -410,12 +411,43 @@ export type ReplayState =
   | { state: 'unavailable'; reason: string }
   | { state: 'failed'; reason: string };
 
-/** How far back Replay looks when there is no demo to play. */
+/** How much Replay shows when there is no demo to play. */
 const WINDOW_MS = 2 * 60 * 60 * 1000;
 
+/** A stretch of time, in milliseconds since the epoch. */
+export interface Window {
+  from: number;
+  to: number;
+}
+
+/**
+ * The window Replay shows: the last 2 hours, or for a moment older than
+ * that, the 2 hours around it.
+ */
+export function windowFor(at: number | undefined, now: number): Window {
+  if (at === undefined || at > now - WINDOW_MS) return { from: now - WINDOW_MS, to: now };
+  return { from: at - WINDOW_MS / 2, to: at + WINDOW_MS / 2 };
+}
+
+/** Whether a window ends before the last 2 hours begin. */
+export const isPast = (window: Window, now: number) => window.to <= now - WINDOW_MS;
+
+/**
+ * The query for a window: `since=2h` for the last 2 hours, or its ends,
+ * with `until` one millisecond past the end because it is exclusive.
+ */
+function windowQuery(window: Window, now: number): Record<string, string> {
+  return isPast(window, now)
+    ? {
+        since: new Date(window.from).toISOString(),
+        until: new Date(window.to + 1).toISOString(),
+      }
+    : { since: '2h' };
+}
+
 /** Workload health from agents. A server that can't answer has none. */
-async function fetchHealth(init: RequestInit): Promise<HealthList> {
-  const response = await fetch('/v1/health-spans?since=2h', init);
+async function fetchHealth(query: string, init: RequestInit): Promise<HealthList> {
+  const response = await fetch(`/v1/health-spans?${query}`, init);
   if (!response.ok) return noHealth;
   return healthListSchema.parse(await response.json());
 }
@@ -449,23 +481,29 @@ export function withOwners(
 }
 
 /** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
-export async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
-  const response = await fetch('/v1/alerts?since=2h', init);
+export async function fetchAlerts(init: RequestInit, query = 'since=2h'): Promise<RecordedAlert[]> {
+  const response = await fetch(`/v1/alerts?${query}`, init);
   if (!response.ok) return [];
   return alertListSchema.parse(await response.json()).alerts;
 }
 
 /**
- * The last 2 hours as recorded: changes, workload health from agents, alerts,
- * and the links the services file names.
+ * A window as recorded: changes, workload health from agents, alerts, and
+ * the links the services file names.
  */
-async function recorded(init: RequestInit): Promise<ReplayState> {
+async function recorded(init: RequestInit, shown: Window): Promise<ReplayState> {
+  const now = Date.now();
+  const query = new URLSearchParams(windowQuery(shown, now)).toString();
+  const past = isPast(shown, now);
   const [response, gaps, health, { links, projects, resources }, alerts] = await Promise.all([
-    fetch('/v1/changes?since=2h&limit=1000', init),
-    fetchGaps('since=2h', init),
-    fetchHealth(init),
+    fetch(
+      `/v1/changes?${new URLSearchParams({ ...windowQuery(shown, now), limit: '1000' }).toString()}`,
+      init,
+    ),
+    fetchGaps(query, init),
+    fetchHealth(query, init),
     fetchLinks(init),
-    fetchAlerts(init),
+    fetchAlerts(init, query),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -479,14 +517,15 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   ) {
     return {
       state: 'unavailable',
-      reason:
-        'No changes or alerts in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
+      reason: past
+        ? `nothing was recorded from ${formatWhen(new Date(shown.from).toISOString())} to ${formatWhen(new Date(shown.to).toISOString())}`
+        : 'No changes or alerts in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
     };
   }
   return {
     state: 'loaded',
     replay: {
-      ...replayFromChanges(changes, Date.now(), health, links, alerts, projects),
+      ...replayFromChanges(changes, past ? shown.to : now, health, links, alerts, projects),
       owners: resources,
     },
     changes,
@@ -753,7 +792,7 @@ export function deploysOf(changes: readonly Change[]): [string, string][] {
 }
 
 /**
- * A replay of the last 2 hours with a node for each service that changed, or
+ * A replay of the 2 hours up to `now` with a node for each service that changed, or
  * for each target when a change names no service, and for each workload an
  * agent reported health for. Workloads are named by service, as changes are.
  * Each link the services file names joins two nodes, adding any it names
@@ -973,12 +1012,16 @@ export function useAllCauses(alertIds: readonly number[]): ReadonlyMap<number, C
   return all;
 }
 
-export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
+/** The demo's replay, else the recorded one for a window. */
+export async function fetchReplay(
+  signal?: AbortSignal,
+  shown: Window = windowFor(undefined, Date.now()),
+): Promise<ReplayState> {
   const init = signal ? { signal } : {};
   try {
     const response = await fetch('/v1/demo/replay', init);
     if (response.status === 404) {
-      return await recorded(init);
+      return await recorded(init, shown);
     }
     if (!response.ok) {
       return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -1006,18 +1049,19 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
   }
 }
 
-export function useReplay(): ReplayState {
+/** The replay of the last 2 hours, or of the 2 hours around an older moment. */
+export function useReplay(at?: number): ReplayState {
   const [replay, setReplay] = useState<ReplayState>({ state: 'loading' });
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchReplay(controller.signal).then((result) => {
+    void fetchReplay(controller.signal, windowFor(at, Date.now())).then((result) => {
       if (!controller.signal.aborted) setReplay(result);
     });
     return () => {
       controller.abort();
     };
-  }, []);
+  }, [at]);
 
   return replay;
 }

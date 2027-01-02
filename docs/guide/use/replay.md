@@ -2,6 +2,8 @@
 
 Replay shows the last 2 hours: a map of your services, a timeline of changes and health under it, and a banner that says what is wrong at the moment you're looking at. Drag the slider or press **Play** to move through time. Play runs a minute of the incident each second at 1×, and starts at 2×; 5× is there for long windows. It stops at each change, alert and health change so you can read it; untick **Pause at each event** to run straight through. The arrows beside Play step to the previous or next event. The buttons in the map's corner zoom in, out and back to fit. Space plays or pauses, and the left and right arrow keys step too. The timeline opens on the part of the window with something in it, so a short incident fills the track; **Whole window** shows all 2 hours. Drag the bar above the timeline to give the map more room; the arrow keys move it too, and Replay remembers where you left it. It opens where the latest alert fired, with the banner naming its most likely cause; with no alert it opens at the present, or at the start of the sample incident with `--demo`. **Play from start** replays from the beginning of the window.
 
+To look further back, pick a date and time beside the timeline's controls and choose **Go**: Replay shows the 2 hours around it, from whatever the server still keeps (changes stay 90 days by default, see `--retention-days`). **Back to now** returns to the last 2 hours.
+
 ## Colours
 
 Teal marks what you selected and what changed. Red and amber mark trouble, and the words beside them always say which:
@@ -43,4 +45,4 @@ While an alert fires, the banner names its most likely cause and the map tags th
 
 ## Share a moment
 
-**Copy link to this moment** copies a link that opens Replay at the slider's time with the same service selected. It works for anyone who can see those services, while the moment is still in the last 2 hours. An older link opens at the start of the window.
+**Copy link to this moment** copies a link that opens Replay at the slider's time with the same service selected. It works for anyone who can see those services, for as long as the server keeps what happened then. A link to a moment older than 2 hours opens the 2 hours around it.

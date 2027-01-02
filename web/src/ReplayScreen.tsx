@@ -27,6 +27,7 @@ import {
   failureOrder,
   fitWindow,
   incidentAt,
+  isPast,
   ms,
   nodeFor,
   nodeForSet,
@@ -34,6 +35,7 @@ import {
   upstreamOf,
   useCauses,
   useReplay,
+  windowFor,
 } from './replay.ts';
 
 /** Where "Replay from here" on the Changes screen opens the replay. */
@@ -142,14 +144,31 @@ const statusText: Record<HealthStatus, string> = {
 
 const clock = (t: number) => formatWhen(new Date(t).toISOString());
 
-export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
-  const replay = useReplay();
+export function ReplayScreen({
+  start,
+  onGo,
+}: {
+  start?: ReplayStart | undefined;
+  /** Open Replay at a moment, or at the present without one. */
+  onGo: (at?: number) => void;
+}) {
+  const at = start ? ms(start.at) : undefined;
+  const replay = useReplay(at);
+  // Replay mounts again for each new moment, so this is read once per window.
+  const [past] = useState(() => isPast(windowFor(at, Date.now()), Date.now()));
 
   switch (replay.state) {
     case 'loading':
       return <Message>Loading the replay</Message>;
     case 'unavailable':
-      return <Message>{capitalise(replay.reason)}.</Message>;
+      return (
+        <Message>
+          <span className="flex flex-col items-center gap-3">
+            {capitalise(replay.reason)}.
+            <GoTo past={past} onGo={onGo} />
+          </span>
+        </Message>
+      );
     case 'failed':
       return (
         <Message>
@@ -164,9 +183,60 @@ export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
           gaps={replay.gaps}
           health={replay.health}
           start={start}
+          past={past}
+          onGo={onGo}
         />
       );
   }
+}
+
+/**
+ * Picks a moment for Replay to open on, and while it shows an older window,
+ * goes back to the present.
+ */
+function GoTo({ past, onGo }: { past: boolean; onGo: (at?: number) => void }) {
+  const [value, setValue] = useState('');
+  return (
+    <form
+      className="flex items-center gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const at = new Date(value).getTime();
+        if (!Number.isNaN(at)) onGo(at);
+      }}
+    >
+      <label className="sr-only" htmlFor="replay-go-to">
+        Go to a time
+      </label>
+      <input
+        id="replay-go-to"
+        type="datetime-local"
+        value={value}
+        onChange={(e) => {
+          setValue(e.target.value);
+        }}
+        className="bg-panel border-line text-secondary min-h-7 rounded-lg border px-2 max-md:min-h-10"
+      />
+      <button
+        type="submit"
+        disabled={value === ''}
+        className="text-secondary text-t2 hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold disabled:opacity-50 max-md:min-h-10"
+      >
+        Go
+      </button>
+      {past && (
+        <button
+          type="button"
+          onClick={() => {
+            onGo();
+          }}
+          className="text-secondary text-accent hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold max-md:min-h-10"
+        >
+          Back to now
+        </button>
+      )}
+    </form>
+  );
 }
 
 const capitalise = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -181,6 +251,8 @@ function Replayer({
   gaps,
   health,
   start,
+  past,
+  onGo,
 }: {
   replay: Replay;
   changes: Change[];
@@ -188,6 +260,9 @@ function Replayer({
   /** False when only changes are known, outside the demo. */
   health: boolean;
   start: ReplayStart | undefined;
+  /** Showing a window that ended before the last 2 hours. */
+  past: boolean;
+  onGo: (at?: number) => void;
 }) {
   const events = useMemo(() => eventsOf(replay, changes), [replay, changes]);
   const fit = useMemo(() => fitWindow(replay, events), [replay, events]);
@@ -404,6 +479,7 @@ function Replayer({
         onStep={stepTo}
         onPlay={togglePlay}
         onJump={jump}
+        goTo={<GoTo past={past} onGo={onGo} />}
       />
     </div>
   );
@@ -1553,6 +1629,7 @@ function TimeSlider({
   onStep,
   onPlay,
   onJump,
+  goTo,
 }: {
   /** Everything that happened, oldest first. */
   events: ReplayEvent[];
@@ -1585,6 +1662,8 @@ function TimeSlider({
   onStep: (dir: 1 | -1) => void;
   onPlay: () => void;
   onJump: (at: number, node?: string, change?: string) => void;
+  /** The control that opens Replay at another moment. */
+  goTo: ReactNode;
 }) {
   const [measure, track] = useWidth();
   const inView = (at: number) => at >= begin && at <= end;
@@ -1726,6 +1805,7 @@ function TimeSlider({
             ))}
           </div>
         )}
+        {goTo}
         <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
