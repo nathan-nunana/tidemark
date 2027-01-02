@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
 import { type Gap, formatClock, formatWhen } from './changes.ts';
 import { ms } from './replay.ts';
@@ -25,9 +25,9 @@ describe('App', () => {
   it('says in words when the server is unreachable', async () => {
     stubFetch(new TypeError('Failed to fetch'));
     render(<App />);
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Unreachable: No response from the Tidemark server',
-    );
+    expect(
+      await screen.findByText(/Unreachable: No response from the Tidemark server/),
+    ).toBeInTheDocument();
   });
 
   it('switches screens from the navigation', () => {
@@ -60,7 +60,7 @@ describe('App', () => {
   it('says in words when no team gives the user access', async () => {
     stubMe({ signed_in: true, name: 'eve@example.com', admin: false, teams: [] });
     render(<App />);
-    expect(await screen.findByRole('status')).toHaveTextContent('No team gives you access yet.');
+    expect(await screen.findByText(/No team gives you access yet\./)).toBeInTheDocument();
   });
 
   it('shows no sign-in controls without sign-in', async () => {
@@ -348,6 +348,11 @@ describe('Changes screen', () => {
 });
 
 describe('Replay screen', () => {
+  // Replay opens on the timeline; most of these tests read the map.
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/?view=map');
+  });
+
   /** Every address Replay has fetched. */
   const asked = () => vi.mocked(fetch).mock.calls.map(([url]) => url as string);
 
@@ -407,11 +412,10 @@ describe('Replay screen', () => {
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
   });
 
-  it('switches to the timeline of the alert and back to the map', async () => {
+  it('opens on the timeline of the alert, and switches to the map and back', async () => {
+    window.history.replaceState(null, '', '/');
     stubReplay(Response.json(testReplay));
     render(<App />);
-    await screen.findByRole('button', { name: /^orders-db-sg/ });
-    fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
 
     expect(
       await screen.findByRole('heading', { name: 'What we changed, what it did' }),
@@ -432,16 +436,22 @@ describe('Replay screen', () => {
     ).toContainEqual(expect.stringContaining('Port 5432 closed'));
     const log = screen.getByRole('region', { name: 'Event log' });
     expect(log).toHaveTextContent('fired: Checkout is failing');
-    expect(window.location.search).toContain('view=timeline');
+    // checkout's column says what it depends on, as the map's arrows would.
+    expect(within(rail).getByText('depends on orders-db')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Map' }));
     expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toBeInTheDocument();
-    expect(window.location.search).not.toContain('view=timeline');
+    expect(window.location.search).toContain('view=map');
+    fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+    expect(
+      await screen.findByRole('heading', { name: 'What we changed, what it did' }),
+    ).toBeInTheDocument();
+    expect(window.location.search).not.toContain('view=map');
   });
 
   it('shows what is picked on the timeline, from the rail or the log', async () => {
     stubReplay(Response.json(testReplay));
-    window.history.replaceState(null, '', '/?view=timeline&screen=replay');
+    window.history.replaceState(null, '', '/?screen=replay');
     render(<App />);
     const rail = await screen.findByRole('region', { name: 'What we changed, what it did' });
     // The test alert has no causes, so nothing is picked to start with.
@@ -537,6 +547,34 @@ describe('Replay screen', () => {
       const numbers = d.slice(2).replace('C ', '').split(' ').map(Number);
       expect(numbers.at(-2)).toBeGreaterThan(numbers[0] ?? Infinity);
     }
+  });
+
+  it('draws what went wrong and its neighbours, and everything on asking', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: [
+          ...testReplay.services,
+          {
+            id: 'search',
+            name: 'search',
+            kind: 'Deployment in shop',
+            column: 1,
+            row: 0,
+            healthy: '2 of 2 ready',
+          },
+        ],
+      }),
+    );
+    render(<App />);
+    await screen.findByRole('button', { name: /^orders-db-sg/ });
+    expect(screen.queryByRole('button', { name: /^search/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/1 more hidden/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+    expect(screen.getByRole('button', { name: /^search/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Only what went wrong' }));
+    expect(screen.queryByRole('button', { name: /^search/ })).not.toBeInTheDocument();
   });
 
   it('lists what needs attention and picks a card from the list', async () => {
@@ -760,7 +798,7 @@ describe('Replay screen', () => {
   it('replays the 2 hours around an older moment, and goes back to now', async () => {
     const hour = 60 * 60_000;
     const at = new Date(Math.floor((Date.now() - 3 * 24 * hour) / 60_000) * 60_000).toISOString();
-    window.history.replaceState(null, '', `/?screen=replay&t=${at}`);
+    window.history.replaceState(null, '', `/?view=map&screen=replay&t=${at}`);
     stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
       change({ id: 'old', service: 'orders', summary: 'ConfigMap orders-config', occurred_at: at }),
     ]);
@@ -1034,7 +1072,7 @@ describe('Replay screen', () => {
     window.history.replaceState(
       null,
       '',
-      '/?screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
+      '/?view=map&screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
     );
     stubReplay(Response.json(testReplay));
     render(<App />);
@@ -1049,7 +1087,7 @@ describe('Replay screen', () => {
   });
 
   it('dates the times of a replay from another day', async () => {
-    window.history.replaceState(null, '', '/?screen=replay&t=2026-12-30T02:20:00.000Z');
+    window.history.replaceState(null, '', '/?view=map&screen=replay&t=2026-12-30T02:20:00.000Z');
     stubReplay(Response.json(testReplay));
     render(<App />);
     const at = formatWhen('2026-12-30T02:20:00.000Z');

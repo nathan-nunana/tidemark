@@ -67,11 +67,14 @@ const lasted = (from: number, to: number) => offset(to, from).replace('T+', '');
 export function TimelineScreen({
   start,
   onPick,
+  onMap,
 }: {
   /** The moment Replay is at, whose alert the timeline opens on. */
   start?: ReplayStart | undefined;
   /** Moves Replay to the alert picked here, so the map shows the same one. */
   onPick: (start: ReplayStart) => void;
+  /** Switches to the map, for a window nothing alerted in. */
+  onMap: () => void;
 }) {
   const replay = useReplay(start ? ms(start.at) : undefined);
   switch (replay.state) {
@@ -93,6 +96,7 @@ export function TimelineScreen({
           gaps={replay.gaps}
           start={start}
           onPick={onPick}
+          onMap={onMap}
         />
       );
   }
@@ -122,12 +126,14 @@ function Loaded({
   gaps,
   start,
   onPick,
+  onMap,
 }: {
   replay: Replay;
   changes: Change[];
   gaps: Gap[];
   start: ReplayStart | undefined;
   onPick: (start: ReplayStart) => void;
+  onMap: () => void;
 }) {
   const alerts = [...replay.alerts].sort((a, b) => ms(b.fired_at) - ms(a.fired_at));
   const [picked, setPicked] = useState(() => {
@@ -140,7 +146,11 @@ function Loaded({
     return (
       <Message>
         Nothing alerted in this window. The timeline follows an alert, so it fills in when one
-        fires.
+        fires. Until then,{' '}
+        <button type="button" onClick={onMap} className="text-accent hover:underline">
+          see the window on the map
+        </button>
+        .
       </Message>
     );
   }
@@ -421,23 +431,30 @@ function Rail({
             gridTemplateColumns: `minmax(220px,1fr) 96px minmax(${String(Math.max(1, columns.length) * 80)}px,${String(Math.max(1, columns.length) * 112)}px)`,
           }}
         >
-          <div className="text-t3 flex h-9 items-center justify-end text-right font-mono text-[12px]">
+          <div className="text-t3 flex h-12 items-center justify-end text-right font-mono text-[12px]">
             changes
           </div>
-          <div className="text-t3 flex h-9 items-center justify-center text-center font-mono text-[12px]">
+          <div className="text-t3 flex h-12 items-center justify-center text-center font-mono text-[12px]">
             time · T
           </div>
           <div
-            className="text-t3 grid h-9 items-center gap-1.5 pl-2 font-mono text-[12px]"
+            className="grid h-12 items-center gap-1.5 pl-2 text-[12px]"
             style={{
               gridTemplateColumns: `repeat(${String(Math.max(1, columns.length))}, minmax(0,1fr))`,
             }}
           >
-            {columns.map((c) => (
-              <span key={c.id} title={c.name} className="truncate">
-                {c.name}
-              </span>
-            ))}
+            {columns.map((c) => {
+              const needs =
+                c.dependsOn.length === 0 ? undefined : `depends on ${c.dependsOn.join(', ')}`;
+              return (
+                <span key={c.id} className="min-w-0 leading-tight" title={needs ?? c.name}>
+                  <span className="text-t2 block truncate font-mono">{c.name}</span>
+                  {needs !== undefined && (
+                    <span className="text-t3 block truncate text-[11px]">{needs}</span>
+                  )}
+                </span>
+              );
+            })}
           </div>
 
           <div className="relative" style={{ height }}>
@@ -580,7 +597,7 @@ function Rail({
             </div>
           </div>
 
-          <div className="pointer-events-none absolute inset-x-3 z-[3]" style={{ top: 36 }}>
+          <div className="pointer-events-none absolute inset-x-3 z-[3]" style={{ top: 48 }}>
             {lines.map((l) => (
               <div
                 key={`${l.label}${String(l.at)}`}

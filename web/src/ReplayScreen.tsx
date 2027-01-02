@@ -28,6 +28,7 @@ import {
   chainBetween,
   diffLines,
   eventsOf,
+  worthShowing,
   failureOrder,
   fitWindow,
   incidentAt,
@@ -440,6 +441,18 @@ function Replayer({
           ? begin
           : end,
   );
+  // The map draws what went wrong around the alert it opens at: from 15
+  // minutes before it fired to 5 after it resolved, as the timeline does.
+  const [nearTrouble] = useState(() => {
+    const alert = incidentAt(replay, opening);
+    return worthShowing(
+      replay,
+      alert && {
+        from: ms(alert.fired_at) - 15 * 60_000,
+        to: ms(alert.resolved_at ?? replay.end) + 5 * 60_000,
+      },
+    );
+  });
   const [t, setT] = useState(opening);
   const [playing, setPlaying] = useState(false);
   /** Still at the moment Replay opened on, so Play starts from the beginning. */
@@ -581,6 +594,7 @@ function Replayer({
             alerted={firing?.service}
             cause={incident ? causeNode : undefined}
             events={events}
+            focus={nearTrouble}
             title={
               <h3 className="m-0 text-[13px] font-semibold">
                 Service map <span className="text-t3 font-normal">at {clock(t)}</span>
@@ -938,35 +952,6 @@ const BADGE: Record<Exclude<HealthStatus, 'healthy'>, string> = {
   affected: 'M8 4.6v3.8M8 11v.4',
 };
 
-/** A card pulses this long, in replay time, after something happens to it. */
-const PULSE_MS = 60 * 1000;
-const PULSE_TONE: Record<EventKind, string> = {
-  change: 'text-accent',
-  failing: 'text-failing',
-  affected: 'text-affected',
-  alert: 'text-failing',
-  resolved: 'text-accent',
-  recovered: 'text-accent',
-};
-
-/** Whether the reader asked for less motion; animations that SVG runs
- * itself don't follow the CSS media query, so they ask this. */
-function useReducedMotion(): boolean {
-  const query = '(prefers-reduced-motion: reduce)';
-  const [reduced, setReduced] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const list = window.matchMedia(query);
-    const onChange = () => {
-      setReduced(list.matches);
-    };
-    list.addEventListener('change', onChange);
-    return () => {
-      list.removeEventListener('change', onChange);
-    };
-  }, []);
-  return reduced;
-}
-
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5];
 
 export function ServiceMap({
@@ -981,6 +966,7 @@ export function ServiceMap({
   panel,
   bare = false,
   title,
+  focus,
 }: {
   replay: Replay;
   changes: Change[];
@@ -999,12 +985,9 @@ export function ServiceMap({
   bare?: boolean;
   /** The panel's title, at the start of the bar above the map. */
   title?: ReactNode;
+  /** The services to draw until the reader asks for all; all when empty or left out. */
+  focus?: ReadonlySet<string>;
 }) {
-  const still = useReducedMotion();
-  /** What just happened to each node, which makes its card pulse. */
-  const touched = new Map(
-    events.filter((e) => e.node && e.at <= t && t - e.at < PULSE_MS).map((e) => [e.node, e.kind]),
-  );
   // Marker ids go in url(#…), where useId's punctuation doesn't parse.
   const markers = `map${useId().replace(/[^\w-]/g, '')}`;
   const [measure, available] = useWidth();
@@ -1014,6 +997,8 @@ export function ServiceMap({
   const [focusApp, setFocusApp] = useState<string>();
   /** Whether the list of what needs attention is open. */
   const [attention, setAttention] = useState(false);
+  /** Whether the reader asked for every service, not only those near the trouble. */
+  const [everything, setEverything] = useState(false);
   const scroller = useRef<HTMLDivElement | null>(null);
   const faded = (s: MapService | undefined) =>
     focusApp !== undefined && s !== undefined && s.project !== focusApp;
@@ -1026,8 +1011,23 @@ export function ServiceMap({
         (w, st) => (st === 'failing' || w === 'failing' ? 'failing' : st === 'affected' ? st : w),
         'healthy',
       );
-  const byId = new Map(replay.services.map((s) => [s.id, s]));
+  const narrowed = !everything && focus !== undefined && focus.size > 0;
+  // The picked card always stays, so what the reader came for is on the map.
+  const shown = narrowed
+    ? replay.services.filter((s) => focus.has(s.id) || s.id === selected)
+    : replay.services;
+  const byId = new Map(shown.map((s) => [s.id, s]));
   const status = (s: MapService) => statusAt(replay, s, t);
+  // Hidden cards leave no holes: each column of an app closes up, in order.
+  const rowOf = new Map<string, number>();
+  const taken = new Map<string, number>();
+  for (const s of [...shown].sort((a, b) => a.row - b.row)) {
+    const slot = `${s.project ?? ''}|${String(s.column)}`;
+    const at = taken.get(slot) ?? 0;
+    rowOf.set(s.id, at);
+    taken.set(slot, at + 1);
+  }
+  const row = (s: MapService) => rowOf.get(s.id) ?? s.row;
   /** Unhealthy services, first to go unhealthy first: how the trouble spread. */
   const order = failureOrder(replay, t);
   const unhealthy = replay.services
@@ -1042,11 +1042,11 @@ export function ServiceMap({
       })
       .sort((a, b) => ms(b.occurred_at) - ms(a.occurred_at))[0];
   // Without anything outside the cluster, its column isn't drawn.
-  const first = replay.services.some((s) => s.column === 0) ? 0 : 1;
-  const last = Math.max(first, ...replay.services.map((s) => s.column));
+  const first = shown.some((s) => s.column === 0) ? 0 : 1;
+  const last = Math.max(first, ...shown.map((s) => s.column));
   const columns = last - first + 1;
   // One band per app, stacked; without apps, one band and no box.
-  const names = [...new Set(replay.services.flatMap((s) => (s.project ? [s.project] : [])))];
+  const names = [...new Set(shown.flatMap((s) => (s.project ? [s.project] : [])))];
   const grouped = names.length > 0;
   // Apps linked to other apps come first, with trouble anywhere in the
   // window first among them, then the shared group they lean on, then apps
@@ -1070,8 +1070,8 @@ export function ServiceMap({
   names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   let next = TOP;
   const bands = (grouped ? names : [undefined]).map((name) => {
-    const members = replay.services.filter((s) => s.project === name);
-    const rows = Math.max(1, ...members.map((s) => s.row + 1));
+    const members = shown.filter((s) => s.project === name);
+    const rows = Math.max(1, ...members.map((s) => row(s) + 1));
     const cards = rows * ROW_H - (ROW_H - CARD_H);
     const top = next;
     const h = grouped ? GROUP_HEAD + cards + GROUP_FOOT : cards;
@@ -1088,7 +1088,7 @@ export function ServiceMap({
     // the mock does: what calls on the left, what it calls on the right,
     // and things outside the cluster last.
     x: (s) => PAD + (last - s.column) * columnW,
-    y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
+    y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + row(s) * ROW_H,
   };
   const { x, y } = geometry;
   const width = PAD * 2 + (columns - 1) * columnW + cardW;
@@ -1133,7 +1133,7 @@ export function ServiceMap({
     const b = byId.get(to);
     if (!a || !b) return [];
     const tone: Tone = repo === selected || to === selected ? 'selected' : 'edge';
-    return [{ repo, to, tone, ...deployPath(a, b, geometry, replay.services) }];
+    return [{ repo, to, tone, ...deployPath(a, b, geometry, shown) }];
   });
   const step = (dir: number) => {
     const at = ZOOM_STEPS.indexOf(zoom);
@@ -1148,6 +1148,10 @@ export function ServiceMap({
       {!bare && (
         <MapBar
           title={title}
+          hidden={replay.services.length - shown.length}
+          narrowed={narrowed}
+          canNarrow={focus !== undefined && focus.size > 0}
+          onEverything={setEverything}
           apps={
             grouped
               ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
@@ -1360,11 +1364,10 @@ export function ServiceMap({
                   );
                 })}
               </svg>
-              {replay.services.map((s) => {
+              {shown.map((s) => {
                 const now = status(s);
                 const change = recent(s);
                 const fresh = change !== undefined && now.status === 'healthy';
-                const pulse = touched.get(s.id);
                 const place = order.indexOf(s.id) + 1;
                 return (
                   <button
@@ -1392,12 +1395,6 @@ export function ServiceMap({
                       } ${s.id === cause ? 'outline-accent outline-2 outline-offset-[5px] outline-dashed' : ''}`}
                       style={{ width: `${String(2 * R)}px`, height: `${String(2 * R)}px` }}
                     >
-                      {pulse && !still && (
-                        <span
-                          aria-hidden="true"
-                          className={`pulse-ring pointer-events-none absolute -inset-px rounded-full ${PULSE_TONE[pulse]}`}
-                        />
-                      )}
                       <svg
                         aria-hidden="true"
                         viewBox="0 0 16 16"
@@ -1521,6 +1518,10 @@ export function ServiceMap({
  * toolbar. */
 function MapBar({
   title,
+  hidden,
+  narrowed,
+  canNarrow,
+  onEverything,
   apps,
   focus,
   failing,
@@ -1530,6 +1531,13 @@ function MapBar({
   onFocus,
 }: {
   title: ReactNode;
+  /** How many services aren't drawn. */
+  hidden: number;
+  /** Only the services near the trouble are drawn. */
+  narrowed: boolean;
+  /** There was trouble, so the map can draw only what's near it. */
+  canNarrow: boolean;
+  onEverything: (everything: boolean) => void;
   apps: { name: string; worst: HealthStatus }[];
   focus: string | undefined;
   failing: number;
@@ -1541,6 +1549,22 @@ function MapBar({
   return (
     <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 py-1 pr-2 pl-3">
       {title}
+      {canNarrow && (hidden > 0 || !narrowed) && (
+        <span className="text-t3 flex items-center gap-2 text-[12px]">
+          {narrowed
+            ? `What went wrong and its neighbours. ${String(hidden)} more hidden.`
+            : 'Every service.'}
+          <button
+            type="button"
+            onClick={() => {
+              onEverything(narrowed);
+            }}
+            className="text-accent hover:underline"
+          >
+            {narrowed ? 'Show all' : 'Only what went wrong'}
+          </button>
+        </span>
+      )}
       {apps.length > 1 && (
         <PageTools>
           <Variable

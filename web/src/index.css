@@ -122,20 +122,3 @@ body {
   outline: 2px solid var(--color-t1);
   outline-offset: 3px;
 }
-
-/* A card something just happened to: a ring that spreads and fades, in
-   the colour of what happened. */
-@keyframes pulse-ring {
-  from {
-    box-shadow: 0 0 0 0 currentColor;
-  }
-  to {
-    box-shadow: 0 0 0 10px transparent;
-  }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .pulse-ring {
-    animation: pulse-ring 1.4s ease-out infinite;
-  }
-}

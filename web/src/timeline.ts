@@ -111,10 +111,12 @@ export interface Segment {
   text: string;
 }
 
-/** One service's column: its name and its health through the span. */
+/** One service's column: its name, what it depends on, and its health through the span. */
 export interface Column {
   id: string;
   name: string;
+  /** The names of the services it depends on, from the services file. */
+  dependsOn: string[];
   segments: Segment[];
 }
 
@@ -156,7 +158,10 @@ export function columnsOf(replay: Replay, span: Span): Column[] {
         at = Math.max(at, s.to);
       }
       if (at < span.to) segments.push(healthy(at, span.to));
-      return { id, name: node?.name ?? id, segments };
+      const dependsOn = replay.links
+        .filter(([, to]) => to === id)
+        .map(([from]) => replay.services.find((s) => s.id === from)?.name ?? from);
+      return { id, name: node?.name ?? id, dependsOn, segments };
     });
 }
 

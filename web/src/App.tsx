@@ -34,14 +34,14 @@ const ICONS: Record<ScreenId, string> = {
 
 type ScreenId = (typeof screens)[number]['id'];
 
-/** How Replay shows its window: the service map, or the timeline of one alert. */
+/** How Replay shows its window: the timeline of one alert, first, or the service map. */
 type ReplayView = 'map' | 'timeline';
 
 /** The screen, and for Replay the view, moment and service, a link opens at. */
 function fromLink(): { screen: ScreenId; view: ReplayView; start?: ReplayStart } {
   const params = new URLSearchParams(window.location.search);
   const screen = screens.find((s) => s.id === params.get('screen'))?.id ?? 'replay';
-  const view = params.get('view') === 'timeline' ? 'timeline' : 'map';
+  const view = params.get('view') === 'map' ? 'map' : 'timeline';
   const at = params.get('t');
   const node = params.get('node');
   if (screen !== 'replay' || at === null || Number.isNaN(Date.parse(at))) return { screen, view };
@@ -51,7 +51,7 @@ function fromLink(): { screen: ScreenId; view: ReplayView; start?: ReplayStart }
 /** The address for Replay at a view and moment, so reloading or sharing opens the same. */
 function replayLink(view: ReplayView, start: ReplayStart | undefined): string {
   const params = new URLSearchParams();
-  if (view === 'timeline') params.set('view', 'timeline');
+  if (view === 'map') params.set('view', 'map');
   if (start) {
     params.set('screen', 'replay');
     params.set('t', start.at);
@@ -203,6 +203,10 @@ export function App() {
                   setReplayStart(({ key }) => ({ start, key }));
                   window.history.replaceState(null, '', replayLink('timeline', start));
                 }}
+                onMap={() => {
+                  setView('map');
+                  window.history.replaceState(null, '', replayLink('map', replayStart.start));
+                }}
               />
             </main>
           ) : screen === 'replay' ? (
@@ -236,8 +240,7 @@ export function App() {
                 picked={alertKey}
                 onOpen={(start) => {
                   setReplayStart(({ key }) => ({ start, key: key + 1 }));
-                  // Other screens open a moment on the map.
-                  setView('map');
+                  setView('timeline');
                   open('replay');
                 }}
               />
@@ -250,7 +253,7 @@ export function App() {
                   query={search.query}
                   onReplay={(start) => {
                     setReplayStart(({ key }) => ({ start, key: key + 1 }));
-                    // Other screens open a moment on the map.
+                    // A change may have no alert to follow, so it opens on the map.
                     setView('map');
                     open('replay');
                   }}
@@ -259,8 +262,7 @@ export function App() {
                 <IncidentsScreen
                   onOpen={(start) => {
                     setReplayStart(({ key }) => ({ start, key: key + 1 }));
-                    // Other screens open a moment on the map.
-                    setView('map');
+                    setView('timeline');
                     open('replay');
                   }}
                 />
@@ -286,7 +288,7 @@ function ViewSwitch({ view, onView }: { view: ReplayView; onView: (view: ReplayV
         aria-label="View"
         className="border-card-line flex min-h-8 rounded-sm border"
       >
-        {(['map', 'timeline'] as const).map((v) => (
+        {(['timeline', 'map'] as const).map((v) => (
           <button
             key={v}
             type="button"

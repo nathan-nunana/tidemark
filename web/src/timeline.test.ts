@@ -94,6 +94,8 @@ describe('columnsOf', () => {
   it('gives each unhealthy service a column in the order it failed, with healthy stretches between', () => {
     const columns = columnsOf(testReplay, { from: at('02:01:00'), to: at('02:30:00') });
     expect(columns.map((c) => c.name)).toEqual(['orders-db-sg', 'checkout']);
+    // orders-db sits between them, so checkout says what it depends on.
+    expect(columns.map((c) => c.dependsOn)).toEqual([[], ['orders-db']]);
     expect(columns[1]?.segments).toEqual([
       { from: at('02:01:00'), to: at('02:15:00'), status: 'healthy', text: '4 of 4 ready' },
       { from: at('02:15:00'), to: at('02:25:00'), status: 'failing', text: '1 of 4 ready' },
