@@ -62,7 +62,7 @@ Every flag and environment variable is in the [server flags reference](docs/guid
 
 ## Sources screen
 
-The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, GitLab and GitHub. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in yellow. Signed-in users only see the rows their teams cover.
+The Sources screen, and `GET /v1/sources`, list each Kubernetes cluster, each AWS account CloudTrail has sent changes from, GitLab and GitHub. Each row says whether its changes name who made them, when Tidemark last heard of one, and how long they are kept. A cluster names who only when its agent reads the audit log, and agents say so in their heartbeats. An agent that misses its heartbeats is shown as offline. An agent that can do more than read what it watches, such as write Deployments or read Secrets, lists those permissions, and the row shows them in orange. Signed-in users only see the rows their teams cover.
 
 ## Sign-in and teams
 

@@ -1,6 +1,6 @@
 // A rewind arrow around a wave: the time slider going back, and the tide.
-// A white mark on a solid tile in Grafana's orange, the same in light and
-// dark; a flat colour, never Grafana's gradient or its mark.
+// A white mark on a solid tile in the accent blue, the same in light and
+// dark, like the UI's primary buttons.
 export function Logo({ size }: { size: number }) {
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 64 64">

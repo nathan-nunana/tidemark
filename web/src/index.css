@@ -1,8 +1,8 @@
 @import 'tailwindcss';
 
 /* Colors from the design doc, in the palette of the dashboards teams already
-   know: Grafana's orange is the accent; green marks what is healthy, and red
-   and yellow what is failing and affected, always with words. */
+   know: Grafana's blue is the accent; green marks what is healthy, and red
+   and orange what is failing and affected, always with words. */
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
   --text-body: 13px;
@@ -21,7 +21,7 @@
   --color-surface: #ffffff;
   --color-card: #ffffff;
   --color-card-failing: #fdf1f5;
-  --color-card-affected: #fffbea;
+  --color-card-affected: #fff6ed;
   --color-faint: #6e6f7a;
   --color-well: #f4f5f5;
   --color-hover: #e7e8eb;
@@ -30,22 +30,22 @@
   --color-card-line: #d8d9de;
   --color-dot: #dcdde1;
   --color-failing-bg: #fbe3ec;
-  --color-affected-bg: #fdf3c4;
+  --color-affected-bg: #ffecd9;
   --color-lane-ok: #c9e6c4;
   --color-healthy-bg: #e1f3e3;
-  --color-lane-affected: #f2cc0c;
+  --color-lane-affected: #ff9830;
   --color-lane-failing: #e0226e;
   --color-line: rgb(36 41 46 / 0.12);
   --color-t1: #24292e;
   --color-t2: #3d4248;
   --color-t3: #5c6068;
-  --color-accent: #c84f00;
-  /* The logo's tile: Grafana's orange in both themes, a graphic rather than text. */
-  --color-brand: #f46800;
+  --color-accent: #3871dc;
+  /* The logo's tile: the accent blue, the same in both themes. */
+  --color-brand: #3871dc;
   --color-on-accent: #ffffff;
-  --color-tint: rgb(200 79 0 / 0.1);
+  --color-tint: rgb(56 113 220 / 0.11);
   --color-failing: #cf0e5b;
-  --color-affected: #7a6000;
+  --color-affected: #bd4b00;
   --color-healthy: #0a764e;
   --color-on-lane: #111113;
 }
@@ -59,7 +59,7 @@
     --color-surface: #22252b;
     --color-card: #181b1f;
     --color-card-failing: #2a1a20;
-    --color-card-affected: #29271a;
+    --color-card-affected: #2a2218;
     --color-faint: #8e8e9e;
     --color-well: #111217;
     --color-hover: #2c3039;
@@ -68,20 +68,20 @@
     --color-card-line: rgb(204 204 220 / 0.15);
     --color-dot: #1f2128;
     --color-failing-bg: rgb(242 73 92 / 0.15);
-    --color-affected-bg: rgb(250 222 42 / 0.13);
+    --color-affected-bg: rgb(255 152 48 / 0.14);
     --color-lane-ok: #243a27;
     --color-healthy-bg: rgb(115 191 105 / 0.15);
-    --color-lane-affected: #fade2a;
+    --color-lane-affected: #ff9830;
     --color-lane-failing: #f2495c;
     --color-line: rgb(204 204 220 / 0.12);
     --color-t1: #ccccdc;
     --color-t2: rgb(204 204 220 / 0.8);
     --color-t3: rgb(204 204 220 / 0.6);
-    --color-accent: #f46800;
-    --color-on-accent: #111217;
-    --color-tint: rgb(244 104 0 / 0.16);
+    --color-accent: #3d71d9;
+    --color-on-accent: #ffffff;
+    --color-tint: rgb(61 113 217 / 0.16);
     --color-failing: #ff5286;
-    --color-affected: #fade2a;
+    --color-affected: #ff9830;
     --color-healthy: #73bf69;
   }
 }
