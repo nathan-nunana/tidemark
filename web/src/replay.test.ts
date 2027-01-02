@@ -574,13 +574,13 @@ describe('deploysOf and repositories on the map', () => {
     expect(deploysOf(changes)).toEqual([['shop/payments', 'payments']]);
   });
 
-  it('puts the repository in that app, left of it, and one that deploys nothing outside', () => {
+  it('puts the repository in that app, left of it, and one that deploys nothing in the first column too', () => {
     const replay = replayFromChanges(changes, ms('2026-12-30T03:00:00Z'));
     const node = (id: string) => replay.services.find((s) => s.id === id);
     expect(node('shop/payments')?.project).toBe('payments');
     // Higher columns are drawn further left.
     expect(node('shop/payments')?.column).toBeGreaterThan(node('payments')?.column ?? Infinity);
-    expect(node('shop/docs')?.column).toBe(0);
+    expect(node('shop/docs')?.column).toBe(node('shop/payments')?.column);
     expect(replay.deploys).toEqual([['shop/payments', 'payments']]);
   });
 });

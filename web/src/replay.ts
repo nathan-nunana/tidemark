@@ -819,8 +819,13 @@ export function groupedByProject(replay: Replay): Replay {
   const ids = replay.services.map((s) => s.id);
   const deploys = replay.deploys ?? [];
   const deploying = new Set(deploys.map(([repo]) => repo));
+  // Every repository starts the flow, whether or not it deployed anything.
+  const starts = new Set([
+    ...deploying,
+    ...replay.services.filter((s) => /^(GitHub|GitLab)$/.test(s.kind)).map((s) => s.id),
+  ]);
   const outside = new Set(
-    replay.services.filter((s) => s.column === 0 && !deploying.has(s.id)).map((s) => s.id),
+    replay.services.filter((s) => s.column === 0 && !starts.has(s.id)).map((s) => s.id),
   );
   // As for a recorded replay: a repository joins the app of what it deploys
   // and starts the flow.
@@ -830,7 +835,7 @@ export function groupedByProject(replay: Replay): Replay {
     outside,
     [...replay.links, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
     project,
-    deploying,
+    starts,
   );
   return {
     ...replay,
@@ -951,15 +956,22 @@ export function replayFromChanges(
   const deploying = new Set(deploys.map(([repo]) => repo));
   const outside = new Set(
     [...nodes]
-      .filter(
-        ([id, node]) =>
-          node.source &&
-          node.source !== 'alert' &&
-          (OUTSIDE.has(node.source) ||
-            (node.resource !== undefined && REPOSITORIES.has(node.source) && !deploying.has(id))),
-      )
+      .filter(([, node]) => node.source && node.source !== 'alert' && OUTSIDE.has(node.source))
       .map(([id]) => id),
   );
+  // Every repository starts the flow, whether or not it deployed anything.
+  const starts = new Set([
+    ...deploying,
+    ...[...nodes]
+      .filter(
+        ([, node]) =>
+          node.resource !== undefined &&
+          node.source !== undefined &&
+          node.source !== 'alert' &&
+          REPOSITORIES.has(node.source),
+      )
+      .map(([id]) => id),
+  ]);
   // The services file wins over the part-of label, which wins over the namespace.
   const own = new Map<string, string>();
   for (const change of changes) {
@@ -986,7 +998,7 @@ export function replayFromChanges(
     outside,
     [...flow, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
     project,
-    deploying,
+    starts,
   );
   const services = [...nodes.entries()].map(([id, node]): MapService => {
     const { column, row } = place.get(id) ?? { column: 1, row: 0 };

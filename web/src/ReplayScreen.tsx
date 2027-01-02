@@ -1174,7 +1174,12 @@ export function ServiceMap({
                       opacity={
                         faded(byId.get(link.from)) && faded(byId.get(link.to))
                           ? 0.15
-                          : chain.size > 0 && !link.onChain
+                          : (chain.size > 0 && !link.onChain) ||
+                              // A quiet call between apps crosses their boxes,
+                              // so it recedes rather than reading as part of either.
+                              (link.tone === 'edge' &&
+                                !link.onChain &&
+                                bandOf.get(link.from) !== bandOf.get(link.to))
                             ? 0.4
                             : 1
                       }
@@ -1857,31 +1862,46 @@ function TimeSlider({
 
   // Oldest first, each marker takes the first row where it clears the last
   // one by its width. Positions are in pixels of the track. With both rows
-  // taken, a change folds into the marker it would cover, which counts it,
-  // unless it is a likely cause, which always gets a marker of its own.
+  // taken, a change folds into the change marker it would cover, which counts
+  // it. An alert or a likely cause never folds: it takes a third row if it
+  // must, so markers don't cover each other.
+  interface Item {
+    at: number;
+    width: number;
+    tag: string;
+    set?: ChangeSet;
+    alert?: Replay['alerts'][number];
+  }
+  const items: Item[] = [
+    ...sets.map((set): Item => {
+      const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
+      const width = 22 + tag.length * 6 + (rank.has(set.id) ? 12 : 0);
+      return { set, tag, at: ms(set.startedAt), width };
+    }),
+    ...replay.alerts
+      .filter((alert) => inView(ms(alert.fired_at)))
+      .map((alert): Item => ({ alert, tag: 'Alert', at: ms(alert.fired_at), width: 44 })),
+  ].sort((a, b) => a.at - b.at);
   const lastInRow: number[] = [];
-  const lastMarker: number[] = [];
-  const placed: { set: ChangeSet; at: number; tag: string; row: number; more: ChangeSet[] }[] = [];
-  for (const set of [...sets].reverse()) {
-    const at = ms(set.startedAt);
-    const x = share(at) * track;
-    const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
-    const width = 22 + tag.length * 6 + (rank.has(set.id) ? 12 : 0);
-    let row = track === 0 ? 0 : lastInRow.findIndex((right) => x - width / 2 > right + 2);
+  const lastSet: (number | undefined)[] = [];
+  const placed: (Item & { row: number; more: ChangeSet[] })[] = [];
+  for (const item of items) {
+    const x = share(item.at) * track;
+    let row = track === 0 ? 0 : lastInRow.findIndex((right) => x - item.width / 2 > right + 2);
     if (row === -1 && lastInRow.length < MARKER_ROWS) row = lastInRow.length;
     if (row === -1) {
       // The row that frees up first holds the marker this one would cover.
       const freest = lastInRow.indexOf(Math.min(...lastInRow));
-      const host = placed[lastMarker[freest] ?? -1];
-      if (host && !rank.has(set.id)) {
-        host.more.push(set);
+      const host = placed[lastSet[freest] ?? lastSet.findLast((i) => i !== undefined) ?? -1];
+      if (host && item.set && !rank.has(item.set.id)) {
+        host.more.push(item.set);
         continue;
       }
-      row = freest;
+      row = lastInRow.length <= MARKER_ROWS ? lastInRow.length : freest;
     }
-    lastInRow[row] = x + width / 2 + 14;
-    lastMarker[row] = placed.length;
-    placed.push({ set, at, tag, row, more: [] });
+    lastInRow[row] = x + item.width / 2 + 14;
+    if (item.set) lastSet[row] = placed.length;
+    placed.push({ ...item, row, more: [] });
   }
   const lane = Math.max(1, lastInRow.length) * MARKER_ROW + 4;
 
@@ -1989,13 +2009,13 @@ function TimeSlider({
         <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
-      <div className="mt-1.5 grid grid-cols-[96px_minmax(0,1fr)] max-md:grid-cols-[76px_minmax(0,1fr)]">
+      <div className="mt-1.5 grid grid-cols-[128px_minmax(0,1fr)] max-md:grid-cols-[76px_minmax(0,1fr)]">
         <div className="text-secondary text-t2 pt-6">
           <div style={{ height: `${String(lane)}px`, lineHeight: `${String(lane)}px` }}>
             Changes
           </div>
           {lanes.map((s) => (
-            <div key={s.id} className="h-6 truncate pr-2 leading-6">
+            <div key={s.id} title={s.name} className="h-6 truncate pr-2 leading-6">
               {s.name}
             </div>
           ))}
@@ -2019,7 +2039,13 @@ function TimeSlider({
           />
           <div style={{ height: `${String(lane)}px` }} />
           {lanes.map((s) => (
-            <Lane key={s.id} replay={replay} service={s} pct={pct} />
+            <Lane
+              key={s.id}
+              replay={replay}
+              service={s}
+              pct={pct}
+              px={(from, to) => (share(to) - share(from)) * track}
+            />
           ))}
           {alertSpans(replay, begin, end).map(({ from, to }) => (
             <div
@@ -2052,7 +2078,26 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
-          {placed.map(({ set, at, tag, row, more }) => {
+          {placed.map(({ set, alert, at, tag, row, more }) => {
+            if (alert) {
+              const label = `${clock(at)} ${alertNoun(alertTool(alert.source))}: ${alert.title}`;
+              return (
+                <button
+                  key={alert.fired_at + alert.service}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  onClick={() => {
+                    onJump(at, alert.service);
+                  }}
+                  style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
+                  className="bg-failing-bg text-failing absolute flex h-5 -translate-x-1/2 items-center rounded-full px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
+                >
+                  Alert
+                </button>
+              );
+            }
+            if (!set) return null;
             const first = set.events[0];
             const place = rank.get(set.id);
             const label = `${clock(at)} ${set.title}${
@@ -2082,27 +2127,6 @@ function TimeSlider({
               </button>
             );
           })}
-          {replay.alerts
-            .filter((alert) => inView(ms(alert.fired_at)))
-            .map((alert) => {
-              const at = ms(alert.fired_at);
-              const label = `${clock(at)} ${alertNoun(alertTool(alert.source))}: ${alert.title}`;
-              return (
-                <button
-                  key={alert.fired_at + alert.service}
-                  type="button"
-                  aria-label={label}
-                  title={label}
-                  onClick={() => {
-                    onJump(at, alert.service);
-                  }}
-                  style={{ left: pct(at) }}
-                  className="bg-failing-bg text-failing absolute top-[27px] flex h-5 -translate-x-1/2 items-center rounded-full px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
-                >
-                  Alert
-                </button>
-              );
-            })}
           <div
             className="bg-accent pointer-events-none absolute top-3.5 bottom-5 -ml-px w-0.5"
             style={{ left: pct(t) }}
@@ -2329,10 +2353,13 @@ function Lane({
   replay,
   service,
   pct,
+  px,
 }: {
   replay: Replay;
   service: MapService;
   pct: (at: number) => string;
+  /** How wide a stretch of time is on the track, in pixels. */
+  px: (from: number, to: number) => number;
 }) {
   const spans = replay.health.filter((h) => h.service === service.id);
   const label = `${service.name}: ${spans
@@ -2350,7 +2377,8 @@ function Lane({
             width: `calc(${pct(ms(h.to))} - ${pct(ms(h.from))})`,
           }}
         >
-          {h.text}
+          {/* Words that don't fit are left to the lane's title, not clipped. */}
+          {px(ms(h.from), ms(h.to)) >= h.text.length * 6.5 + 8 && h.text}
         </div>
       ))}
     </div>
