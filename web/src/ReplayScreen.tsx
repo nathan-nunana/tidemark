@@ -182,6 +182,7 @@ export function ReplayScreen({
           changes={replay.changes}
           gaps={replay.gaps}
           health={replay.health}
+          demo={replay.demo === true}
           start={start}
           past={past}
           onGo={replay.demo ? undefined : onGo}
@@ -250,6 +251,7 @@ function Replayer({
   changes,
   gaps,
   health,
+  demo,
   start,
   past,
   onGo,
@@ -259,6 +261,8 @@ function Replayer({
   gaps: Gap[];
   /** False when only changes are known, outside the demo. */
   health: boolean;
+  /** The made-up incident, which plays from before it began. */
+  demo: boolean;
   start: ReplayStart | undefined;
   /** Showing a window that ended before the last 2 hours. */
   past: boolean;
@@ -281,13 +285,14 @@ function Replayer({
     );
   // Someone opening Replay was most likely paged, so it opens where the
   // latest alert fired, with its most likely cause. Without an alert, the
-  // demo starts before the incident and real changes at the present.
+  // demo starts before the incident and a real cluster at the present, even
+  // when its agent reported trouble earlier in the window.
   const [opening] = useState(() =>
     start
       ? within(ms(start.at))
       : latestAlert
         ? within(ms(latestAlert.fired_at))
-        : health
+        : demo
           ? begin
           : end,
   );

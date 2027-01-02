@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Replay opens at the present when no alert fired, as documented. On a cluster with an agent it opened at the start of the window, so a workload that failed and recovered earlier, such as a single pod restarting during an upgrade, looked like a current problem.
+
 ## [0.5.1] - 2027-01-02
 
 ### Changed
