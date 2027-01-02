@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.6 to 0.4.7
+
+Upgrade the server, which serves the web UI. The agents don't change, and there is no migration.
+
 ## From 0.4.5 to 0.4.6
 
 Upgrade the server. The agents don't change, and there is no migration. If sign-in fails with "No matching key found" in the server's log before you upgrade, restarting the server also clears it until the provider next rotates its keys.

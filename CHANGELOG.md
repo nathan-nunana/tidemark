@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.7] - 2027-01-02
+
 ### Fixed
 
 - The Alerts screen gives the day as well as the time for an alert that didn't fire today, so one still open from an earlier day no longer reads as this afternoon's.
@@ -192,7 +194,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/nathan-nunana/tidemark/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/nathan-nunana/tidemark/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/nathan-nunana/tidemark/compare/v0.4.3...v0.4.4
