@@ -9,6 +9,8 @@ export interface ClusterLine {
   status: string;
   /** Not heard from now, so changes may be missing. */
   offline: boolean;
+  /** Back now, after a gap in the last 2 hours whose changes may be missing. */
+  gap: boolean;
 }
 
 /** What the sidebar counts, and the clusters it lists. Absent until known. */
@@ -41,17 +43,18 @@ export function clusterLines(
           name: agent.name,
           status: since ? `Offline since ${formatClock(since)}` : 'Offline',
           offline: true,
+          gap: false,
         },
       ];
     }
     if (agent.last_heard === undefined) {
-      return [{ name: agent.name, status: 'No heartbeat', offline: true }];
+      return [{ name: agent.name, status: 'No heartbeat', offline: true, gap: false }];
     }
     const status =
       gap?.to === undefined
         ? 'Connected'
         : `Gap ${formatClock(gap.from)} to ${formatClock(gap.to)}`;
-    return [{ name: agent.name, status, offline: false }];
+    return [{ name: agent.name, status, offline: false, gap: gap?.to !== undefined }];
   });
 }
 

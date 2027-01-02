@@ -8,6 +8,7 @@ import {
   eventsOf,
   failureOrder,
   fitWindow,
+  foldedWidth,
   groupedByProject,
   incidentAt,
   layOut,
@@ -16,12 +17,14 @@ import {
   nodeName,
   nodeFor,
   nodeForSet,
+  placeMarkers,
   replayFromChanges,
   statusAt,
   upstreamOf,
   windowFor,
   withOwners,
 } from './replay.ts';
+import { areaOf, areasOf, type Geometry } from './ReplayScreen.tsx';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -232,6 +235,46 @@ describe('replayFromChanges', () => {
     expect(replay.start).toBe('2026-12-30T02:00:00.000Z');
     expect(replay.end).toBe('2026-12-30T04:00:00.000Z');
     expect([replay.health, replay.alerts, replay.links]).toEqual([[], [], []]);
+  });
+
+  it('says where each node lives, from its changes and the agents', () => {
+    const placed = replayFromChanges(
+      [
+        change({
+          id: 'a',
+          service: 'payments',
+          target: { name: 'payments', cluster: 'prod-eu-1', namespace: 'shop' },
+        }),
+        change({
+          id: 'b',
+          source: 'cloudtrail',
+          target: { name: 'orders-db-sg', aws_account: '111122223333', region: 'eu-west-1' },
+        }),
+      ],
+      now,
+      {
+        spans: [],
+        workloads: [
+          {
+            cluster: 'prod-us-1',
+            namespace: 'shop',
+            workload_kind: 'Deployment',
+            workload: 'search',
+            service: 'search',
+            status: 'healthy',
+            text: '2 of 2 ready',
+            since: '2026-12-30T03:00:00Z',
+          },
+        ],
+      },
+    );
+    const where = (id: string) => {
+      const s = placed.services.find((n) => n.id === id);
+      return [s?.cluster, s?.account, s?.region];
+    };
+    expect(where('payments')).toEqual(['prod-eu-1', undefined, undefined]);
+    expect(where('orders-db-sg')).toEqual([undefined, '111122223333', 'eu-west-1']);
+    expect(where('search')).toEqual(['prod-us-1', undefined, undefined]);
   });
 
   it('draws one node per service, or per target without one', () => {
@@ -533,13 +576,13 @@ describe('deploysOf and repositories on the map', () => {
     expect(deploysOf(changes)).toEqual([['shop/payments', 'payments']]);
   });
 
-  it('puts the repository in that app, left of it, and one that deploys nothing outside', () => {
+  it('puts the repository in that app, left of it, and one that deploys nothing in the first column too', () => {
     const replay = replayFromChanges(changes, ms('2026-12-30T03:00:00Z'));
     const node = (id: string) => replay.services.find((s) => s.id === id);
     expect(node('shop/payments')?.project).toBe('payments');
     // Higher columns are drawn further left.
     expect(node('shop/payments')?.column).toBeGreaterThan(node('payments')?.column ?? Infinity);
-    expect(node('shop/docs')?.column).toBe(0);
+    expect(node('shop/docs')?.column).toBe(node('shop/payments')?.column);
     expect(replay.deploys).toEqual([['shop/payments', 'payments']]);
   });
 });
@@ -570,6 +613,30 @@ describe('groupedByProject', () => {
     const sg = grouped.services.find((s) => s.id === 'orders-db-sg');
     expect(sg?.project).toBe('store');
     expect(grouped.services.every((s) => s.project !== undefined)).toBe(true);
+  });
+
+  it('puts a repository in the demo first, in the app of what it deploys', () => {
+    const named = {
+      ...testReplay,
+      services: [
+        {
+          id: 'shop/payments',
+          name: 'shop/payments',
+          kind: 'GitLab',
+          column: 0,
+          row: 0,
+          resource: 'shop/payments',
+          healthy: 'Merged checkout 2.1',
+        },
+        ...testReplay.services.map((s) => (s.column === 0 ? s : { ...s, project: 'store' })),
+      ],
+      deploys: [['shop/payments', 'checkout']] as [string, string][],
+    };
+    const grouped = groupedByProject(named);
+    const repo = grouped.services.find((s) => s.id === 'shop/payments');
+    expect(repo?.project).toBe('store');
+    const others = grouped.services.filter((s) => s.id !== 'shop/payments');
+    expect(others.every((s) => s.column < (repo?.column ?? 0))).toBe(true);
   });
 });
 
@@ -723,5 +790,117 @@ describe('windowFor', () => {
   it('centres 2 hours on an older moment', () => {
     const at = Date.parse('2026-12-28T09:30:00Z');
     expect(windowFor(at, now)).toEqual({ from: at - hours(1), to: at + hours(1) });
+  });
+});
+
+describe('areaOf', () => {
+  it('puts AWS and Terraform in the cloud, repositories with the code, workloads in the cluster', () => {
+    expect(areaOf('AWS RDS database')).toBe('cloud');
+    expect(areaOf('AWS')).toBe('cloud');
+    expect(areaOf('Terraform')).toBe('cloud');
+    expect(areaOf('GitLab')).toBe('code');
+    expect(areaOf('GitHub')).toBe('code');
+    expect(areaOf('Deployment in shop')).toBe('cluster');
+    expect(areaOf('Helm')).toBe('cluster');
+    expect(areaOf('Argo CD')).toBe('cluster');
+    expect(areaOf('Kubernetes')).toBe('cluster');
+    // Named only in an alert or the services file, it could be anywhere.
+    expect(areaOf('Named in an alert')).toBeUndefined();
+    expect(areaOf('Named in the services file')).toBeUndefined();
+    // A word that merely contains the letters is not AWS.
+    expect(areaOf('Deployment in laws')).toBe('cluster');
+  });
+});
+
+describe('areasOf', () => {
+  // Columns 200 apart, rows 100 apart, cards 150 wide.
+  const geometry: Geometry = { cardW: 150, x: (s) => s.column * 200, y: (s) => s.row * 100 };
+  const node = (id: string, kind: string, column: number, row = 0) => ({
+    id,
+    name: id,
+    kind,
+    column,
+    row,
+    healthy: '',
+  });
+
+  it('draws an area for each kind of place, left to right', () => {
+    const areas = areasOf(
+      [node('web', 'Deployment in shop', 0), node('db', 'AWS RDS database', 1)],
+      geometry,
+    );
+    expect(areas.map((a) => a.name)).toEqual(['Kubernetes', 'AWS']);
+  });
+
+  it('draws none round a card that could live anywhere', () => {
+    const areas = areasOf(
+      [
+        node('web', 'Deployment in shop', 0),
+        node('api', 'Deployment in shop', 0, 2),
+        // Between the two workloads, named only in an alert.
+        node('ledger', 'Named in an alert', 0, 1),
+        node('db', 'AWS RDS database', 1),
+      ],
+      geometry,
+    );
+    expect(areas).toEqual([]);
+  });
+});
+
+describe('placeMarkers', () => {
+  const change = (x: number, width = 40, folds = true) => ({
+    x,
+    width,
+    folds,
+    hosts: true,
+    kind: 'change',
+  });
+  const alert = (x: number) => ({ x, width: 46, folds: true, hosts: true, kind: 'alert' });
+  // No two markers in a row may cover each other, counts included.
+  const apart = (placed: ReturnType<typeof placeMarkers>) => {
+    for (const a of placed) {
+      for (const b of placed) {
+        if (a === b || a.row !== b.row) continue;
+        const [l, r] = a.x < b.x ? [a, b] : [b, a];
+        const half = (m: typeof a) => (m.width + foldedWidth(m.more.length)) / 2;
+        expect(l.x + half(l)).toBeLessThan(r.x - half(r));
+      }
+    }
+  };
+
+  it('puts markers that clear each other in one row', () => {
+    const placed = placeMarkers([change(0), change(100), alert(200)], 2);
+    expect(placed.map((m) => m.row)).toEqual([0, 0, 0]);
+  });
+
+  it('folds crowded changes into the marker they would cover, counting them', () => {
+    const placed = placeMarkers([change(0), change(10), change(20), change(30)], 2);
+    expect(placed).toHaveLength(2);
+    expect(placed[1]?.more).toHaveLength(2);
+    apart(placed);
+  });
+
+  it('opens a row for a likely cause rather than cover another', () => {
+    const placed = placeMarkers([change(0), change(10), change(20, 50, false)], 2);
+    expect(placed.map((m) => m.row)).toEqual([0, 1, 2]);
+    apart(placed);
+  });
+
+  it('folds an alert only into another alert', () => {
+    const placed = placeMarkers([change(0), change(10), alert(20), alert(30)], 2);
+    expect(placed.map((m) => [m.kind, m.row, m.more.length])).toEqual([
+      ['change', 0, 0],
+      ['change', 1, 0],
+      ['alert', 2, 1],
+    ]);
+    apart(placed);
+  });
+
+  it('keeps a grown host clear of the next marker in its row', () => {
+    // Many changes fold into the first, whose count makes it wider; a later
+    // marker that would touch it goes to another row.
+    const crowd = [0, 2, 4, 6, 8, 10].map((x) => change(x));
+    const placed = placeMarkers([...crowd, change(70), change(90)], 2);
+    apart(placed);
   });
 });

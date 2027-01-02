@@ -1,3 +1,4 @@
+import { Panel } from './Panel.tsx';
 import { type ReactNode, useState } from 'react';
 import {
   type AgentCall,
@@ -51,30 +52,35 @@ function CallList({ calls, truncated }: { calls: AgentCall[]; truncated: boolean
   // The latest call opens, so the screen shows what a call looks like.
   const [open, setOpen] = useState<number | null>(0);
   return (
-    <div className="max-w-[1080px] px-6 pt-6 pb-10">
-      <p className="text-t2 mt-0 mb-4 max-w-[64ch]">
-        What people&apos;s agents asked through <code>tm mcp</code> in the last 24 hours, the reads
-        Tidemark answered, and what each got back. Agents see only their person&apos;s teams&apos;
-        changes.
-      </p>
-      <div className="grid gap-2">
-        {calls.map((call, index) => (
-          <CallRow
-            key={`${call.agent}${call.at}${String(index)}`}
-            call={call}
-            open={open === index}
-            onToggle={() => {
-              setOpen(open === index ? null : index);
-            }}
-          />
-        ))}
-      </div>
-      {truncated && (
-        <p className="text-t3 mt-3 mb-0">
-          Older calls from the last 24 hours aren&apos;t shown. The read audit log at{' '}
-          <code>/v1/audit</code> has every read.
+    <div className="px-3 pb-3">
+      <Panel
+        title="Calls"
+        info={`${String(calls.length)} in the last 24 hours`}
+        body="min-h-0 flex-1 px-3 pb-3"
+      >
+        <p className="text-t3 mt-0 mb-2.5 max-w-[80ch]">
+          What people&apos;s agents asked through <code>tm mcp</code>, the reads Tidemark answered,
+          and what each got back. Agents see only their person&apos;s teams&apos; changes.
         </p>
-      )}
+        <div className="grid gap-2">
+          {calls.map((call, index) => (
+            <CallRow
+              key={`${call.agent}${call.at}${String(index)}`}
+              call={call}
+              open={open === index}
+              onToggle={() => {
+                setOpen(open === index ? null : index);
+              }}
+            />
+          ))}
+        </div>
+        {truncated && (
+          <p className="text-t3 mt-3 mb-0">
+            Older calls from the last 24 hours aren&apos;t shown. The read audit log at{' '}
+            <code>/v1/audit</code> has every read.
+          </p>
+        )}
+      </Panel>
     </div>
   );
 }
@@ -103,12 +109,12 @@ function CallRow({
   const last = call.reads.at(-1);
   const lines = last ? answerLines(last) : [];
   return (
-    <article className="bg-panel border-line rounded-xl border">
+    <article className="bg-page border-line rounded-sm border">
       <button
         type="button"
         aria-expanded={open}
         onClick={onToggle}
-        className="hover:bg-hover grid w-full grid-cols-[64px_minmax(0,1fr)_auto] gap-x-3.5 gap-y-0.5 rounded-xl px-3.5 py-3 text-left max-md:grid-cols-1"
+        className="hover:bg-hover grid w-full grid-cols-[64px_minmax(0,1fr)_auto] gap-x-3.5 gap-y-0.5 rounded-sm px-3 py-2.5 text-left max-md:grid-cols-1"
       >
         <span className="text-t3 tabular-nums">{formatWhen(call.at)}</span>
         <span className="min-w-0">
@@ -159,7 +165,7 @@ function CallRow({
           {last?.answer !== null && last?.answer !== undefined && (
             <details>
               <summary className="text-t3 hover:text-t1 cursor-pointer">Answer as sent</summary>
-              <pre className="text-secondary bg-well mt-1.5 mb-0 max-h-80 overflow-auto rounded-lg p-3">
+              <pre className="text-secondary bg-well mt-1.5 mb-0 max-h-80 overflow-auto rounded-sm p-3">
                 {JSON.stringify(last.answer, null, 2)}
               </pre>
             </details>

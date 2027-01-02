@@ -37,6 +37,10 @@ const mapServiceSchema = z.object({
   resource: z.string().optional(),
   /** The app the node is part of. With it, the map draws a box per app. */
   project: z.string().optional(),
+  /** Where it lives: a workload's cluster, or an AWS resource's account and region. */
+  cluster: z.string().optional(),
+  account: z.string().optional(),
+  region: z.string().optional(),
   healthy: z.string(),
 });
 
@@ -62,6 +66,8 @@ const replaySchema = z.object({
     z.object({
       /** The stored alert, whose causes can be ranked. */
       id: z.number().int().optional(),
+      /** The tool that sent it, such as alertmanager. */
+      source: z.string().optional(),
       service: z.string(),
       title: z.string(),
       fired_at: iso,
@@ -87,6 +93,8 @@ const alertListSchema = z.object({
   alerts: z.array(
     z.object({
       id: z.number().int(),
+      /** The tool that sent it, such as alertmanager. */
+      source: z.string().optional(),
       name: z.string(),
       summary: z.string(),
       service: z.string().optional(),
@@ -172,6 +180,19 @@ export interface ReplayEvent {
   node?: string;
   /** The first change of a change set. */
   change?: string;
+  /** The tool that sent an alert, as people call it. */
+  tool?: string;
+}
+
+const ALERT_TOOLS: Record<string, string> = {
+  alertmanager: 'Alertmanager',
+  grafana: 'Grafana',
+  pagerduty: 'PagerDuty',
+};
+
+/** The tool an alert came from, as people call it, when Tidemark knows it. */
+export function alertTool(source: string | undefined): string | undefined {
+  return source === undefined ? undefined : ALERT_TOOLS[source];
 }
 
 /**
@@ -197,13 +218,22 @@ export function eventsOf(replay: Replay, changes: readonly Change[]): ReplayEven
     });
   }
   for (const alert of replay.alerts) {
-    events.push({ at: ms(alert.fired_at), kind: 'alert', text: alert.title, node: alert.service });
+    const tool = alertTool(alert.source);
+    const from = tool === undefined ? {} : { tool };
+    events.push({
+      at: ms(alert.fired_at),
+      kind: 'alert',
+      text: alert.title,
+      node: alert.service,
+      ...from,
+    });
     if (alert.resolved_at !== undefined)
       events.push({
         at: ms(alert.resolved_at),
         kind: 'resolved',
         text: alert.title,
         node: alert.service,
+        ...from,
       });
   }
   for (const span of replay.health) {
@@ -787,9 +817,26 @@ export function groupedByProject(replay: Replay): Replay {
   );
   if (own.size === 0) return replay;
   const ids = replay.services.map((s) => s.id);
-  const outside = new Set(replay.services.filter((s) => s.column === 0).map((s) => s.id));
-  const project = projectsOf(ids, own, replay.links);
-  const place = layOutByProject(ids, outside, replay.links, project);
+  const deploys = replay.deploys ?? [];
+  const deploying = new Set(deploys.map(([repo]) => repo));
+  // Every repository starts the flow, whether or not it deployed anything.
+  const starts = new Set([
+    ...deploying,
+    ...replay.services.filter((s) => /^(GitHub|GitLab)$/.test(s.kind)).map((s) => s.id),
+  ]);
+  const outside = new Set(
+    replay.services.filter((s) => s.column === 0 && !starts.has(s.id)).map((s) => s.id),
+  );
+  // As for a recorded replay: a repository joins the app of what it deploys
+  // and starts the flow.
+  const project = projectsOf(ids, own, [...replay.links, ...deploys]);
+  const place = layOutByProject(
+    ids,
+    outside,
+    [...replay.links, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
+    project,
+    starts,
+  );
   return {
     ...replay,
     services: replay.services.map((s) => ({
@@ -844,23 +891,47 @@ export function replayFromChanges(
   const nodes = new Map<
     string,
     // No source: only the services file names it.
-    { service?: string; resource?: string; source?: Change['source'] | 'alert'; count: number }
+    {
+      service?: string;
+      resource?: string;
+      source?: Change['source'] | 'alert';
+      count: number;
+      place?: Pick<MapService, 'cluster' | 'account' | 'region'>;
+    }
   >();
+  const placeOf = (change: Change): Pick<MapService, 'cluster' | 'account' | 'region'> => {
+    const t = change.target;
+    return {
+      ...(t?.cluster === undefined ? {} : { cluster: t.cluster }),
+      ...(t?.aws_account === undefined ? {} : { account: t.aws_account }),
+      ...(t?.region === undefined ? {} : { region: t.region }),
+    };
+  };
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
     const id = nodeName(change);
     if (id === undefined) continue;
     const node = nodes.get(id);
-    if (node) node.count += 1;
-    else
+    if (node) {
+      node.count += 1;
+      node.place = { ...placeOf(change), ...node.place };
+    } else
       nodes.set(id, {
         ...(change.service === undefined ? { resource: id } : { service: id }),
         source: change.source,
         count: 1,
+        place: placeOf(change),
       });
   }
   for (const workload of [...health.workloads, ...health.spans]) {
-    if (!nodes.has(workload.service))
-      nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
+    const node = nodes.get(workload.service);
+    if (!node)
+      nodes.set(workload.service, {
+        service: workload.service,
+        source: 'kubernetes',
+        count: 0,
+        place: { cluster: workload.cluster },
+      });
+    else node.place = { cluster: workload.cluster, ...node.place };
   }
   const placed = alerts.flatMap((alert) =>
     alert.service === undefined ? [] : [{ ...alert, service: alert.service }],
@@ -885,15 +956,22 @@ export function replayFromChanges(
   const deploying = new Set(deploys.map(([repo]) => repo));
   const outside = new Set(
     [...nodes]
-      .filter(
-        ([id, node]) =>
-          node.source &&
-          node.source !== 'alert' &&
-          (OUTSIDE.has(node.source) ||
-            (node.resource !== undefined && REPOSITORIES.has(node.source) && !deploying.has(id))),
-      )
+      .filter(([, node]) => node.source && node.source !== 'alert' && OUTSIDE.has(node.source))
       .map(([id]) => id),
   );
+  // Every repository starts the flow, whether or not it deployed anything.
+  const starts = new Set([
+    ...deploying,
+    ...[...nodes]
+      .filter(
+        ([, node]) =>
+          node.resource !== undefined &&
+          node.source !== undefined &&
+          node.source !== 'alert' &&
+          REPOSITORIES.has(node.source),
+      )
+      .map(([id]) => id),
+  ]);
   // The services file wins over the part-of label, which wins over the namespace.
   const own = new Map<string, string>();
   for (const change of changes) {
@@ -920,7 +998,7 @@ export function replayFromChanges(
     outside,
     [...flow, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
     project,
-    deploying,
+    starts,
   );
   const services = [...nodes.entries()].map(([id, node]): MapService => {
     const { column, row } = place.get(id) ?? { column: 1, row: 0 };
@@ -938,6 +1016,7 @@ export function replayFromChanges(
       ...(node.service === undefined ? {} : { service: node.service }),
       ...(node.resource === undefined ? {} : { resource: node.resource }),
       ...(project.has(id) ? { project: project.get(id) } : {}),
+      ...node.place,
       healthy:
         [
           current.get(id),
@@ -973,6 +1052,7 @@ export function replayFromChanges(
       .sort((a, b) => ms(a.started_at) - ms(b.started_at))
       .map((alert) => ({
         id: alert.id,
+        ...(alert.source === undefined ? {} : { source: alert.source }),
         service: alert.service,
         title: alert.summary,
         fired_at: alert.started_at,
@@ -1149,4 +1229,58 @@ export function useReplay(at?: number): ReplayState {
   }, [at]);
 
   return replay;
+}
+
+/** A marker on the timeline's changes lane, before it is given a row. */
+export interface Marker {
+  /** Its centre, in pixels from the start of the track. */
+  x: number;
+  /** Its width in pixels, without a count of folded markers. */
+  width: number;
+  /** Whether it may fold into a marker of its kind it would cover. */
+  folds: boolean;
+  /** Whether other markers of its kind may fold into it. */
+  hosts: boolean;
+  /** Markers fold only into their own kind, so an alert never hides a change. */
+  kind: string;
+}
+
+/** The width a `+N` count of folded markers adds to its host. */
+export const foldedWidth = (n: number) => (n === 0 ? 0 : 10 + String(n).length * 7);
+
+/**
+ * Gives each marker a row so none covers another. Oldest first, a marker
+ * takes the first row where it clears the last one there; with `rows`
+ * taken, a marker that folds joins the nearest host of its kind that ends
+ * a row, which grows by its count, and anything else opens a row of its own.
+ */
+export function placeMarkers<T extends Marker>(
+  markers: readonly T[],
+  rows: number,
+): (T & { row: number; more: T[] })[] {
+  const GAP = 16;
+  const placed: (T & { row: number; more: T[] })[] = [];
+  /** The placed marker that ends each row. */
+  const last: number[] = [];
+  const right = (i: number) => {
+    const p = placed[i];
+    return p ? p.x + (p.width + foldedWidth(p.more.length)) / 2 : -Infinity;
+  };
+  for (const marker of [...markers].sort((a, b) => a.x - b.x)) {
+    const left = marker.x - marker.width / 2;
+    let row = last.findIndex((i) => left >= right(i) + GAP);
+    if (row === -1 && last.length < rows) row = last.length;
+    if (row === -1 && marker.folds) {
+      const hosts = last.filter((i) => placed[i]?.hosts === true && placed[i].kind === marker.kind);
+      const host = placed[Math.max(-1, ...hosts)];
+      if (host) {
+        host.more.push(marker);
+        continue;
+      }
+    }
+    if (row === -1) row = last.length;
+    last[row] = placed.length;
+    placed.push({ ...marker, row, more: [] });
+  }
+  return placed;
 }

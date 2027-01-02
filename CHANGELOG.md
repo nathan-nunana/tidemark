@@ -4,8 +4,23 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The web UI is laid out the way Grafana lays out its pages: a top bar with the logo and a breadcrumb, the current screen marked by a bar in the sidebar, and content in titled panels. Replay's banner is an alert strip, its map and timeline are panels, a **Likely causes** panel sits beside the map on wide screens, and the timeline's lanes read as a state timeline with a dashed line under each change and alert. Alerts and Changes put their lists and details in panels. Each screen's title sits beside a toolbar of its filters: Replay's **App**, **Copy link** and **Go to a time**; Alerts' **State** and **Tool**; Changes' search, **Cluster**, **Source** and time range. The top bar searches every change (⌘K). Replay's banner opens the firing alert with **Open alert**, and the Alerts screen tags each alert Firing or Resolved and shows the top cause's score in a panel of its own, with the reasons under the cause. The map's pills and key share its title row, the timeline takes at most 45% of the height so the map keeps room on smaller screens, and Likely causes says why the first ranks first.
+- The logo is a white mark on a solid blue tile, in the app, the favicon and the docs. Likely causes colours only the top cause's bar, and a cluster whose agent had a gap shows it in orange in the sidebar, with each cluster's status on a line under its name.
+- Healthy things show in Grafana's green: healthy lanes on Replay's timeline, in a quiet tint, healthy nodes' states and apps on its map, the all-clear banner, resolved alerts, connected clusters and sources that are online or receiving. Anything whose health isn't recorded stays grey.
+- Sources, Incidents and Ask an agent use the same titled panels as the other screens. Incidents' calendar fills the width, with the month picker and **Print or save as PDF** in the toolbar.
+- The web UI uses Grafana's palette, which teams already know: a blue accent instead of teal, Grafana's reds and oranges for failing and affected, and squarer corners.
+- Replay's app boxes show dashed areas for where things live, in the order the flow runs: the repository (GitLab or GitHub), the workloads (Kubernetes) and the AWS resources (AWS). Each has an icon and says where it is: the cluster, or the AWS region and account. A service named only in an alert or the services file joins no area.
+- Replay names the tool an alert came from, such as "Alertmanager alert fired", in its banner, the line by the clock and the alert marker's label.
+- The demo's Replay map shows the `shop/payments` repository in the first column with its dashed **Deploys** line to payments, and its merge and pipeline name the repository as real GitLab changes do.
+- The demo's Replay covers the whole two hours and every source, not just the checkout outage: the search repository's revert, ingress-nginx and recommendations in the second cluster, an IAM role in the reporting app, and the Grafana and PagerDuty alerts beside Alertmanager's. It opens on the latest alert, the recommendations upgrade that failed.
+- A **Deploys** line arches over the cards between a repository and what it deployed on the same row, instead of running through them.
+
 ### Fixed
 
+- Replay's timeline markers no longer cover each other: alerts take part in the placement, markers are sized by their words and counts, alerts close together fold into one (`Alert +1`), and a likely cause that can't fit takes another row, so narrow windows no longer stack markers on top of each other. Health bars too short for their words drop them instead of showing clipped fragments, and lane names have more room.
+- A repository that deployed nothing sits in the first column with the other repositories, instead of alone at the far end of its box. Calls between apps are drawn fainter, since they cross both boxes.
 - Replay opens at the present when no alert fired, as documented. On a cluster with an agent it opened at the start of the window, so a workload that failed and recovered earlier, such as a single pod restarting during an upgrade, looked like a current problem.
 
 ## [0.5.1] - 2027-01-02

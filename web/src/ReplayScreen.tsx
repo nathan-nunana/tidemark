@@ -8,10 +8,14 @@ import {
   groupChangeSets,
   headline,
   shortActor,
+  sourceLabels,
   tickLabels,
 } from './changes.ts';
+import { Panel, WarningIcon } from './Panel.tsx';
+import { PageTools, Variable, toolButton } from './page-tools.tsx';
 import {
   type Alert,
+  alertTool,
   type Cause,
   type HealthStatus,
   type MapService,
@@ -29,6 +33,8 @@ import {
   incidentAt,
   isPast,
   ms,
+  type Marker,
+  placeMarkers,
   nodeFor,
   nodeForSet,
   statusAt,
@@ -49,7 +55,7 @@ export interface ReplayStart {
 /** Incident time per playback tick at 1×: a minute plays in a second. */
 const TICK_MS = 100;
 const STEP_MS = 6000;
-/** A node shows a change in teal for this long after it lands. */
+/** A node shows a change in the accent for this long after it lands. */
 const RECENT_MS = 3 * 60 * 1000;
 
 /** Map geometry in pixels: round nodes in columns, read left to right, each
@@ -67,13 +73,13 @@ const PAD = 24;
 /** Room above the first row. */
 const TOP = 16;
 /** An app's box: room for its name above its nodes, and the space between boxes. */
-const GROUP_HEAD = 46;
-const GROUP_FOOT = 6;
+const GROUP_HEAD = 62;
+const GROUP_FOOT = 12;
 const GROUP_GAP = 14;
 
 const n = (v: number) => String(Math.round(v));
 
-interface Geometry {
+export interface Geometry {
   cardW: number;
   x: (s: MapService) => number;
   y: (s: MapService) => number;
@@ -106,6 +112,142 @@ function linkPath(caller: MapService, callee: MapService, geometry: Geometry) {
   };
 }
 
+/**
+ * A repository's line to what it deployed. On its own row with other cards
+ * in between, a level line would run through them and read as deploying the
+ * first, so it arches over their circles instead.
+ */
+function deployPath(
+  repo: MapService,
+  to: MapService,
+  geometry: Geometry,
+  services: readonly MapService[],
+) {
+  const { x, y } = geometry;
+  const blocked = services.some(
+    (s) => y(s) === y(repo) && y(s) === y(to) && x(s) > x(repo) && x(s) < x(to),
+  );
+  if (!blocked) return linkPath(repo, to, geometry);
+  const { cardW } = geometry;
+  const ax = x(repo) + cardW / 2 + R;
+  const bx = x(to) + cardW / 2 - R - 4;
+  const level = y(repo) + R;
+  // Above the areas' labels, below the app's name.
+  const top = y(repo) - 30;
+  const r = 18;
+  return {
+    d: `M ${n(ax)} ${n(level)} C ${n(ax + r)} ${n(level)} ${n(ax + r)} ${n(top)} ${n(ax + 2 * r)} ${n(top)} L ${n(bx - 2 * r)} ${n(top)} C ${n(bx - r)} ${n(top)} ${n(bx - r)} ${n(level)} ${n(bx)} ${n(level)}`,
+  };
+}
+
+/** Where a node lives, from its kind: where the code is, the cluster, or AWS. */
+export type Area = 'code' | 'cluster' | 'cloud';
+export function areaOf(kind: string): Area | undefined {
+  if (/\baws\b|terraform/i.test(kind)) return 'cloud';
+  if (/git(hub|lab)/i.test(kind)) return 'code';
+  // Only what is known to run in a cluster: a workload, or what deploys
+  // into one. Something named only in an alert or the services file could
+  // be anywhere, so it joins no area rather than be guessed into one.
+  if (
+    /kubernetes|deployment|statefulset|daemonset|cronjob|\bjob\b|\bpod\b|helm|argo|flux/i.test(kind)
+  )
+    return 'cluster';
+  return undefined;
+}
+
+/** An area's name, from what its nodes are. */
+function areaName(area: Area, members: readonly MapService[]): string {
+  if (area === 'cluster') return 'Kubernetes';
+  if (area === 'cloud') return members.every((m) => /\baws\b/i.test(m.kind)) ? 'AWS' : 'Cloud';
+  const hosts = new Set(members.map((m) => (/github/i.test(m.kind) ? 'GitHub' : 'GitLab')));
+  return hosts.size === 1 ? [...hosts].join('') : 'Repositories';
+}
+
+/** The one value members share, else how many there are, else nothing. */
+function shared(values: readonly (string | undefined)[], many: string): string | undefined {
+  const distinct = [...new Set(values.filter((v) => v !== undefined))];
+  if (distinct.length === 0) return undefined;
+  return distinct.length === 1 ? distinct[0] : `${String(distinct.length)} ${many}`;
+}
+
+/** Where an area's nodes are: its cluster, or its AWS region and account. */
+function areaPlace(area: Area, members: readonly MapService[]): string | undefined {
+  if (area === 'cluster')
+    return shared(
+      members.map((m) => m.cluster),
+      'clusters',
+    );
+  if (area === 'code') return undefined;
+  const parts = [
+    shared(
+      members.map((m) => m.region),
+      'regions',
+    ),
+    shared(
+      members.map((m) => m.account),
+      'accounts',
+    ),
+  ].filter((p) => p !== undefined);
+  return parts.length ? parts.join(', ') : undefined;
+}
+
+/** The mark of where an area's nodes live, drawn with the cards' icons. */
+const areaIcon = (area: Area) =>
+  kindIcon(area === 'code' ? 'GitLab' : area === 'cluster' ? 'Helm' : 'AWS');
+
+/**
+ * The areas of an app's box: a box around its repositories, its cluster's
+ * workloads and its AWS resources, each named. Columns keep them apart, as
+ * the flow runs from the code through the cluster to AWS; where they would
+ * overlap, the app draws none rather than mislead.
+ */
+export function areasOf(members: readonly MapService[], geometry: Geometry) {
+  const { cardW, x, y } = geometry;
+  const INSET = 5;
+  const areas = (['code', 'cluster', 'cloud'] as const).flatMap((area) => {
+    const inside = members.filter((m) => areaOf(m.kind) === area);
+    if (inside.length === 0) return [];
+    const left = Math.min(...inside.map(x)) - INSET;
+    const right = Math.max(...inside.map(x)) + cardW + INSET;
+    const top = Math.min(...inside.map(y)) - 24;
+    const bottom = Math.max(...inside.map(y)) + CARD_H + 4;
+    const place = areaPlace(area, inside);
+    return [
+      {
+        area,
+        name: areaName(area, inside),
+        ...(place === undefined ? {} : { place }),
+        left,
+        top,
+        width: right - left,
+        height: bottom - top,
+      },
+    ];
+  });
+  const overlap = areas.some((a, i) =>
+    areas.some(
+      (b, j) =>
+        i < j &&
+        a.left < b.left + b.width &&
+        b.left < a.left + a.width &&
+        a.top < b.top + b.height &&
+        b.top < a.top + a.height,
+    ),
+  );
+  // A card in no area drawn inside one would read as living there.
+  const strays = members.filter((m) => areaOf(m.kind) === undefined);
+  const holds = areas.some((a) =>
+    strays.some(
+      (m) =>
+        x(m) < a.left + a.width &&
+        x(m) + cardW > a.left &&
+        y(m) < a.top + a.height &&
+        y(m) + CARD_H > a.top,
+    ),
+  );
+  return overlap || holds || areas.length < 2 ? [] : areas;
+}
+
 /** Follows an element's width, so the map can fit the panel it's in. */
 function useWidth(): [(el: HTMLElement | null) => void, number] {
   const [width, setWidth] = useState(0);
@@ -124,8 +266,8 @@ function useWidth(): [(el: HTMLElement | null) => void, number] {
   return [setEl, width];
 }
 
-/** How a link is drawn: grey, teal when it touches the selected card, or
- * amber or red when neither end is healthy. Later tones draw on top, so a
+/** How a link is drawn: grey, the accent when it touches the selected card, or
+ * orange or red when neither end is healthy. Later tones draw on top, so a
  * failure path is never hidden behind a selected link. */
 type Tone = 'edge' | 'selected' | 'affected' | 'failing';
 const TONES: readonly Tone[] = ['edge', 'selected', 'affected', 'failing'];
@@ -147,10 +289,13 @@ const clock = (t: number) => formatWhen(new Date(t).toISOString());
 export function ReplayScreen({
   start,
   onGo,
+  onOpenAlert,
 }: {
   start?: ReplayStart | undefined;
   /** Open Replay at a moment, or at the present without one. */
   onGo: (at?: number) => void;
+  /** Opens the alert that fired at this moment on the Alerts screen. */
+  onOpenAlert?: ((alert: Alert) => void) | undefined;
 }) {
   const at = start ? ms(start.at) : undefined;
   const replay = useReplay(at);
@@ -186,6 +331,7 @@ export function ReplayScreen({
           start={start}
           past={past}
           onGo={replay.demo ? undefined : onGo}
+          onOpenAlert={onOpenAlert}
         />
       );
   }
@@ -216,13 +362,9 @@ function GoTo({ past, onGo }: { past: boolean; onGo: (at?: number) => void }) {
         onChange={(e) => {
           setValue(e.target.value);
         }}
-        className="bg-panel border-line text-secondary min-h-7 rounded-lg border px-2 max-md:min-h-10"
+        className="bg-page border-card-line min-h-8 rounded-sm border px-2 max-md:min-h-10"
       />
-      <button
-        type="submit"
-        disabled={value === ''}
-        className="text-secondary text-t2 hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold disabled:opacity-50 max-md:min-h-10"
-      >
+      <button type="submit" disabled={value === ''} className={`${toolButton} max-md:min-h-10`}>
         Go
       </button>
       {past && (
@@ -231,7 +373,7 @@ function GoTo({ past, onGo }: { past: boolean; onGo: (at?: number) => void }) {
           onClick={() => {
             onGo();
           }}
-          className="text-secondary text-accent hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold max-md:min-h-10"
+          className={`${toolButton} max-md:min-h-10`}
         >
           Back to now
         </button>
@@ -255,6 +397,7 @@ function Replayer({
   start,
   past,
   onGo,
+  onOpenAlert,
 }: {
   replay: Replay;
   changes: Change[];
@@ -268,6 +411,7 @@ function Replayer({
   past: boolean;
   /** Opens Replay at another moment; the demo has none to offer. */
   onGo: ((at?: number) => void) | undefined;
+  onOpenAlert: ((alert: Alert) => void) | undefined;
 }) {
   const events = useMemo(() => eventsOf(replay, changes), [replay, changes]);
   const fit = useMemo(() => fitWindow(replay, events), [replay, events]);
@@ -405,7 +549,7 @@ function Replayer({
   };
 
   return (
-    <div ref={frame} className="flex h-full min-h-0 flex-col max-md:h-auto">
+    <div ref={frame} className="flex h-full min-h-0 flex-col gap-2 px-3 pb-3 max-md:h-auto">
       <Shortcuts onPlay={togglePlay} onStep={stepTo} />
       <Banner
         replay={replay}
@@ -413,50 +557,81 @@ function Replayer({
         health={health}
         changes={changes}
         cause={firing ? ranked[0] : undefined}
-        link={`?${new URLSearchParams({
-          screen: 'replay',
-          t: new Date(t).toISOString(),
-          node: selected,
-        }).toString()}`}
+        onOpenAlert={onOpenAlert}
       />
-      <div className="flex min-h-0 flex-1 flex-col max-md:flex-none">
-        <ServiceMap
-          replay={replay}
-          changes={changes}
-          t={t}
-          selected={selected}
-          alerted={firing?.service}
-          cause={incident ? causeNode : undefined}
-          events={events}
-          onSelect={(id, open) => {
-            // Clicking the open card again closes its details, as in the mock.
-            if (id === selected && inspecting && !open) {
-              setInspecting(false);
-              return;
+      <PageTools>
+        <div className="order-last ml-auto flex flex-wrap items-center gap-2">
+          <CopyLink
+            link={`?${new URLSearchParams({
+              screen: 'replay',
+              t: new Date(t).toISOString(),
+              node: selected,
+            }).toString()}`}
+          />
+          {onGo && <GoTo past={past} onGo={onGo} />}
+        </div>
+      </PageTools>
+      <div className="flex min-h-0 flex-1 gap-2 max-md:flex-none max-md:flex-col">
+        <div className="bg-panel border-line flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border">
+          <ServiceMap
+            replay={replay}
+            changes={changes}
+            t={t}
+            selected={selected}
+            alerted={firing?.service}
+            cause={incident ? causeNode : undefined}
+            events={events}
+            title={
+              <h3 className="m-0 text-[13px] font-semibold">
+                Service map <span className="text-t3 font-normal">at {clock(t)}</span>
+              </h3>
             }
-            pick(id);
-            setInspecting(true);
-          }}
-          panel={
-            node && inspecting ? (
-              <Inspector
-                replay={replay}
-                changes={changes}
-                node={node}
-                t={t}
-                health={health}
-                focus={focus}
-                onPick={(id, change) => {
-                  pick(id, change);
-                  setInspecting(true);
-                }}
-                onClose={() => {
-                  setInspecting(false);
-                }}
-              />
-            ) : undefined
-          }
-        />
+            onSelect={(id, open) => {
+              // Clicking the open card again closes its details, as in the mock.
+              if (id === selected && inspecting && !open) {
+                setInspecting(false);
+                return;
+              }
+              pick(id);
+              setInspecting(true);
+            }}
+            panel={
+              node && inspecting ? (
+                <Inspector
+                  replay={replay}
+                  changes={changes}
+                  node={node}
+                  t={t}
+                  health={health}
+                  focus={focus}
+                  onPick={(id, change) => {
+                    pick(id, change);
+                    setInspecting(true);
+                  }}
+                  onClose={() => {
+                    setInspecting(false);
+                  }}
+                />
+              ) : undefined
+            }
+          />
+        </div>
+        {firing && ranked.length > 0 && (
+          <Panel
+            title="Likely causes"
+            level={3}
+            info={`of the alert at ${clock(ms(firing.fired_at))}`}
+            className="w-[340px] shrink-0 max-xl:hidden"
+            body="min-h-0 flex-1 overflow-auto"
+          >
+            <Causes
+              ranked={ranked}
+              onPick={(change) => {
+                jump(ms(change.occurred_at), nodeFor(replay, change)?.id, change.id);
+              }}
+            />
+          </Panel>
+        )}
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
@@ -485,7 +660,6 @@ function Replayer({
         onStep={stepTo}
         onPlay={togglePlay}
         onJump={jump}
-        goTo={onGo && <GoTo past={past} onGo={onGo} />}
       />
     </div>
   );
@@ -500,7 +674,7 @@ function Banner({
   health,
   changes,
   cause,
-  link,
+  onOpenAlert,
 }: {
   replay: Replay;
   t: number;
@@ -508,10 +682,8 @@ function Banner({
   changes: Change[];
   /** The firing alert's most likely cause, once ranked. */
   cause: Cause | undefined;
-  /** The query string that opens this moment. */
-  link: string;
+  onOpenAlert: ((alert: Alert) => void) | undefined;
 }) {
-  const [copied, setCopied] = useState<string>();
   const alert = alertAt(replay, t);
   const incident = incidentAt(replay, t);
   const unhealthy = replay.services
@@ -533,7 +705,7 @@ function Banner({
   }
   if (alert) {
     title = <span className="text-failing">{alert.title}</span>;
-    detail = `Alert fired at ${formatWhen(alert.fired_at)}`;
+    detail = `${alertNoun(alertTool(alert.source))} fired at ${formatWhen(alert.fired_at)}`;
     if (unhealthy.length > 0) {
       detail += `. ${count(unhealthy.length, 'service', 'services')} not healthy: ${unhealthy
         .map((s) => s.service.name)
@@ -566,35 +738,151 @@ function Banner({
     detail = t === ms(replay.start) ? 'Press Play or drag the slider' : `At ${clock(t)}`;
   }
 
+  // An alert strip, as dashboards draw one: an edge in the colour of what is
+  // wrong, and words that say it.
+  const tone =
+    alert !== undefined || failing
+      ? 'bg-failing-bg border-lane-failing'
+      : unhealthy.length > 0
+        ? 'bg-affected-bg border-lane-affected'
+        : health
+          ? 'bg-panel border-healthy'
+          : 'bg-panel border-edge';
+  const bad = alert !== undefined || unhealthy.length > 0;
   return (
-    <div className="border-line flex min-h-[54px] items-center gap-x-4 gap-y-2 border-b px-4 py-2.5 max-md:flex-col max-md:items-start">
+    <div
+      className={`flex min-h-[54px] shrink-0 items-start gap-x-3 gap-y-2 rounded-md border-l-4 px-3 py-2 max-md:flex-col ${tone}`}
+    >
+      {bad && (
+        <WarningIcon
+          className={alert !== undefined || failing ? 'text-failing' : 'text-affected'}
+        />
+      )}
       <div className="min-w-0 flex-1">
-        <h2 aria-live="polite" className="text-title m-0 leading-tight font-semibold">
+        <h2
+          aria-live="polite"
+          className="text-title m-0 flex flex-wrap items-center gap-2 leading-tight font-semibold"
+        >
           {title}
+          {bad && (
+            <span
+              className={`rounded-sm px-1.5 text-[12px] leading-5 font-medium ${
+                alert !== undefined || failing
+                  ? 'bg-failing-bg text-failing'
+                  : 'bg-affected-bg text-affected'
+              }`}
+            >
+              {alert !== undefined || failing ? 'Failing' : 'Affected'}
+            </span>
+          )}
         </h2>
-        {answer && <p className="m-0 mt-0.5 leading-snug font-semibold">{answer}</p>}
+        {answer && <p className="m-0 mt-0.5 leading-snug">{answer}</p>}
         <div className="text-t2">{detail}</div>
       </div>
-      <button
-        type="button"
-        onClick={() => {
-          const url = new URL(link, window.location.href).toString();
-          void navigator.clipboard.writeText(url).then(
-            () => {
-              setCopied(link);
-            },
-            () => {
-              setCopied(undefined);
-            },
-          );
-        }}
-        className="bg-tile hover:bg-hover text-secondary min-h-8 shrink-0 rounded-lg px-3 font-semibold max-md:min-h-11"
-      >
-        <span aria-live="polite">
-          {copied === link ? 'Link copied' : 'Copy link to this moment'}
-        </span>
-      </button>
+      {alert && onOpenAlert && (
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAlert(alert);
+          }}
+          className={`${toolButton} shrink-0`}
+        >
+          Open alert
+        </button>
+      )}
     </div>
+  );
+}
+
+/** Copies the address of the moment on screen. */
+function CopyLink({ link }: { link: string }) {
+  const [copied, setCopied] = useState<string>();
+  return (
+    <button
+      type="button"
+      title="Copy link to this moment"
+      onClick={() => {
+        const url = new URL(link, window.location.href).toString();
+        void navigator.clipboard.writeText(url).then(
+          () => {
+            setCopied(link);
+          },
+          () => {
+            setCopied(undefined);
+          },
+        );
+      }}
+      className={toolButton}
+    >
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className="size-4 fill-none stroke-current stroke-[1.5]"
+      >
+        <path d="M6.5 9.5l3-3M5.5 7L4 8.5a2.5 2.5 0 0 0 3.5 3.5L9 10.5M10.5 9L12 7.5A2.5 2.5 0 0 0 8.5 4L7 5.5" />
+      </svg>
+      <span aria-live="polite">{copied === link ? 'Link copied' : 'Copy link'}</span>
+    </button>
+  );
+}
+
+/** The firing alert's likely causes, best first, as a table of scores. */
+function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) => void }) {
+  const best = Math.max(1, ...ranked.map((c) => c.score));
+  return (
+    <>
+      <ol aria-label="Likely causes" className="m-0 list-none p-0">
+        {ranked.map((cause, i) => {
+          const change = headline(cause.changes);
+          if (!change) return null;
+          const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
+          return (
+            <li key={cause.change_set_id} className="border-line border-t">
+              <button
+                type="button"
+                onClick={() => {
+                  onPick(change);
+                }}
+                title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
+                className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
+              >
+                <span
+                  className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
+                    i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
+                  }`}
+                >
+                  {i + 1}
+                </span>
+                <span className="min-w-0">
+                  <span className="line-clamp-2 font-medium">{change.summary}</span>
+                  <span className="text-secondary text-t3 block truncate">
+                    {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
+                  </span>
+                  <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
+                    <span
+                      className={`block h-full rounded-sm ${i === 0 ? 'bg-accent' : 'bg-edge'}`}
+                      style={{ width: `${String((cause.score / best) * 100)}%` }}
+                    />
+                  </span>
+                </span>
+                <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
+                  {cause.score}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      {ranked[0] && ranked[0].reasons.length > 0 && (
+        <p className="text-t3 border-line m-0 border-t px-3 py-2 leading-snug">
+          Why #1:{' '}
+          {ranked[0].reasons
+            .map((r) => `${r.text} (${r.points > 0 ? '+' : ''}${String(r.points)})`)
+            .join('; ')}
+          .
+        </p>
+      )}
+    </>
   );
 }
 
@@ -692,6 +980,7 @@ export function ServiceMap({
   onSelect,
   panel,
   bare = false,
+  title,
 }: {
   replay: Replay;
   changes: Change[];
@@ -708,6 +997,8 @@ export function ServiceMap({
   panel?: ReactNode;
   /** A small map in another screen, without the bar of apps and the key. */
   bare?: boolean;
+  /** The panel's title, at the start of the bar above the map. */
+  title?: ReactNode;
 }) {
   const still = useReducedMotion();
   /** What just happened to each node, which makes its card pulse. */
@@ -726,6 +1017,8 @@ export function ServiceMap({
   const scroller = useRef<HTMLDivElement | null>(null);
   const faded = (s: MapService | undefined) =>
     focusApp !== undefined && s !== undefined && s.project !== focusApp;
+  /** Services whose health is recorded, so healthy can be said of them. */
+  const watched = new Set(replay.health.map((h) => h.service));
   const worstOf = (members: readonly MapService[]) =>
     members
       .map((m) => status(m).status)
@@ -840,7 +1133,7 @@ export function ServiceMap({
     const b = byId.get(to);
     if (!a || !b) return [];
     const tone: Tone = repo === selected || to === selected ? 'selected' : 'edge';
-    return [{ repo, to, tone, ...linkPath(a, b, geometry) }];
+    return [{ repo, to, tone, ...deployPath(a, b, geometry, replay.services) }];
   });
   const step = (dir: number) => {
     const at = ZOOM_STEPS.indexOf(zoom);
@@ -854,6 +1147,7 @@ export function ServiceMap({
     >
       {!bare && (
         <MapBar
+          title={title}
           apps={
             grouped
               ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
@@ -934,6 +1228,12 @@ export function ServiceMap({
                     >
                       <h3 className="absolute inset-x-4 top-2.5 flex items-center justify-between gap-2 text-[14.5px] font-semibold">
                         {band.name}
+                        {worst === 'healthy' && band.members.some((m) => watched.has(m.id)) && (
+                          <span className="text-healthy flex items-center gap-1.5 text-[12.5px]">
+                            <span aria-hidden="true" className="bg-healthy size-2 rounded-full" />
+                            Healthy
+                          </span>
+                        )}
                         {worst !== 'healthy' && (
                           <span
                             className={`flex items-center gap-1.5 text-[12.5px] ${statusText[worst]}`}
@@ -957,6 +1257,43 @@ export function ServiceMap({
                     </section>
                   );
                 })}
+              {grouped &&
+                bands.flatMap((band) =>
+                  areasOf(band.members, geometry).map((a) => (
+                    <div
+                      key={`${band.name ?? ''}-${a.area}`}
+                      role="group"
+                      aria-label={`${a.name} in ${band.name ?? ''}`}
+                      data-area={a.area}
+                      className={`border-card-line bg-t1/[0.02] pointer-events-none absolute rounded-lg border border-dashed transition-opacity ${
+                        focusApp !== undefined && band.name !== focusApp ? 'opacity-40' : ''
+                      }`}
+                      style={{
+                        left: `${String(a.left)}px`,
+                        top: `${String(a.top)}px`,
+                        width: `${String(a.width)}px`,
+                        height: `${String(a.height)}px`,
+                      }}
+                    >
+                      <span
+                        title={a.place === undefined ? a.name : `${a.name}, ${a.place}`}
+                        className="text-t3 absolute top-1 right-2.5 left-2 flex items-center gap-1.5 text-[11.5px]"
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 16 16"
+                          className="size-3.5 shrink-0 fill-none stroke-current stroke-[1.4]"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d={areaIcon(a.area)} />
+                        </svg>
+                        <span className="text-t2 shrink-0 font-semibold">{a.name}</span>
+                        {a.place !== undefined && <span className="truncate">{a.place}</span>}
+                      </span>
+                    </div>
+                  )),
+                )}
               <svg
                 aria-hidden="true"
                 width={width}
@@ -1000,7 +1337,12 @@ export function ServiceMap({
                       opacity={
                         faded(byId.get(link.from)) && faded(byId.get(link.to))
                           ? 0.15
-                          : chain.size > 0 && !link.onChain
+                          : (chain.size > 0 && !link.onChain) ||
+                              // A quiet call between apps crosses their boxes,
+                              // so it recedes rather than reading as part of either.
+                              (link.tone === 'edge' &&
+                                !link.onChain &&
+                                bandOf.get(link.from) !== bandOf.get(link.to))
                             ? 0.4
                             : 1
                       }
@@ -1105,7 +1447,9 @@ export function ServiceMap({
                         fresh
                           ? 'text-accent'
                           : now.status === 'healthy'
-                            ? 'text-t3'
+                            ? watched.has(s.id)
+                              ? 'text-healthy'
+                              : 'text-t3'
                             : `font-semibold ${statusText[now.status]}`
                       }`}
                     >
@@ -1172,10 +1516,11 @@ export function ServiceMap({
   );
 }
 
-/** The bar above the map: a chip per app to look at one, the count of
- * what's unhealthy, which opens the list of it, and what the map's marks
- * mean. */
+/** The bar above the map: the count of what's unhealthy, which opens the
+ * list of it, and what the map's marks mean. The app picker goes to the page
+ * toolbar. */
 function MapBar({
+  title,
   apps,
   focus,
   failing,
@@ -1184,6 +1529,7 @@ function MapBar({
   onOpen,
   onFocus,
 }: {
+  title: ReactNode;
   apps: { name: string; worst: HealthStatus }[];
   focus: string | undefined;
   failing: number;
@@ -1192,53 +1538,26 @@ function MapBar({
   onOpen: (open: boolean) => void;
   onFocus: (name: string | undefined) => void;
 }) {
-  const chip =
-    'text-t3 hover:text-t1 aria-pressed:bg-card-line aria-pressed:text-t1 flex min-h-7 items-center gap-[7px] rounded-md px-[11px] text-[13px] font-medium whitespace-nowrap aria-pressed:shadow-sm max-md:min-h-10';
   return (
-    <div className="border-line bg-page flex flex-wrap items-center gap-x-[18px] gap-y-2 border-b px-[18px] py-2">
+    <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 py-1 pr-2 pl-3">
+      {title}
       {apps.length > 1 && (
-        <div
-          role="group"
-          aria-label="Show one app"
-          className="bg-tile flex flex-wrap gap-0.5 rounded-lg p-0.5"
-        >
-          <button
-            type="button"
-            aria-pressed={focus === undefined}
-            onClick={() => {
-              onFocus(undefined);
+        <PageTools>
+          <Variable
+            label="App"
+            value={focus ?? ''}
+            onChange={(name) => {
+              onFocus(name === '' ? undefined : name);
             }}
-            className={chip}
           >
-            All apps
-          </button>
-          {apps.map((app) => (
-            <button
-              key={app.name}
-              type="button"
-              aria-pressed={focus === app.name}
-              onClick={() => {
-                onFocus(focus === app.name ? undefined : app.name);
-              }}
-              className={chip}
-            >
-              <span
-                aria-hidden="true"
-                className={`size-2 rounded-full ${
-                  app.worst === 'failing'
-                    ? 'bg-lane-failing'
-                    : app.worst === 'affected'
-                      ? 'bg-lane-affected'
-                      : 'bg-lane-ok'
-                }`}
-              />
-              {app.name}
-              {app.worst !== 'healthy' && (
-                <span className="sr-only">, {statusWord[app.worst]}</span>
-              )}
-            </button>
-          ))}
-        </div>
+            <option value="">All</option>
+            {apps.map((app) => (
+              <option key={app.name} value={app.name}>
+                {app.worst === 'healthy' ? app.name : `${app.name} (${statusWord[app.worst]})`}
+              </option>
+            ))}
+          </Variable>
+        </PageTools>
       )}
       {failing + affected > 0 ? (
         <button
@@ -1253,7 +1572,7 @@ function MapBar({
           onClick={() => {
             onOpen(!open);
           }}
-          className="group ml-auto flex gap-1.5 rounded-full"
+          className="group ml-auto flex gap-1.5 rounded-sm"
         >
           {(
             [
@@ -1265,7 +1584,7 @@ function MapBar({
             .map(([kind, n]) => (
               <span
                 key={kind}
-                className={`text-secondary flex h-[26px] items-center gap-1.5 rounded-full px-2.5 font-semibold group-hover:brightness-110 group-aria-expanded:ring-1 group-aria-expanded:ring-current ${
+                className={`flex h-6 items-center gap-1.5 rounded-sm px-2 text-[12px] font-medium group-hover:brightness-110 group-aria-expanded:ring-1 group-aria-expanded:ring-current ${
                   kind === 'failing' ? 'bg-failing-bg text-failing' : 'bg-affected-bg text-affected'
                 }`}
               >
@@ -1275,13 +1594,13 @@ function MapBar({
             ))}
         </button>
       ) : (
-        <span className="bg-tile text-secondary text-t3 ml-auto flex h-[26px] items-center rounded-full px-2.5 font-semibold">
+        <span className="bg-healthy-bg text-healthy ml-auto flex h-6 items-center rounded-sm px-2 text-[12px] font-medium">
           Everything healthy
         </span>
       )}
       <ul
         aria-label="What the map shows"
-        className="text-t3 flex basis-full flex-wrap items-center gap-x-3.5 gap-y-1 text-xs max-md:hidden"
+        className="text-t3 order-last flex flex-wrap items-center gap-x-3 gap-y-1 text-xs max-lg:basis-full max-md:hidden 2xl:order-none"
       >
         <li className="flex items-center gap-1.5">
           <svg aria-hidden="true" viewBox="0 0 20 8" className="h-2 w-5">
@@ -1608,7 +1927,8 @@ const SOURCE_TAG: Record<Change['source'], string> = {
 };
 
 /** Marker rows on the changes lane, so markers close in time don't overlap.
- * Two at most, so the lane stays short; past that, markers fold together. */
+ * Two, so the lane stays short; past that, changes fold together, and an
+ * alert or likely cause that can't fold opens another row. */
 const MARKER_ROW = 24;
 const MARKER_ROWS = 2;
 
@@ -1635,7 +1955,6 @@ function TimeSlider({
   onStep,
   onPlay,
   onJump,
-  goTo,
 }: {
   /** Everything that happened, oldest first. */
   events: ReplayEvent[];
@@ -1668,8 +1987,6 @@ function TimeSlider({
   onStep: (dir: 1 | -1) => void;
   onPlay: () => void;
   onJump: (at: number, node?: string, change?: string) => void;
-  /** The control that opens Replay at another moment. */
-  goTo: ReactNode;
 }) {
   const [measure, track] = useWidth();
   const inView = (at: number) => at >= begin && at <= end;
@@ -1681,43 +1998,69 @@ function TimeSlider({
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
 
-  // Oldest first, each marker takes the first row where it clears the last
-  // one by its width. Positions are in pixels of the track. With both rows
-  // taken, a change folds into the marker it would cover, which counts it,
-  // unless it is a likely cause, which always gets a marker of its own.
-  const lastInRow: number[] = [];
-  const lastMarker: number[] = [];
-  const placed: { set: ChangeSet; at: number; tag: string; row: number; more: ChangeSet[] }[] = [];
-  for (const set of [...sets].reverse()) {
-    const at = ms(set.startedAt);
-    const x = share(at) * track;
-    const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
-    const width = 22 + tag.length * 6 + (rank.has(set.id) ? 12 : 0);
-    let row = track === 0 ? 0 : lastInRow.findIndex((right) => x - width / 2 > right + 2);
-    if (row === -1 && lastInRow.length < MARKER_ROWS) row = lastInRow.length;
-    if (row === -1) {
-      // The row that frees up first holds the marker this one would cover.
-      const freest = lastInRow.indexOf(Math.min(...lastInRow));
-      const host = placed[lastMarker[freest] ?? -1];
-      if (host && !rank.has(set.id)) {
-        host.more.push(set);
-        continue;
-      }
-      row = freest;
-    }
-    lastInRow[row] = x + width / 2 + 14;
-    lastMarker[row] = placed.length;
-    placed.push({ set, at, tag, row, more: [] });
+  // A marker's width follows its words: 11px semibold runs about 7px a
+  // character, with 14px of padding and border, and a likely cause's rank
+  // adds its number and a gap.
+  interface Item extends Marker {
+    at: number;
+    tag: string;
+    set?: ChangeSet;
+    alert?: Replay['alerts'][number];
   }
-  const lane = Math.max(1, lastInRow.length) * MARKER_ROW + 4;
+  const markers: Item[] = [
+    ...sets.map((set): Item => {
+      const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
+      const ranked = rank.has(set.id);
+      return {
+        set,
+        tag,
+        at: ms(set.startedAt),
+        x: share(ms(set.startedAt)) * track,
+        width: 14 + tag.length * 7 + (ranked ? 11 : 0),
+        folds: !ranked,
+        hosts: true,
+        kind: 'change',
+      };
+    }),
+    ...replay.alerts
+      .filter((alert) => inView(ms(alert.fired_at)))
+      .map((alert): Item => ({
+        alert,
+        tag: 'Alert',
+        at: ms(alert.fired_at),
+        x: share(ms(alert.fired_at)) * track,
+        width: 46,
+        folds: true,
+        hosts: true,
+        kind: 'alert',
+      })),
+  ];
+  // Before the track is measured, as in tests, every marker sits in one row.
+  const placed = (
+    track === 0
+      ? markers.map((m) => ({ ...m, row: 0, more: [] as Item[] }))
+      : placeMarkers(markers, MARKER_ROWS)
+  ).map((m) => ({
+    ...m,
+    more: m.more.flatMap((f) => (f.set ? [f.set] : [])),
+    alsoFired: m.more.flatMap((f) => (f.alert ? [f.alert] : [])),
+  }));
+  const rowCount = Math.max(0, ...placed.map((m) => m.row + 1));
+  const lane = Math.max(1, rowCount) * MARKER_ROW + 4;
 
   return (
     <section
       aria-label="Time slider"
-      className="bg-side shrink-0 overflow-auto pt-2.5 pr-5 pb-2 pl-4 max-md:h-auto! max-md:pr-4 max-md:pl-3"
+      className="bg-panel border-line max-h-[45%] shrink-0 overflow-auto rounded-md border pt-2 pr-4 pb-2 pl-3 max-md:h-auto! max-md:max-h-none"
       style={height === undefined ? undefined : { height: `${String(height)}px` }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <h3 className="m-0 text-[13px] font-semibold">
+          Timeline{' '}
+          <span className="text-t3 font-normal">
+            health and changes, {clock(begin)} to {clock(end)}
+          </span>
+        </h3>
         <div className="flex gap-1">
           <TransportButton
             label="Previous event"
@@ -1731,7 +2074,7 @@ function TimeSlider({
             aria-label={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
             title={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
             onClick={onPlay}
-            className="bg-accent grid h-8 w-10 place-items-center rounded-lg hover:opacity-90 max-md:h-11 max-md:w-12"
+            className="bg-accent grid h-8 w-10 place-items-center rounded-sm hover:opacity-90 max-md:h-11 max-md:w-12"
           >
             <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-on-accent size-3.5">
               <path d={running ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} />
@@ -1763,7 +2106,11 @@ function TimeSlider({
             <span className="text-t3">Nothing has happened yet in this window.</span>
           )}
         </p>
-        <div role="group" aria-label="Replay speed" className="bg-tile flex rounded-lg p-0.5">
+        <div
+          role="group"
+          aria-label="Replay speed"
+          className="border-card-line flex overflow-hidden rounded-sm border"
+        >
           {[1, 2, 5].map((v) => (
             <button
               key={v}
@@ -1772,7 +2119,7 @@ function TimeSlider({
               onClick={() => {
                 onSpeed(v);
               }}
-              className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+              className="text-t2 aria-pressed:bg-hover aria-pressed:text-t1 hover:bg-hover bg-surface min-h-8 px-2.5 font-medium max-md:min-h-10"
             >
               {v}×
             </button>
@@ -1790,7 +2137,11 @@ function TimeSlider({
           Pause at each event
         </label>
         {canFit && (
-          <div role="group" aria-label="Timeline shows" className="bg-tile flex rounded-lg p-0.5">
+          <div
+            role="group"
+            aria-label="Timeline shows"
+            className="border-card-line flex overflow-hidden rounded-sm border"
+          >
             {(
               [
                 [false, 'Incident'],
@@ -1804,24 +2155,22 @@ function TimeSlider({
                 onClick={() => {
                   onWide(w);
                 }}
-                className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+                className="text-t2 aria-pressed:bg-hover aria-pressed:text-t1 hover:bg-hover bg-surface min-h-8 px-2.5 font-medium max-md:min-h-10"
               >
                 {label}
               </button>
             ))}
           </div>
         )}
-        {goTo}
-        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
-      <div className="mt-1.5 grid grid-cols-[96px_minmax(0,1fr)] max-md:grid-cols-[76px_minmax(0,1fr)]">
+      <div className="mt-1.5 grid grid-cols-[128px_minmax(0,1fr)] max-md:grid-cols-[76px_minmax(0,1fr)]">
         <div className="text-secondary text-t2 pt-6">
           <div style={{ height: `${String(lane)}px`, lineHeight: `${String(lane)}px` }}>
             Changes
           </div>
           {lanes.map((s) => (
-            <div key={s.id} className="h-6 truncate pr-2 leading-6">
+            <div key={s.id} title={s.name} className="h-6 truncate pr-2 leading-6">
               {s.name}
             </div>
           ))}
@@ -1845,14 +2194,20 @@ function TimeSlider({
           />
           <div style={{ height: `${String(lane)}px` }} />
           {lanes.map((s) => (
-            <Lane key={s.id} replay={replay} service={s} pct={pct} />
+            <Lane
+              key={s.id}
+              replay={replay}
+              service={s}
+              pct={pct}
+              px={(from, to) => (share(to) - share(from)) * track}
+            />
           ))}
           {alertSpans(replay, begin, end).map(({ from, to }) => (
             <div
               key={`band${String(from)}`}
               aria-hidden="true"
               style={{ left: pct(from), width: pct(begin + to - from) }}
-              className="bg-failing-bg border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
+              className="bg-lane-failing/8 border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
             />
           ))}
           {gaps.map((gap) => {
@@ -1878,7 +2233,47 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
-          {placed.map(({ set, at, tag, row, more }) => {
+          {/* Each marker's dashed line down through the lanes, as a graph marks an annotation. */}
+          {lanes.length > 0 &&
+            placed.map(({ set, alert, at, row }) => (
+              <div
+                key={`line${set?.id ?? alert?.fired_at ?? ''}${alert?.service ?? ''}`}
+                aria-hidden="true"
+                style={{ left: pct(at), top: `${String(47 + row * MARKER_ROW)}px` }}
+                className={`pointer-events-none absolute bottom-5 border-l border-dashed ${
+                  alert ? 'border-lane-failing/60' : 'border-accent/45'
+                }`}
+              />
+            ))}
+          {placed.map(({ set, alert, at, tag, row, more, alsoFired }) => {
+            if (alert) {
+              const label = [alert, ...alsoFired]
+                .map(
+                  (a) => `${clock(ms(a.fired_at))} ${alertNoun(alertTool(a.source))}: ${a.title}`,
+                )
+                .join(', and ');
+              return (
+                <button
+                  key={alert.fired_at + alert.service}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  onClick={() => {
+                    onJump(at, alert.service);
+                  }}
+                  style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
+                  className="bg-failing-bg text-failing absolute flex h-5 -translate-x-1/2 items-center rounded-sm px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
+                >
+                  Alert
+                  {alsoFired.length > 0 && (
+                    <span className="ml-1 tabular-nums opacity-80">
+                      +{String(alsoFired.length)}
+                    </span>
+                  )}
+                </button>
+              );
+            }
+            if (!set) return null;
             const first = set.events[0];
             const place = rank.get(set.id);
             const label = `${clock(at)} ${set.title}${
@@ -1896,7 +2291,7 @@ function TimeSlider({
                   onJump(at, nodeForSet(replay, set.events)?.id, first?.id);
                 }}
                 style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
-                className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-full border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${
+                className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-sm border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${
                   place === 1 ? 'border-accent bg-tile' : 'bg-tile border-transparent'
                 }`}
               >
@@ -1908,27 +2303,6 @@ function TimeSlider({
               </button>
             );
           })}
-          {replay.alerts
-            .filter((alert) => inView(ms(alert.fired_at)))
-            .map((alert) => {
-              const at = ms(alert.fired_at);
-              const label = `${clock(at)} Alert: ${alert.title}`;
-              return (
-                <button
-                  key={alert.fired_at + alert.service}
-                  type="button"
-                  aria-label={label}
-                  title={label}
-                  onClick={() => {
-                    onJump(at, alert.service);
-                  }}
-                  style={{ left: pct(at) }}
-                  className="bg-failing-bg text-failing absolute top-[27px] flex h-5 -translate-x-1/2 items-center rounded-full px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
-                >
-                  Alert
-                </button>
-              );
-            })}
           <div
             className="bg-accent pointer-events-none absolute top-3.5 bottom-5 -ml-px w-0.5"
             style={{ left: pct(t) }}
@@ -1941,6 +2315,9 @@ function TimeSlider({
             ))}
           </div>
         </div>
+      </div>
+      <div className="mt-2">
+        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
     </section>
   );
@@ -1975,13 +2352,17 @@ function Shortcuts({ onPlay, onStep }: { onPlay: () => void; onStep: (dir: 1 | -
   return null;
 }
 
+/** "Alertmanager alert", or "Alert" when the tool isn't known. */
+export const alertNoun = (tool: string | undefined) =>
+  tool === undefined ? 'Alert' : `${tool} alert`;
+
 /** An event in words, with who made it when it was a change. */
 export function describeEvent(event: ReplayEvent): string {
   switch (event.kind) {
     case 'alert':
-      return `Alert fired: ${event.text}`;
+      return `${alertNoun(event.tool)} fired: ${event.text}`;
     case 'resolved':
-      return `Alert resolved: ${event.text}`;
+      return `${alertNoun(event.tool)} resolved: ${event.text}`;
     case 'change':
       return `${event.text}, ${
         event.who === undefined || event.who === 'unknown'
@@ -2065,7 +2446,7 @@ function PanelHandle({
       {...(height === undefined ? {} : { 'aria-valuenow': height })}
       tabIndex={0}
       title="Drag to resize"
-      className="group bg-side border-line focus-visible:outline-accent relative h-2 shrink-0 cursor-row-resize touch-none border-t focus-visible:outline-2 max-md:hidden"
+      className="group focus-visible:outline-accent relative -my-1.5 h-3 shrink-0 cursor-row-resize touch-none focus-visible:outline-2 max-md:hidden"
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
       }}
@@ -2094,7 +2475,7 @@ function TransportButton({ label, d, onClick }: { label: string; d: string; onCl
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="bg-tile hover:bg-hover grid size-8 place-items-center rounded-lg max-md:size-11"
+      className="bg-surface border-card-line hover:bg-hover grid size-8 place-items-center rounded-sm border max-md:size-11"
     >
       <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-t1 size-3">
         <path d={d} />
@@ -2121,6 +2502,10 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
       )}
       {lanes && (
         <>
+          <li className={item}>
+            <span className="bg-lane-ok h-2.5 w-4 rounded-sm" />
+            Healthy
+          </li>
           <li className={item}>
             <span className="bg-lane-failing h-2.5 w-4 rounded-sm" />
             Failing
@@ -2151,10 +2536,13 @@ function Lane({
   replay,
   service,
   pct,
+  px,
 }: {
   replay: Replay;
   service: MapService;
   pct: (at: number) => string;
+  /** How wide a stretch of time is on the track, in pixels. */
+  px: (from: number, to: number) => number;
 }) {
   const spans = replay.health.filter((h) => h.service === service.id);
   const label = `${service.name}: ${spans
@@ -2162,7 +2550,7 @@ function Lane({
     .join('; ')}`;
   return (
     <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
-      <div className={`absolute top-[11px] right-0 left-0 h-0.5 rounded-sm ${laneColor.healthy}`} />
+      <div className={`absolute top-1 right-0 left-0 h-4 rounded-sm ${laneColor.healthy}`} />
       {spans.map((h) => (
         <div
           key={h.from}
@@ -2172,7 +2560,8 @@ function Lane({
             width: `calc(${pct(ms(h.to))} - ${pct(ms(h.from))})`,
           }}
         >
-          {h.text}
+          {/* Words that don't fit are left to the lane's title, not clipped. */}
+          {px(ms(h.from), ms(h.to)) >= h.text.length * 6.5 + 8 && h.text}
         </div>
       ))}
     </div>

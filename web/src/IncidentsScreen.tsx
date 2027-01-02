@@ -4,6 +4,8 @@ import { type Incident, monthWeeks, useIncidents } from './incidents.ts';
 import { WhatHappened } from './AlertsScreen.tsx';
 import { type CausesState, type Finding, findingCause, useAllCauses } from './replay.ts';
 import type { ReplayStart } from './ReplayScreen.tsx';
+import { Panel } from './Panel.tsx';
+import { PageTools, toolButton } from './page-tools.tsx';
 
 const monthFormat = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 const dateFormat = new Intl.DateTimeFormat(undefined, {
@@ -99,7 +101,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
               {week.map((day, d) => (
                 <td
                   key={day?.toDateString() ?? `blank-${String(w)}-${String(d)}`}
-                  className="border-line h-24 overflow-hidden border p-1.5 align-top"
+                  className="border-line h-28 overflow-hidden border p-1.5 align-top"
                 >
                   {day && (
                     <>
@@ -134,19 +136,21 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
 
   return (
     <>
-      <div className="mx-auto flex max-w-[1180px] flex-col gap-4 px-6 pt-5 pb-10 print:hidden">
-        <div className="flex flex-wrap items-center gap-2">
+      <PageTools>
+        <div role="group" aria-label="Month" className="flex items-center">
           <button
             type="button"
             aria-label="Previous month"
             onClick={() => {
               move(-1);
             }}
-            className="border-line hover:bg-hover min-h-8 rounded-lg border px-2.5"
+            className={`${toolButton} rounded-r-none px-2.5`}
           >
             ‹
           </button>
-          <h2 className="text-heading m-0 min-w-44 text-center font-semibold">{name}</h2>
+          <span className="bg-page border-card-line flex min-h-8 min-w-36 items-center justify-center border-y px-3 font-medium">
+            {name}
+          </span>
           <button
             type="button"
             aria-label="Next month"
@@ -154,50 +158,53 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
             onClick={() => {
               move(1);
             }}
-            className="border-line hover:bg-hover min-h-8 rounded-lg border px-2.5 disabled:opacity-40"
+            className={`${toolButton} rounded-l-none px-2.5`}
           >
             ›
           </button>
-          {!current && (
-            <button
-              type="button"
-              onClick={() => {
-                setShown({ year: today.getFullYear(), month: today.getMonth() });
-                setPicked(undefined);
-                setOpened(undefined);
-              }}
-              className="hover:bg-hover text-accent min-h-8 rounded-lg px-2.5 font-semibold"
-            >
-              This month
-            </button>
-          )}
-          <span className="text-t3 ml-2">
-            {loaded.state === 'loaded' && incidentCount(incidents.length)}
-          </span>
+        </div>
+        {!current && (
           <button
             type="button"
-            disabled={loaded.state !== 'loaded'}
             onClick={() => {
-              window.print();
+              setShown({ year: today.getFullYear(), month: today.getMonth() });
+              setPicked(undefined);
+              setOpened(undefined);
             }}
-            className="border-line hover:bg-hover ml-auto min-h-8 rounded-lg border px-3 font-medium disabled:opacity-50"
+            className={toolButton}
           >
-            Print or save as PDF
+            This month
           </button>
-        </div>
-        <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
-          <div className="min-w-0">{body}</div>
-          <Detail
-            incident={incident}
-            causes={incident ? causes.get(incident.id) : undefined}
-            empty={loaded.state === 'loaded' && incidents.length === 0}
-            month={name}
-            onOpen={onOpen}
-            onSaved={(id, finding) => {
-              setSaved((prev) => new Map(prev).set(id, finding));
-            }}
-          />
-        </div>
+        )}
+        <button
+          type="button"
+          disabled={loaded.state !== 'loaded'}
+          onClick={() => {
+            window.print();
+          }}
+          className={`${toolButton} ml-auto`}
+        >
+          Print or save as PDF
+        </button>
+      </PageTools>
+      <div className="grid min-h-0 gap-2 px-3 pb-3 xl:grid-cols-[minmax(0,1fr)_380px] print:hidden">
+        <Panel
+          title={name}
+          info={loaded.state === 'loaded' ? incidentCount(incidents.length) : undefined}
+          className="min-w-0"
+        >
+          {body}
+        </Panel>
+        <Detail
+          incident={incident}
+          causes={incident ? causes.get(incident.id) : undefined}
+          empty={loaded.state === 'loaded' && incidents.length === 0}
+          month={name}
+          onOpen={onOpen}
+          onSaved={(id, finding) => {
+            setSaved((prev) => new Map(prev).set(id, finding));
+          }}
+        />
       </div>
       {loaded.state === 'loaded' && (
         <Report month={name} incidents={incidents} causes={causes} printed={today} />
@@ -288,18 +295,20 @@ function Detail({
 }) {
   if (!incident) {
     return (
-      <p className="text-t3 m-0">
-        {empty
-          ? `No incidents in ${month}. Alerts that Alertmanager, Grafana or PagerDuty send show up here, grouped by service.`
-          : 'Pick an incident to see what caused it and how it was resolved.'}
-      </p>
+      <Panel title="Incident details" className="self-start">
+        <p className="text-t3 m-0">
+          {empty
+            ? `No incidents in ${month}. Alerts that Alertmanager, Grafana or PagerDuty send show up here, grouped by service.`
+            : 'Pick an incident to see what caused it and how it was resolved.'}
+        </p>
+      </Panel>
     );
   }
   const cause = causeOf(incident, causes);
   return (
     <section
       aria-label="Incident"
-      className="bg-panel border-line grid content-start gap-3 rounded-2xl border px-5 py-4"
+      className="bg-panel border-line grid content-start gap-3 self-start rounded-md border px-3 py-2.5"
     >
       <div>
         <h3 className="text-title m-0 font-semibold">{incident.service}</h3>
@@ -347,7 +356,7 @@ function Detail({
         onClick={() => {
           onOpen({ at: iso(incident.from), node: incident.service });
         }}
-        className="border-line hover:bg-hover min-h-8 justify-self-start rounded-lg border px-3 font-medium"
+        className={`${toolButton} justify-self-start`}
       >
         Open in Replay
       </button>
