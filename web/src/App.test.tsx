@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
-import { type Gap, formatClock } from './changes.ts';
+import { type Gap, formatClock, formatWhen } from './changes.ts';
 import { ms } from './replay.ts';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
@@ -692,6 +692,19 @@ describe('Replay screen', () => {
       String(ms('2026-12-30T02:20:00Z')),
     );
     expect(screen.getByRole('button', { name: /^orders-db-sg/ })).toHaveTextContent('Failing');
+  });
+
+  it('dates the times of a replay from another day', async () => {
+    window.history.replaceState(null, '', '/?screen=replay&t=2026-12-30T02:20:00.000Z');
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    const at = formatWhen('2026-12-30T02:20:00.000Z');
+    expect(at).not.toBe(formatClock('2026-12-30T02:20:00.000Z'));
+    expect(await screen.findByRole('slider', { name: 'Time in the incident' })).toHaveAttribute(
+      'aria-valuetext',
+      at,
+    );
+    expect(screen.getAllByText(at).length).toBeGreaterThan(0);
   });
 
   it('keeps the incident after it resolves', async () => {

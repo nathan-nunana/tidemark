@@ -170,6 +170,18 @@ export function formatWhen(iso: string, now = Date.now()): string {
     : `${dayFormat.format(at)}, ${formatClock(iso)}`;
 }
 
+/**
+ * Labels for timeline ticks: times alone within one day, or the day and time
+ * on every tick when the window spans days.
+ */
+export function tickLabels(ticks: number[]): string[] {
+  const days = new Set(ticks.map((t) => new Date(t).toDateString()));
+  return ticks.map((t) => {
+    const iso = new Date(t).toISOString();
+    return days.size > 1 ? `${dayFormat.format(t)}, ${formatClock(iso)}` : formatClock(iso);
+  });
+}
+
 export type ChangesState =
   | { state: 'loading' }
   | { state: 'loaded'; changes: Change[]; gaps: Gap[] }

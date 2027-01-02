@@ -4,10 +4,11 @@ import {
   type ChangeSet,
   type Gap,
   describeGap,
-  formatClock,
+  formatWhen,
   groupChangeSets,
   headline,
   shortActor,
+  tickLabels,
 } from './changes.ts';
 import {
   type Alert,
@@ -139,7 +140,7 @@ const statusText: Record<HealthStatus, string> = {
   failing: 'text-failing',
 };
 
-const clock = (t: number) => formatClock(new Date(t).toISOString());
+const clock = (t: number) => formatWhen(new Date(t).toISOString());
 
 export function ReplayScreen({ start }: { start?: ReplayStart | undefined }) {
   const replay = useReplay();
@@ -444,13 +445,13 @@ function Banner({
     const who = likely.actor === 'unknown' ? 'who is unknown' : `by ${shortActor(likely.actor)}`;
     answer = (
       <span title={likely.actor}>
-        Most likely: {likely.summary}, at {formatClock(likely.occurred_at)}, {who}
+        Most likely: {likely.summary}, at {formatWhen(likely.occurred_at)}, {who}
       </span>
     );
   }
   if (alert) {
     title = <span className="text-failing">{alert.title}</span>;
-    detail = `Alert fired at ${formatClock(alert.fired_at)}`;
+    detail = `Alert fired at ${formatWhen(alert.fired_at)}`;
     if (unhealthy.length > 0) {
       detail += `. ${count(unhealthy.length, 'service', 'services')} not healthy: ${unhealthy
         .map((s) => s.service.name)
@@ -473,7 +474,7 @@ function Banner({
     title = `Resolved: ${incident.title}`;
     detail = `Fired at ${clock(fired)}, resolved at ${clock(resolved)}, ${count(minutes, 'minute', 'minutes')} later.`;
     if (before) {
-      detail += ` Last change before it resolved: ${before.summary}, at ${formatClock(before.occurred_at)}.`;
+      detail += ` Last change before it resolved: ${before.summary}, at ${formatWhen(before.occurred_at)}.`;
     }
   } else if (!health) {
     title = "Health isn't collected yet";
@@ -1451,7 +1452,7 @@ function Inspector({
                       later ? 'opacity-50' : ''
                     }`}
                   >
-                    <span className="text-t3 tabular-nums">{formatClock(change.occurred_at)}</span>
+                    <span className="text-t3 tabular-nums">{formatWhen(change.occurred_at)}</span>
                     <span className="min-w-0">
                       <span className="line-clamp-2">{change.summary}</span>
                       <span className="text-secondary text-t3 block">
@@ -1492,7 +1493,7 @@ function Inspector({
                   }}
                   className="hover:bg-hover flex w-full gap-2.5 rounded-md px-1.5 py-1 text-left"
                 >
-                  <span className="text-t3 tabular-nums">{formatClock(change.occurred_at)}</span>
+                  <span className="text-t3 tabular-nums">{formatWhen(change.occurred_at)}</span>
                   <span className="min-w-0">
                     <span className="line-clamp-2">{change.summary}</span>
                     <span className="text-secondary text-t3 block">
@@ -1847,9 +1848,9 @@ function TimeSlider({
             style={{ left: pct(t) }}
           />
           <div className="text-secondary text-t3 flex h-5 justify-between leading-5 tabular-nums">
-            {ticks.map((tick, i) => (
-              <span key={tick} className={i === 1 || i === 2 ? 'max-md:hidden' : undefined}>
-                {clock(tick)}
+            {tickLabels(ticks).map((label, i) => (
+              <span key={ticks[i]} className={i === 1 || i === 2 ? 'max-md:hidden' : undefined}>
+                {label}
               </span>
             ))}
           </div>
@@ -2071,7 +2072,7 @@ function Lane({
 }) {
   const spans = replay.health.filter((h) => h.service === service.id);
   const label = `${service.name}: ${spans
-    .map((h) => `${h.status}, ${h.text}, from ${formatClock(h.from)} to ${formatClock(h.to)}`)
+    .map((h) => `${h.status}, ${h.text}, from ${formatWhen(h.from)} to ${formatWhen(h.to)}`)
     .join('; ')}`;
   return (
     <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
