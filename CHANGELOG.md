@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
 ### Changed
 
 - The web UI is laid out the way Grafana lays out its pages: a top bar with the logo and a breadcrumb, the current screen marked by a bar in the sidebar, and content in titled panels. Replay's banner is an alert strip, its map and timeline are panels, a **Likely causes** panel sits beside the map on wide screens, and the timeline's lanes read as a state timeline with a dashed line under each change and alert. Alerts and Changes put their lists and details in panels. Each screen's title sits beside a toolbar of its filters: Replay's **App**, **Copy link** and **Go to a time**; Alerts' **State** and **Tool**; Changes' search, **Cluster**, **Source** and time range. The top bar searches every change (⌘K). Replay's banner opens the firing alert with **Open alert**, and the Alerts screen tags each alert Firing or Resolved and shows the top cause's score in a panel of its own, with the reasons under the cause. The map's pills and key share its title row, the timeline takes at most 45% of the height so the map keeps room on smaller screens, and Likely causes says why the first ranks first.
@@ -233,7 +235,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/nathan-nunana/tidemark/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/nathan-nunana/tidemark/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/nathan-nunana/tidemark/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/nathan-nunana/tidemark/compare/v0.4.7...v0.4.8

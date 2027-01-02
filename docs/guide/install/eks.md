@@ -23,9 +23,9 @@ You need:
 The charts are in this repository, not in a chart repository, so check out the release you install:
 
 ```bash
-git clone --branch v0.5.1 https://github.com/nathan-nunana/tidemark.git
+git clone --branch v0.6.0 https://github.com/nathan-nunana/tidemark.git
 cd tidemark
-export TIDEMARK_VERSION=0.5.1
+export TIDEMARK_VERSION=0.6.0
 ```
 
 Each `vX.Y.Z` tag publishes `ghcr.io/nathan-nunana/tidemark:X.Y.Z` and `ghcr.io/nathan-nunana/tidemark-agent:X.Y.Z`. They are public and built for `linux/amd64`. To run on Graviton nodes, or to keep images in your own account, build both from the checkout and push them to ECR, where the nodes can pull them:
