@@ -1941,7 +1941,6 @@ function TimeSlider({
   const pct = (at: number) => `${String(share(at) * 100)}%`;
   const sets = groupChangeSets(changes).filter((set) => inView(ms(set.startedAt)));
   const latest = events.findLast((e) => e.at <= t);
-  const lanes = replay.services.filter((s) => replay.health.some((h) => h.service === s.id));
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
 
@@ -2003,9 +2002,9 @@ function TimeSlider({
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h3 className="m-0 text-[13px] font-semibold">
-          Timeline{' '}
+          Time{' '}
           <span className="text-t3 font-normal">
-            health and changes, {clock(begin)} to {clock(end)}
+            changes and alerts, {clock(begin)} to {clock(end)}
           </span>
         </h3>
         <div className="flex gap-1">
@@ -2116,11 +2115,6 @@ function TimeSlider({
           <div style={{ height: `${String(lane)}px`, lineHeight: `${String(lane)}px` }}>
             Changes
           </div>
-          {lanes.map((s) => (
-            <div key={s.id} title={s.name} className="h-6 truncate pr-2 leading-6">
-              {s.name}
-            </div>
-          ))}
         </div>
         <div ref={measure} className="relative">
           <label htmlFor="replay-time" className="sr-only">
@@ -2140,15 +2134,6 @@ function TimeSlider({
             className="accent-accent relative z-10 -ml-2.5 block h-6 w-[calc(100%+20px)] cursor-ew-resize"
           />
           <div style={{ height: `${String(lane)}px` }} />
-          {lanes.map((s) => (
-            <Lane
-              key={s.id}
-              replay={replay}
-              service={s}
-              pct={pct}
-              px={(from, to) => (share(to) - share(from)) * track}
-            />
-          ))}
           {alertSpans(replay, begin, end).map(({ from, to }) => (
             <div
               key={`band${String(from)}`}
@@ -2180,18 +2165,6 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
-          {/* Each marker's dashed line down through the lanes, as a graph marks an annotation. */}
-          {lanes.length > 0 &&
-            placed.map(({ set, alert, at, row }) => (
-              <div
-                key={`line${set?.id ?? alert?.fired_at ?? ''}${alert?.service ?? ''}`}
-                aria-hidden="true"
-                style={{ left: pct(at), top: `${String(47 + row * MARKER_ROW)}px` }}
-                className={`pointer-events-none absolute bottom-5 border-l border-dashed ${
-                  alert ? 'border-lane-failing/60' : 'border-accent/45'
-                }`}
-              />
-            ))}
           {placed.map(({ set, alert, at, tag, row, more, alsoFired }) => {
             if (alert) {
               const label = [alert, ...alsoFired]
@@ -2264,7 +2237,7 @@ function TimeSlider({
         </div>
       </div>
       <div className="mt-2">
-        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
+        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} />
       </div>
     </section>
   );
@@ -2349,7 +2322,7 @@ export function EventGlyph({ kind }: { kind: EventKind }) {
 /** The panel never gets shorter than its controls, nor leaves the map less than this. */
 const PANEL_MIN = 96;
 const MAP_MIN = 160;
-const PANEL_KEY = 'tidemark.replayPanelHeight';
+const PANEL_KEY = 'tidemark.replayPanel';
 
 /** Remembers how tall the replay panel was dragged, between visits. */
 function usePanelHeight(): [number | undefined, (h: number) => void] {
@@ -2432,7 +2405,7 @@ function TransportButton({ label, d, onClick }: { label: string; d: string; onCl
 }
 
 /** What the marks on the timeline mean, showing only those drawn. */
-function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes: boolean }) {
+function Legend({ causes, gaps }: { causes: boolean; gaps: boolean }) {
   const item = 'flex items-center gap-1.5';
   return (
     <ul
@@ -2447,22 +2420,6 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
           Likely cause, by rank
         </li>
       )}
-      {lanes && (
-        <>
-          <li className={item}>
-            <span className="bg-lane-ok h-2.5 w-4 rounded-sm" />
-            Healthy
-          </li>
-          <li className={item}>
-            <span className="bg-lane-failing h-2.5 w-4 rounded-sm" />
-            Failing
-          </li>
-          <li className={item}>
-            <span className="bg-lane-affected lane-hatch h-2.5 w-4 rounded-sm" />
-            Affected
-          </li>
-        </>
-      )}
       {gaps && (
         <li className={item}>
           <span className="gap-hatch h-2.5 w-4 rounded-sm" />
@@ -2470,47 +2427,5 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
         </li>
       )}
     </ul>
-  );
-}
-
-const laneColor: Record<HealthStatus, string> = {
-  healthy: 'bg-lane-ok',
-  affected: 'bg-lane-affected lane-hatch',
-  failing: 'bg-lane-failing',
-};
-
-function Lane({
-  replay,
-  service,
-  pct,
-  px,
-}: {
-  replay: Replay;
-  service: MapService;
-  pct: (at: number) => string;
-  /** How wide a stretch of time is on the track, in pixels. */
-  px: (from: number, to: number) => number;
-}) {
-  const spans = replay.health.filter((h) => h.service === service.id);
-  const label = `${service.name}: ${spans
-    .map((h) => `${h.status}, ${h.text}, from ${formatWhen(h.from)} to ${formatWhen(h.to)}`)
-    .join('; ')}`;
-  return (
-    <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
-      <div className={`absolute top-1 right-0 left-0 h-4 rounded-sm ${laneColor.healthy}`} />
-      {spans.map((h) => (
-        <div
-          key={h.from}
-          className={`text-secondary text-on-lane absolute top-1 h-4 overflow-hidden rounded-sm px-1 leading-4 font-semibold whitespace-nowrap ${laneColor[h.status]}`}
-          style={{
-            left: pct(ms(h.from)),
-            width: `calc(${pct(ms(h.to))} - ${pct(ms(h.from))})`,
-          }}
-        >
-          {/* Words that don't fit are left to the lane's title, not clipped. */}
-          {px(ms(h.from), ms(h.to)) >= h.text.length * 6.5 + 8 && h.text}
-        </div>
-      ))}
-    </div>
   );
 }
