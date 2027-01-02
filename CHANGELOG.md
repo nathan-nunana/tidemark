@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Replay gives the day as well as the time for anything that didn't happen today: on the map's nodes, the banner, the clock, the slider, the details and the timeline, whose ticks carry the day when the window crosses midnight. A replay from an earlier day no longer reads as today's.
+
 ## [0.4.7] - 2027-01-02
 
 ### Fixed

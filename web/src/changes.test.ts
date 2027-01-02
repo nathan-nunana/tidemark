@@ -3,6 +3,7 @@ import {
   describeGap,
   formatClock,
   formatWhen,
+  tickLabels,
   groupChangeSets,
   isLate,
   isOutsideCi,
@@ -127,5 +128,21 @@ describe('formatWhen', () => {
     expect(said).not.toBe(formatClock(before));
     expect(said).toContain(formatClock(before));
     expect(said).toContain('31');
+  });
+});
+
+describe('tickLabels', () => {
+  const at = (iso: string) => new Date(iso).getTime();
+
+  it('gives times alone when the window is within one day', () => {
+    const ticks = [at('2026-12-30T02:00:00Z'), at('2026-12-30T02:30:00Z')];
+    expect(tickLabels(ticks)).toEqual(ticks.map((t) => formatClock(new Date(t).toISOString())));
+  });
+
+  it('dates each tick when the window spans days', () => {
+    const ticks = [at('2026-12-29T02:00:00Z'), at('2026-12-31T02:00:00Z')];
+    expect(tickLabels(ticks)).toEqual(
+      ticks.map((t) => formatWhen(new Date(t).toISOString(), at('2027-06-01T00:00:00Z'))),
+    );
   });
 });
