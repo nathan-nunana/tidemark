@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- Replay's app boxes show dashed areas for where things live, in the order the flow runs: the repository (GitLab or GitHub), the workloads (Kubernetes) and the AWS resources (AWS). Each has an icon and says where it is: the cluster, or the AWS region and account.
+- Replay's app boxes show dashed areas for where things live, in the order the flow runs: the repository (GitLab or GitHub), the workloads (Kubernetes) and the AWS resources (AWS). Each has an icon and says where it is: the cluster, or the AWS region and account. A service named only in an alert or the services file joins no area.
+- Replay names the tool an alert came from, such as "Alertmanager alert fired", in its banner, the line by the clock and the alert marker's label.
 - The demo's Replay map shows the `shop/payments` repository in the first column with its dashed **Deploys** line to payments, and its merge and pipeline name the repository as real GitLab changes do.
 - A **Deploys** line arches over the cards between a repository and what it deployed on the same row, instead of running through them.
 

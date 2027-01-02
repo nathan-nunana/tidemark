@@ -22,7 +22,7 @@ import {
   windowFor,
   withOwners,
 } from './replay.ts';
-import { areaOf } from './ReplayScreen.tsx';
+import { areaOf, areasOf, type Geometry } from './ReplayScreen.tsx';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -792,7 +792,7 @@ describe('windowFor', () => {
 });
 
 describe('areaOf', () => {
-  it('puts AWS and Terraform in the cloud, repositories with the code, the rest in the cluster', () => {
+  it('puts AWS and Terraform in the cloud, repositories with the code, workloads in the cluster', () => {
     expect(areaOf('AWS RDS database')).toBe('cloud');
     expect(areaOf('AWS')).toBe('cloud');
     expect(areaOf('Terraform')).toBe('cloud');
@@ -800,7 +800,47 @@ describe('areaOf', () => {
     expect(areaOf('GitHub')).toBe('code');
     expect(areaOf('Deployment in shop')).toBe('cluster');
     expect(areaOf('Helm')).toBe('cluster');
+    expect(areaOf('Argo CD')).toBe('cluster');
+    expect(areaOf('Kubernetes')).toBe('cluster');
+    // Named only in an alert or the services file, it could be anywhere.
+    expect(areaOf('Named in an alert')).toBeUndefined();
+    expect(areaOf('Named in the services file')).toBeUndefined();
     // A word that merely contains the letters is not AWS.
     expect(areaOf('Deployment in laws')).toBe('cluster');
+  });
+});
+
+describe('areasOf', () => {
+  // Columns 200 apart, rows 100 apart, cards 150 wide.
+  const geometry: Geometry = { cardW: 150, x: (s) => s.column * 200, y: (s) => s.row * 100 };
+  const node = (id: string, kind: string, column: number, row = 0) => ({
+    id,
+    name: id,
+    kind,
+    column,
+    row,
+    healthy: '',
+  });
+
+  it('draws an area for each kind of place, left to right', () => {
+    const areas = areasOf(
+      [node('web', 'Deployment in shop', 0), node('db', 'AWS RDS database', 1)],
+      geometry,
+    );
+    expect(areas.map((a) => a.name)).toEqual(['Kubernetes', 'AWS']);
+  });
+
+  it('draws none round a card that could live anywhere', () => {
+    const areas = areasOf(
+      [
+        node('web', 'Deployment in shop', 0),
+        node('api', 'Deployment in shop', 0, 2),
+        // Between the two workloads, named only in an alert.
+        node('ledger', 'Named in an alert', 0, 1),
+        node('db', 'AWS RDS database', 1),
+      ],
+      geometry,
+    );
+    expect(areas).toEqual([]);
   });
 });

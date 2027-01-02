@@ -31,6 +31,6 @@
     { "service": "web", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "Calls to checkout failing" }
   ],
   "alerts": [
-    { "service": "checkout", "title": "Checkout is failing", "fired_at": "2026-12-30T02:16:00Z", "resolved_at": "2026-12-30T02:27:00Z" }
+    { "source": "alertmanager", "service": "checkout", "title": "Checkout is failing", "fired_at": "2026-12-30T02:16:00Z", "resolved_at": "2026-12-30T02:27:00Z" }
   ]
 }

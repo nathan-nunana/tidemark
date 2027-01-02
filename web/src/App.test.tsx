@@ -646,8 +646,9 @@ describe('Replay screen', () => {
       );
     });
     expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
-      'Alert fired: Orders is failing its health check',
+      'Alertmanager alert fired: Orders is failing its health check',
     );
+    expect(screen.getByText(/^Alertmanager alert fired at /)).toBeInTheDocument();
 
     // The Alerts screen answers first, then ranks the causes with their points.
     fireEvent.click(screen.getByRole('button', { name: /^Alerts/ }));

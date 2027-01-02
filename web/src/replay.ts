@@ -66,6 +66,8 @@ const replaySchema = z.object({
     z.object({
       /** The stored alert, whose causes can be ranked. */
       id: z.number().int().optional(),
+      /** The tool that sent it, such as alertmanager. */
+      source: z.string().optional(),
       service: z.string(),
       title: z.string(),
       fired_at: iso,
@@ -91,6 +93,8 @@ const alertListSchema = z.object({
   alerts: z.array(
     z.object({
       id: z.number().int(),
+      /** The tool that sent it, such as alertmanager. */
+      source: z.string().optional(),
       name: z.string(),
       summary: z.string(),
       service: z.string().optional(),
@@ -176,6 +180,19 @@ export interface ReplayEvent {
   node?: string;
   /** The first change of a change set. */
   change?: string;
+  /** The tool that sent an alert, as people call it. */
+  tool?: string;
+}
+
+const ALERT_TOOLS: Record<string, string> = {
+  alertmanager: 'Alertmanager',
+  grafana: 'Grafana',
+  pagerduty: 'PagerDuty',
+};
+
+/** The tool an alert came from, as people call it, when Tidemark knows it. */
+export function alertTool(source: string | undefined): string | undefined {
+  return source === undefined ? undefined : ALERT_TOOLS[source];
 }
 
 /**
@@ -201,13 +218,22 @@ export function eventsOf(replay: Replay, changes: readonly Change[]): ReplayEven
     });
   }
   for (const alert of replay.alerts) {
-    events.push({ at: ms(alert.fired_at), kind: 'alert', text: alert.title, node: alert.service });
+    const tool = alertTool(alert.source);
+    const from = tool === undefined ? {} : { tool };
+    events.push({
+      at: ms(alert.fired_at),
+      kind: 'alert',
+      text: alert.title,
+      node: alert.service,
+      ...from,
+    });
     if (alert.resolved_at !== undefined)
       events.push({
         at: ms(alert.resolved_at),
         kind: 'resolved',
         text: alert.title,
         node: alert.service,
+        ...from,
       });
   }
   for (const span of replay.health) {
@@ -1014,6 +1040,7 @@ export function replayFromChanges(
       .sort((a, b) => ms(a.started_at) - ms(b.started_at))
       .map((alert) => ({
         id: alert.id,
+        ...(alert.source === undefined ? {} : { source: alert.source }),
         service: alert.service,
         title: alert.summary,
         fired_at: alert.started_at,

@@ -12,6 +12,7 @@ import {
 } from './changes.ts';
 import {
   type Alert,
+  alertTool,
   type Cause,
   type HealthStatus,
   type MapService,
@@ -73,7 +74,7 @@ const GROUP_GAP = 14;
 
 const n = (v: number) => String(Math.round(v));
 
-interface Geometry {
+export interface Geometry {
   cardW: number;
   x: (s: MapService) => number;
   y: (s: MapService) => number;
@@ -136,10 +137,17 @@ function deployPath(
 
 /** Where a node lives, from its kind: where the code is, the cluster, or AWS. */
 export type Area = 'code' | 'cluster' | 'cloud';
-export function areaOf(kind: string): Area {
+export function areaOf(kind: string): Area | undefined {
   if (/\baws\b|terraform/i.test(kind)) return 'cloud';
   if (/git(hub|lab)/i.test(kind)) return 'code';
-  return 'cluster';
+  // Only what is known to run in a cluster: a workload, or what deploys
+  // into one. Something named only in an alert or the services file could
+  // be anywhere, so it joins no area rather than be guessed into one.
+  if (
+    /kubernetes|deployment|statefulset|daemonset|cronjob|\bjob\b|\bpod\b|helm|argo|flux/i.test(kind)
+  )
+    return 'cluster';
+  return undefined;
 }
 
 /** An area's name, from what its nodes are. */
@@ -188,7 +196,7 @@ const areaIcon = (area: Area) =>
  * the flow runs from the code through the cluster to AWS; where they would
  * overlap, the app draws none rather than mislead.
  */
-function areasOf(members: readonly MapService[], geometry: Geometry) {
+export function areasOf(members: readonly MapService[], geometry: Geometry) {
   const { cardW, x, y } = geometry;
   const INSET = 5;
   const areas = (['code', 'cluster', 'cloud'] as const).flatMap((area) => {
@@ -221,7 +229,18 @@ function areasOf(members: readonly MapService[], geometry: Geometry) {
         b.top < a.top + a.height,
     ),
   );
-  return overlap || areas.length < 2 ? [] : areas;
+  // A card in no area drawn inside one would read as living there.
+  const strays = members.filter((m) => areaOf(m.kind) === undefined);
+  const holds = areas.some((a) =>
+    strays.some(
+      (m) =>
+        x(m) < a.left + a.width &&
+        x(m) + cardW > a.left &&
+        y(m) < a.top + a.height &&
+        y(m) + CARD_H > a.top,
+    ),
+  );
+  return overlap || holds || areas.length < 2 ? [] : areas;
 }
 
 /** Follows an element's width, so the map can fit the panel it's in. */
@@ -651,7 +670,7 @@ function Banner({
   }
   if (alert) {
     title = <span className="text-failing">{alert.title}</span>;
-    detail = `Alert fired at ${formatWhen(alert.fired_at)}`;
+    detail = `${alertNoun(alertTool(alert.source))} fired at ${formatWhen(alert.fired_at)}`;
     if (unhealthy.length > 0) {
       detail += `. ${count(unhealthy.length, 'service', 'services')} not healthy: ${unhealthy
         .map((s) => s.service.name)
@@ -2067,7 +2086,7 @@ function TimeSlider({
             .filter((alert) => inView(ms(alert.fired_at)))
             .map((alert) => {
               const at = ms(alert.fired_at);
-              const label = `${clock(at)} Alert: ${alert.title}`;
+              const label = `${clock(at)} ${alertNoun(alertTool(alert.source))}: ${alert.title}`;
               return (
                 <button
                   key={alert.fired_at + alert.service}
@@ -2130,13 +2149,17 @@ function Shortcuts({ onPlay, onStep }: { onPlay: () => void; onStep: (dir: 1 | -
   return null;
 }
 
+/** "Alertmanager alert", or "Alert" when the tool isn't known. */
+export const alertNoun = (tool: string | undefined) =>
+  tool === undefined ? 'Alert' : `${tool} alert`;
+
 /** An event in words, with who made it when it was a change. */
 export function describeEvent(event: ReplayEvent): string {
   switch (event.kind) {
     case 'alert':
-      return `Alert fired: ${event.text}`;
+      return `${alertNoun(event.tool)} fired: ${event.text}`;
     case 'resolved':
-      return `Alert resolved: ${event.text}`;
+      return `${alertNoun(event.tool)} resolved: ${event.text}`;
     case 'change':
       return `${event.text}, ${
         event.who === undefined || event.who === 'unknown'

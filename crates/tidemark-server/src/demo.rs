@@ -121,6 +121,9 @@ pub struct Alert {
     /// The stored alert's id, once [`record_alert`] has stored it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
+    /// The tool that sent it, such as `alertmanager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub service: String,
     pub title: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -176,7 +179,7 @@ struct DemoAlert {
 /// The demo's alert as Tidemark stores alerts.
 pub fn alert(replay: &Replay) -> Option<crate::store::Alert> {
     replay.alerts.first().map(|alert| crate::store::Alert {
-        source: "demo".to_owned(),
+        source: alert.source.clone().unwrap_or_else(|| "demo".to_owned()),
         fingerprint: "checkout-outage".to_owned(),
         name: alert.title.clone(),
         summary: alert.title.clone(),
