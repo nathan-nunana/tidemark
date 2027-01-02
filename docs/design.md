@@ -296,7 +296,7 @@ The web UI stays quiet until something is wrong: surfaces and icons are grey, an
 
 ### Logo
 
-The logo is a rewind arrow around a wave. The arrow is the time slider going back, and the wave is the tide.
+The logo is a rewind arrow around a wave. The arrow is the time slider going back, and the wave is the tide. It is drawn as an outlined tile in the theme's panel and accent colours, with the panels' squarer corners, so it follows light and dark like the rest of the UI; the favicon and the docs' logo do the same from the system setting.
 
 ## Security, permissions and redaction
 
