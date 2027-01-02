@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.8] - 2027-01-02
+
 ### Fixed
 
 - Replay gives the day as well as the time for anything that didn't happen today: on the map's nodes, the banner, the clock, the slider, the details and the timeline, whose ticks carry the day when the window crosses midnight. A replay from an earlier day no longer reads as today's.
@@ -198,7 +200,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/nathan-nunana/tidemark/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/nathan-nunana/tidemark/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/nathan-nunana/tidemark/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...v0.4.5

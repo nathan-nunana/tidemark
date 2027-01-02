@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.7 to 0.4.8
+
+Upgrade the server, which serves the web UI. The agents don't change, and there is no migration.
+
 ## From 0.4.6 to 0.4.7
 
 Upgrade the server, which serves the web UI. The agents don't change, and there is no migration.
