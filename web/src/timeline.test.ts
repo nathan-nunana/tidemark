@@ -9,6 +9,7 @@ import {
   gapsIn,
   logOf,
   offset,
+  plain,
   postmortemOf,
   rowsOf,
   samePick,
@@ -201,8 +202,36 @@ describe('postmortemOf', () => {
     const lines = logOf(testReplay, [piped], [], { from: at('02:01:00'), to: at('02:30:00') });
     const text = postmortemOf(firing, [], lines, 'x');
     expect(text).toContain('still firing when this was copied');
+    const hostile = postmortemOf(
+      { ...firing, title: 'Down\n![x](https://evil.example/p.png)' },
+      [],
+      [],
+      'x',
+    );
+    expect(hostile).toContain('## Down \\!\\[x\\]\\(https\\://evil.example/p.png\\)');
     expect(text).toContain('a \\| b');
     expect(text).not.toContain('Likely causes');
+  });
+});
+
+describe('plain', () => {
+  it('keeps text from a source from adding Markdown to the postmortem', () => {
+    expect(plain('![x](https://evil.example/t.png)')).toBe(
+      '\\!\\[x\\]\\(https\\://evil.example/t.png\\)',
+    );
+    expect(plain('[click](http://evil.example)')).toBe('\\[click\\]\\(http\\://evil.example\\)');
+    expect(plain('<img src=x onerror=alert(1)>')).toBe('\\<img src=x onerror=alert\\(1\\)\\>');
+    expect(plain('fine\n## Heading\r\n| cell')).toBe('fine \\#\\# Heading \\| cell');
+    expect(plain('a \\| b')).toBe('a \\\\\\| b');
+    expect(plain('see www.evil.example')).toBe('see www\\.evil.example');
+    expect(plain('&lt; `code` *bold* _it_ ~s~')).toBe(
+      '\\&lt; \\`code\\` \\*bold\\* \\_it\\_ \\~s\\~',
+    );
+  });
+
+  it('leaves ordinary summaries readable', () => {
+    expect(plain('Revoke tcp 5432 on orders-db-sg')).toBe('Revoke tcp 5432 on orders-db-sg');
+    expect(plain('cache_ttl 60s → 120s')).toBe('cache\\_ttl 60s → 120s');
   });
 });
 

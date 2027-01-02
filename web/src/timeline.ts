@@ -341,8 +341,21 @@ export function troubleAfter(events: readonly Change[], replay: Replay): number 
 
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
 const utcTime = (t: number) => new Date(t).toISOString().slice(11, 19);
-/** A Markdown table cell: pipes escaped, lines joined. */
-const cell = (text: string) => text.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
+/**
+ * Text from a source (an alert title, a change summary, an actor) as plain
+ * Markdown text on one line. Whoever can set that text, by naming a merge
+ * request, say, must not be able to add an image that loads from their
+ * server, a link, HTML, a heading or a table cell to the postmortem, so
+ * line breaks become spaces, backslashes and Markdown's punctuation are
+ * escaped, and bare addresses stop turning into links.
+ */
+export function plain(text: string): string {
+  return text
+    .replace(/\s*[\r\n]+\s*/g, ' ')
+    .replace(/[\\`*_[\]()!#|~<>&{}]/g, (c) => `\\${c}`)
+    .replace(/:\/\//g, '\\://')
+    .replace(/\bwww\./gi, (w) => `${w.slice(0, 3)}\\.`);
+}
 
 /**
  * The alert's story as Markdown for a postmortem or an audit: when it fired
@@ -358,7 +371,7 @@ export function postmortemOf(
   const t0 = ms(alert.fired_at);
   const stamp = (t: number) => `${utcDay(t)} ${utcTime(t)} UTC`;
   const oneDay = lines.every((l) => utcDay(l.at) === utcDay(t0));
-  const out = [`## ${alert.title}`, '', `- Fired: ${stamp(t0)}`];
+  const out = [`## ${plain(alert.title)}`, '', `- Fired: ${stamp(t0)}`];
   out.push(
     alert.resolved_at === undefined
       ? '- Resolved: still firing when this was copied'
@@ -371,7 +384,7 @@ export function postmortemOf(
       const head = headline(c.changes);
       if (head === undefined) return;
       out.push(
-        `  ${String(i + 1)}. ${head.summary}, ${String(c.score)} points, by ${head.actor}, ${offset(ms(head.occurred_at), t0)}`,
+        `  ${String(i + 1)}. ${plain(head.summary)}, ${String(c.score)} points, by ${plain(head.actor)}, ${offset(ms(head.occurred_at), t0)}`,
       );
     });
   }
@@ -383,9 +396,8 @@ export function postmortemOf(
   for (const l of lines) {
     const when = oneDay ? utcTime(l.at) : `${utcDay(l.at)} ${utcTime(l.at)}`;
     const labels = (l.tags ?? []).map((t) => t.text).join(', ');
-    out.push(
-      `| ${[when, offset(l.at, t0), l.source, l.object, l.text, l.actor ?? '', labels].map(cell).join(' | ')} |`,
-    );
+    const from = [l.source, l.object, l.text, l.actor ?? '', labels].map(plain);
+    out.push(`| ${[when, offset(l.at, t0), ...from].join(' | ')} |`);
   }
   return `${out.join('\n')}\n`;
 }
