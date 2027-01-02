@@ -43,3 +43,16 @@ export function Panel({
     </section>
   );
 }
+
+/** The triangle an alert strip starts with, in the colour of what is wrong. */
+export function WarningIcon({ className }: { className: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      className={`mt-0.5 size-4 shrink-0 fill-none stroke-current stroke-[1.5] ${className}`}
+    >
+      <path d="M8 2l6.5 11.5h-13zM8 6.5v3M8 11.5v.1" strokeLinejoin="round" />
+    </svg>
+  );
+}

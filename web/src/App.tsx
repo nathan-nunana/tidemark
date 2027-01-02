@@ -88,7 +88,7 @@ export function App() {
                 {/* The current screen is marked by a bar on its left edge. */}
                 <span
                   aria-hidden="true"
-                  className="bg-accent absolute top-1 bottom-1 left-0 hidden w-[3px] rounded-r-sm group-aria-[current=page]:block max-md:hidden"
+                  className="bg-accent absolute top-1 bottom-1 left-0 hidden w-[3px] rounded-r-sm md:group-aria-[current=page]:block"
                 />
                 <svg
                   aria-hidden="true"
@@ -152,7 +152,7 @@ export function App() {
 
       <div className="flex min-h-0 min-w-0 flex-col max-md:row-start-2">
         <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-3 pb-2 print:hidden">
-          <h1 className="m-0 mr-2 text-[18px] leading-8 font-medium">{current.label}</h1>
+          <h1 className="m-0 mr-2 text-[22px] leading-8 font-medium">{current.label}</h1>
           <div ref={setSlot} className="flex flex-1 flex-wrap items-center gap-2" />
         </div>
         <ToolbarSlot.Provider value={slot}>

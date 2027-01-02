@@ -18,6 +18,7 @@ import {
   useChanges,
 } from './changes.ts';
 import { PageTools, Variable } from './page-tools.tsx';
+import { WarningIcon } from './Panel.tsx';
 import type { ReplayStart } from './ReplayScreen.tsx';
 import { type SourceRow, useSources } from './sources.ts';
 
@@ -82,10 +83,13 @@ function Gaps({ gaps }: { gaps: Gap[] }) {
     <p
       key={gap.cluster + gap.from}
       role="status"
-      className="bg-affected-bg text-t1 border-lane-affected m-0 rounded-md border-l-4 px-3 py-2"
+      className="bg-affected-bg text-t1 border-lane-affected m-0 flex gap-2.5 rounded-md border-l-4 px-3 py-2"
     >
-      <strong className="font-semibold">{describeGap(gap)}</strong> Changes made then may be
-      missing, or found late when it came back.
+      <WarningIcon className="text-affected" />
+      <span>
+        <strong className="font-semibold">{describeGap(gap)}</strong> Changes made then may be
+        missing, or found late when it came back.
+      </span>
     </p>
   ));
 }
@@ -449,7 +453,7 @@ function Drawer({
         onClick={() => {
           onReplay({ at: set.startedAt, change: first });
         }}
-        className="bg-accent text-on-accent min-h-8 self-start rounded-full px-3.5 font-semibold"
+        className="bg-accent text-on-accent min-h-8 self-start rounded-sm px-3.5 font-medium"
       >
         Replay from here
       </button>

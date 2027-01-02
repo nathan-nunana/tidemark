@@ -11,7 +11,7 @@ import {
   sourceLabels,
   tickLabels,
 } from './changes.ts';
-import { Panel } from './Panel.tsx';
+import { Panel, WarningIcon } from './Panel.tsx';
 import { PageTools, Variable, toolButton } from './page-tools.tsx';
 import {
   type Alert,
@@ -570,13 +570,7 @@ function Replayer({
         </div>
       </PageTools>
       <div className="flex min-h-0 flex-1 gap-2 max-md:flex-none max-md:flex-col">
-        <Panel
-          title="Service map"
-          level={3}
-          info={`at ${clock(t)}`}
-          className="flex-1"
-          body="flex min-h-0 flex-1 flex-col"
-        >
+        <div className="bg-panel border-line flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border">
           <ServiceMap
             replay={replay}
             changes={changes}
@@ -585,6 +579,11 @@ function Replayer({
             alerted={firing?.service}
             cause={incident ? causeNode : undefined}
             events={events}
+            title={
+              <h3 className="m-0 text-[13px] font-semibold">
+                Service map <span className="text-t3 font-normal">at {clock(t)}</span>
+              </h3>
+            }
             onSelect={(id, open) => {
               // Clicking the open card again closes its details, as in the mock.
               if (id === selected && inspecting && !open) {
@@ -614,7 +613,7 @@ function Replayer({
               ) : undefined
             }
           />
-        </Panel>
+        </div>
         {firing && ranked.length > 0 && (
           <Panel
             title="Likely causes"
@@ -751,15 +750,9 @@ function Banner({
       className={`flex min-h-[54px] shrink-0 items-start gap-x-3 gap-y-2 rounded-md border-l-4 px-3 py-2 max-md:flex-col ${tone}`}
     >
       {bad && (
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 16 16"
-          className={`mt-0.5 size-4 shrink-0 fill-none stroke-current stroke-[1.5] ${
-            alert !== undefined || failing ? 'text-failing' : 'text-affected'
-          }`}
-        >
-          <path d="M8 2l6.5 11.5h-13zM8 6.5v3M8 11.5v.1" strokeLinejoin="round" />
-        </svg>
+        <WarningIcon
+          className={alert !== undefined || failing ? 'text-failing' : 'text-affected'}
+        />
       )}
       <div className="min-w-0 flex-1">
         <h2
@@ -833,48 +826,59 @@ function CopyLink({ link }: { link: string }) {
 function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) => void }) {
   const best = Math.max(1, ...ranked.map((c) => c.score));
   return (
-    <ol aria-label="Likely causes" className="m-0 list-none p-0">
-      {ranked.map((cause, i) => {
-        const change = headline(cause.changes);
-        if (!change) return null;
-        const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
-        return (
-          <li key={cause.change_set_id} className="border-line border-t">
-            <button
-              type="button"
-              onClick={() => {
-                onPick(change);
-              }}
-              title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
-              className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
-            >
-              <span
-                className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
-                  i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
-                }`}
+    <>
+      <ol aria-label="Likely causes" className="m-0 list-none p-0">
+        {ranked.map((cause, i) => {
+          const change = headline(cause.changes);
+          if (!change) return null;
+          const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
+          return (
+            <li key={cause.change_set_id} className="border-line border-t">
+              <button
+                type="button"
+                onClick={() => {
+                  onPick(change);
+                }}
+                title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
+                className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
               >
-                {i + 1}
-              </span>
-              <span className="min-w-0">
-                <span className="line-clamp-2 font-medium">{change.summary}</span>
-                <span className="text-secondary text-t3 block truncate">
-                  {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
+                <span
+                  className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
+                    i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
+                  }`}
+                >
+                  {i + 1}
                 </span>
-                <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
-                  <span
-                    className="bg-accent block h-full rounded-sm"
-                    style={{ width: `${String((cause.score / best) * 100)}%` }}
-                  />
+                <span className="min-w-0">
+                  <span className="line-clamp-2 font-medium">{change.summary}</span>
+                  <span className="text-secondary text-t3 block truncate">
+                    {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
+                  </span>
+                  <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
+                    <span
+                      className="bg-accent block h-full rounded-sm"
+                      style={{ width: `${String((cause.score / best) * 100)}%` }}
+                    />
+                  </span>
                 </span>
-              </span>
-              <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
-                {cause.score}
-              </span>
-            </button>
-          </li>
-        );
-      })}
-    </ol>
+                <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
+                  {cause.score}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      {ranked[0] && ranked[0].reasons.length > 0 && (
+        <p className="text-t3 border-line m-0 border-t px-3 py-2 leading-snug">
+          Why #1:{' '}
+          {ranked[0].reasons
+            .map((r) => `${r.text} (${r.points > 0 ? '+' : ''}${String(r.points)})`)
+            .join('; ')}
+          .
+        </p>
+      )}
+    </>
   );
 }
 
@@ -972,6 +976,7 @@ export function ServiceMap({
   onSelect,
   panel,
   bare = false,
+  title,
 }: {
   replay: Replay;
   changes: Change[];
@@ -988,6 +993,8 @@ export function ServiceMap({
   panel?: ReactNode;
   /** A small map in another screen, without the bar of apps and the key. */
   bare?: boolean;
+  /** The panel's title, at the start of the bar above the map. */
+  title?: ReactNode;
 }) {
   const still = useReducedMotion();
   /** What just happened to each node, which makes its card pulse. */
@@ -1134,6 +1141,7 @@ export function ServiceMap({
     >
       {!bare && (
         <MapBar
+          title={title}
           apps={
             grouped
               ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
@@ -1498,6 +1506,7 @@ export function ServiceMap({
  * list of it, and what the map's marks mean. The app picker goes to the page
  * toolbar. */
 function MapBar({
+  title,
   apps,
   focus,
   failing,
@@ -1506,6 +1515,7 @@ function MapBar({
   onOpen,
   onFocus,
 }: {
+  title: ReactNode;
   apps: { name: string; worst: HealthStatus }[];
   focus: string | undefined;
   failing: number;
@@ -1515,7 +1525,8 @@ function MapBar({
   onFocus: (name: string | undefined) => void;
 }) {
   return (
-    <div className="border-line bg-page flex flex-wrap items-center gap-x-[18px] gap-y-2 border-b px-[18px] py-2">
+    <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 py-1 pr-2 pl-3">
+      {title}
       {apps.length > 1 && (
         <PageTools>
           <Variable
@@ -1547,7 +1558,7 @@ function MapBar({
           onClick={() => {
             onOpen(!open);
           }}
-          className="group ml-auto flex gap-1.5 rounded-full"
+          className="group ml-auto flex gap-1.5 rounded-sm"
         >
           {(
             [
@@ -1559,7 +1570,7 @@ function MapBar({
             .map(([kind, n]) => (
               <span
                 key={kind}
-                className={`text-secondary flex h-[26px] items-center gap-1.5 rounded-full px-2.5 font-semibold group-hover:brightness-110 group-aria-expanded:ring-1 group-aria-expanded:ring-current ${
+                className={`flex h-6 items-center gap-1.5 rounded-sm px-2 text-[12px] font-medium group-hover:brightness-110 group-aria-expanded:ring-1 group-aria-expanded:ring-current ${
                   kind === 'failing' ? 'bg-failing-bg text-failing' : 'bg-affected-bg text-affected'
                 }`}
               >
@@ -1569,13 +1580,13 @@ function MapBar({
             ))}
         </button>
       ) : (
-        <span className="bg-tile text-secondary text-t3 ml-auto flex h-[26px] items-center rounded-full px-2.5 font-semibold">
+        <span className="bg-tile text-t3 ml-auto flex h-6 items-center rounded-sm px-2 text-[12px] font-medium">
           Everything healthy
         </span>
       )}
       <ul
         aria-label="What the map shows"
-        className="text-t3 flex basis-full flex-wrap items-center gap-x-3.5 gap-y-1 text-xs max-md:hidden"
+        className="text-t3 order-last flex flex-wrap items-center gap-x-3 gap-y-1 text-xs max-lg:basis-full max-md:hidden 2xl:order-none"
       >
         <li className="flex items-center gap-1.5">
           <svg aria-hidden="true" viewBox="0 0 20 8" className="h-2 w-5">
@@ -2020,7 +2031,7 @@ function TimeSlider({
   return (
     <section
       aria-label="Time slider"
-      className="bg-panel border-line shrink-0 overflow-auto rounded-md border pt-2 pr-4 pb-2 pl-3 max-md:h-auto!"
+      className="bg-panel border-line max-h-[45%] shrink-0 overflow-auto rounded-md border pt-2 pr-4 pb-2 pl-3 max-md:h-auto! max-md:max-h-none"
       style={height === undefined ? undefined : { height: `${String(height)}px` }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -2227,7 +2238,7 @@ function TimeSlider({
                     onJump(at, alert.service);
                   }}
                   style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
-                  className="bg-failing-bg text-failing absolute flex h-5 -translate-x-1/2 items-center rounded-full px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
+                  className="bg-failing-bg text-failing absolute flex h-5 -translate-x-1/2 items-center rounded-sm px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
                 >
                   Alert
                 </button>
@@ -2251,7 +2262,7 @@ function TimeSlider({
                   onJump(at, nodeForSet(replay, set.events)?.id, first?.id);
                 }}
                 style={{ left: pct(at), top: `${String(27 + row * MARKER_ROW)}px` }}
-                className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-full border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${
+                className={`hover:bg-hover aria-pressed:bg-tint absolute flex h-5 -translate-x-1/2 items-center gap-1 rounded-sm border px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap ${
                   place === 1 ? 'border-accent bg-tile' : 'bg-tile border-transparent'
                 }`}
               >

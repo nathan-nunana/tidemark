@@ -28,6 +28,7 @@ import {
 } from './replay.ts';
 import { EventGlyph, type ReplayStart, ServiceMap, kindIcon } from './ReplayScreen.tsx';
 import { PageTools, Variable } from './page-tools.tsx';
+import { WarningIcon } from './Panel.tsx';
 
 /** Every alert in the window with its likely causes, the answer first. */
 export function AlertsScreen({
@@ -142,8 +143,6 @@ function Alerts({
         )}
         <ul className="m-0 grid list-none p-0">
           {alerts.map((a) => {
-            const causes = causesOf(a);
-            const top = causes?.state === 'loaded' ? lead(causes.causes[0]) : undefined;
             return (
               <li key={keyOf(a)} className="border-line border-t">
                 <button
@@ -168,12 +167,6 @@ function Alerts({
                         .filter(Boolean)
                         .join(' · ')}
                     </span>
-                    {top && (
-                      <span className="text-t2 flex min-w-0 items-center gap-1.5">
-                        <Icon d={changeIcon(top)} />
-                        <span className="truncate">{top.summary}</span>
-                      </span>
-                    )}
                   </span>
                 </button>
               </li>
@@ -257,7 +250,8 @@ function AlertDetail({
               : 'bg-panel border-edge'
           }`}
         >
-          <div>
+          {alert.resolved_at === undefined && <WarningIcon className="text-failing" />}
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-title m-0 font-semibold">{alert.title}</h2>
               <StateTag alert={alert} />
@@ -390,6 +384,13 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
                 </span>
               </span>
             </div>
+            {top.reasons.length > 0 && (
+              <p className="text-t3 m-0 mt-2 leading-snug">
+                {top.reasons
+                  .map((r) => `${r.text} ${r.points > 0 ? '+' : ''}${String(r.points)}`)
+                  .join(' · ')}
+              </p>
+            )}
           </div>
           <div className={card}>
             <h3 className="m-0 mb-1.5 text-[13px] font-medium">Score</h3>
@@ -918,7 +919,7 @@ function CauseRow({
         <b className="min-w-0 flex-1 truncate font-semibold">{change.summary}</b>
       </span>
       <span className="flex items-center gap-3" aria-label={`${String(cause.score)} points`}>
-        <span aria-hidden="true" className="bg-tile flex h-2 flex-1 overflow-hidden rounded-full">
+        <span aria-hidden="true" className="bg-tile flex h-2 flex-1 overflow-hidden rounded-sm">
           {positive.map((r, i) => (
             <i
               key={r.rule}
@@ -936,7 +937,7 @@ function CauseRow({
       </span>
       <span className="flex flex-wrap gap-1.5">
         {cause.reasons.map((r) => (
-          <span key={r.rule} className="bg-tile text-t2 rounded-full px-2.5 leading-6">
+          <span key={r.rule} className="bg-tile text-t2 rounded-sm px-2 leading-6">
             {r.text}{' '}
             <b className="text-t1 tabular-nums">
               {r.points > 0 ? '+' : ''}
@@ -945,9 +946,7 @@ function CauseRow({
           </span>
         ))}
         {cause.late && (
-          <span className="border-line text-t2 rounded-full border px-2.5 leading-6">
-            Arrived late
-          </span>
+          <span className="border-line text-t2 rounded-sm border px-2 leading-6">Arrived late</span>
         )}
       </span>
       <span className="text-t3">
