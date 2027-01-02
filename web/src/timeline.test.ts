@@ -9,6 +9,7 @@ import {
   gapsIn,
   logOf,
   offset,
+  postmortemOf,
   rowsOf,
   samePick,
   stack,
@@ -165,6 +166,43 @@ describe('logOf', () => {
     });
     expect(lines[5]?.pick).toMatchObject({ kind: 'health', service: 'orders-db-sg' });
     expect(lines[0]?.pick).toBeUndefined();
+  });
+});
+
+describe('postmortemOf', () => {
+  it('writes the alert, its causes and every event as Markdown in UTC', () => {
+    const lines = logOf(testReplay, [sg], [], { from: at('02:01:00'), to: at('02:30:00') });
+    const text = postmortemOf(
+      alert,
+      [{ ...cause('sg', sg.occurred_at, 60), changes: [sg] }],
+      lines,
+      'https://tidemark.example/?t=x',
+    );
+    expect(text).toContain('## Checkout is failing');
+    expect(text).toContain('- Fired: 2026-12-30 02:16:00 UTC');
+    expect(text).toContain('- Resolved: 2026-12-30 02:27:00 UTC (T+11m)');
+    expect(text).toContain('a ranking, not a confirmed cause');
+    expect(text).toContain(
+      '  1. Revoke tcp 5432 on orders-db-sg, 60 points, by platform-admin, T−5m30s',
+    );
+    expect(text).toContain('- Replay: https://tidemark.example/?t=x');
+    expect(text).toContain('| Time (UTC) | T | Source | Object | Event | Who | Labels |');
+    expect(text).toContain(
+      '| 02:10:30 | T−5m30s | AWS | orders-db-sg | Revoke tcp 5432 on orders-db-sg | platform-admin | Made outside CI |',
+    );
+    expect(text).toContain(
+      '| 02:16:00 | T0 | Alert | checkout | fired: Checkout is failing |  |  |',
+    );
+  });
+
+  it('escapes pipes and says when the alert still fires', () => {
+    const firing = { ...alert, resolved_at: undefined };
+    const piped = change({ id: 'p', occurred_at: '2026-12-30T02:12:00Z', summary: 'a | b' });
+    const lines = logOf(testReplay, [piped], [], { from: at('02:01:00'), to: at('02:30:00') });
+    const text = postmortemOf(firing, [], lines, 'x');
+    expect(text).toContain('still firing when this was copied');
+    expect(text).toContain('a \\| b');
+    expect(text).not.toContain('Likely causes');
   });
 });
 

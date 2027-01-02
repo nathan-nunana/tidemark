@@ -338,3 +338,54 @@ export function troubleAfter(events: readonly Change[], replay: Replay): number 
     .sort((a, b) => a - b)[0];
   return next === undefined ? undefined : next - at;
 }
+
+const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
+const utcTime = (t: number) => new Date(t).toISOString().slice(11, 19);
+/** A Markdown table cell: pipes escaped, lines joined. */
+const cell = (text: string) => text.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
+
+/**
+ * The alert's story as Markdown for a postmortem or an audit: when it fired
+ * and resolved, the ranked causes, and every event in the stretch as a
+ * table. Times are in UTC, since postmortems are read in many time zones.
+ */
+export function postmortemOf(
+  alert: Alert,
+  causes: readonly Cause[],
+  lines: readonly LogLine[],
+  link: string,
+): string {
+  const t0 = ms(alert.fired_at);
+  const stamp = (t: number) => `${utcDay(t)} ${utcTime(t)} UTC`;
+  const oneDay = lines.every((l) => utcDay(l.at) === utcDay(t0));
+  const out = [`## ${alert.title}`, '', `- Fired: ${stamp(t0)}`];
+  out.push(
+    alert.resolved_at === undefined
+      ? '- Resolved: still firing when this was copied'
+      : `- Resolved: ${stamp(ms(alert.resolved_at))} (${offset(ms(alert.resolved_at), t0)})`,
+  );
+  const top = causes.slice(0, 3);
+  if (top.length > 0) {
+    out.push('- Likely causes, as Tidemark ranked them (a ranking, not a confirmed cause):');
+    top.forEach((c, i) => {
+      const head = headline(c.changes);
+      if (head === undefined) return;
+      out.push(
+        `  ${String(i + 1)}. ${head.summary}, ${String(c.score)} points, by ${head.actor}, ${offset(ms(head.occurred_at), t0)}`,
+      );
+    });
+  }
+  out.push(`- Replay: ${link}`, '');
+  out.push(
+    `| ${oneDay ? 'Time (UTC)' : 'Date and time (UTC)'} | T | Source | Object | Event | Who | Labels |`,
+  );
+  out.push('| --- | --- | --- | --- | --- | --- | --- |');
+  for (const l of lines) {
+    const when = oneDay ? utcTime(l.at) : `${utcDay(l.at)} ${utcTime(l.at)}`;
+    const labels = (l.tags ?? []).map((t) => t.text).join(', ');
+    out.push(
+      `| ${[when, offset(l.at, t0), l.source, l.object, l.text, l.actor ?? '', labels].map(cell).join(' | ')} |`,
+    );
+  }
+  return `${out.join('\n')}\n`;
+}

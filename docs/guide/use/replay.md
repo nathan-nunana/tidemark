@@ -20,6 +20,7 @@ Replay opens on the timeline of one alert, read top to bottom like a log, and so
 - Click a change, on the left, in the causes above or in the event log, to see it in that card instead: every event in it, its diff, and its points if it was ranked. The up and down arrow keys move to the change before or after.
 - Click a stretch of a service's health to see what it said, how long it lasted and which changes came in the 10 minutes before it. Click one of those to jump to it.
 - Changes carry the same labels as on the [Changes](changes.md#labels) screen, such as **Made outside CI**, **Who is unknown** and **Arrived 6 min late**, on the left where there is room, in the card and in the log. The log's **risky** button shows only the changes that have one.
+- **Copy as Markdown** above the event log copies the alert for a postmortem or an audit: when it fired and resolved, its top 3 likely causes with their points, a link back to Replay, and a table of every event in the stretch with its time, offset, source, object, who made it and its labels. It copies every event whatever the filter, and its times are in UTC, since a postmortem is read in many time zones. The causes are marked as a ranking, not a confirmed cause; record what really caused it as a finding on the [Alerts](alerts.md) screen.
 - What you picked is marked on the timeline and in the log. Click it again, or **Back to #1**, to return to the top cause.
 
 Switch to **Map** to see the same alert on the map. The address keeps the view, so a link you share from the map opens on the map.

@@ -490,6 +490,20 @@ describe('Replay screen', () => {
     fireEvent.click(line);
     expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
 
+    // The alert's story copies as Markdown for a postmortem, whatever the filter.
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    fireEvent.click(within(log).getByRole('button', { name: 'Copy as Markdown' }));
+    expect(await within(log).findByText('Copied as Markdown')).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('## Checkout is failing'));
+    // Its link opens this alert's timeline, though Replay was opened without one.
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining('?screen=replay&t=2026-12-30T02%3A16%3A00Z&node=checkout'),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining('| Made outside CI, Arrived 6 min late |'),
+    );
+
     // The risky filter keeps only changes worth a second look.
     fireEvent.click(within(log).getByRole('button', { name: 'risky' }));
     expect(log).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');

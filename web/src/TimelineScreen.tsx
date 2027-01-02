@@ -33,6 +33,7 @@ import {
   gapsIn,
   logOf,
   offset,
+  postmortemOf,
   rowsOf,
   samePick,
   stack,
@@ -270,7 +271,8 @@ function Story({
         changes={changes}
         gaps={gaps}
         span={span}
-        t0={t0}
+        alert={alert}
+        causes={causes}
         pick={pick}
         onPick={(p) => {
           choose(p, true);
@@ -900,7 +902,8 @@ function Log({
   changes,
   gaps,
   span,
-  t0,
+  alert,
+  causes,
   pick,
   onPick,
 }: {
@@ -908,32 +911,65 @@ function Log({
   changes: Change[];
   gaps: Gap[];
   span: Span;
-  t0: number;
+  alert: Alert;
+  causes: readonly Cause[];
   pick: Pick | undefined;
   onPick: (pick: Pick) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const lines = logOf(replay, changes, gaps, span).filter((l) => FILTERS[filter](l.kind, l.tags));
+  const [copied, setCopied] = useState(false);
+  const t0 = ms(alert.fired_at);
+  const all = logOf(replay, changes, gaps, span);
+  const lines = all.filter((l) => FILTERS[filter](l.kind, l.tags));
+  const copy = () => {
+    // Every event in the stretch, whatever the filter, for a postmortem or an audit.
+    // The link opens this alert's timeline, however Replay was opened here.
+    const params = new URLSearchParams({
+      screen: 'replay',
+      t: alert.fired_at,
+      node: alert.service,
+    });
+    const link = new URL(`?${params.toString()}`, window.location.href).toString();
+    const text = postmortemOf(alert, causes, all, link);
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopied(true);
+      },
+      () => {
+        setCopied(false);
+      },
+    );
+  };
   return (
     <Panel
       title="Event log"
       label="Event log"
       info="Oldest first. Pick a change or health line to see it above."
       actions={
-        <div role="group" aria-label="Show" className="flex gap-1">
-          {(Object.keys(FILTERS) as Filter[]).map((f) => (
-            <button
-              key={f}
-              type="button"
-              aria-pressed={filter === f}
-              onClick={() => {
-                setFilter(f);
-              }}
-              className="border-card-line aria-pressed:border-accent aria-pressed:bg-tint rounded-sm border px-2 font-mono text-[12px]"
-            >
-              {f}
-            </button>
-          ))}
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={copy}
+            title="Copy the alert, its likely causes and every event here as Markdown, times in UTC"
+            className="text-accent text-[12px] hover:underline"
+          >
+            <span aria-live="polite">{copied ? 'Copied as Markdown' : 'Copy as Markdown'}</span>
+          </button>
+          <div role="group" aria-label="Show" className="flex gap-1">
+            {(Object.keys(FILTERS) as Filter[]).map((f) => (
+              <button
+                key={f}
+                type="button"
+                aria-pressed={filter === f}
+                onClick={() => {
+                  setFilter(f);
+                }}
+                className="border-card-line aria-pressed:border-accent aria-pressed:bg-tint rounded-sm border px-2 font-mono text-[12px]"
+              >
+                {f}
+              </button>
+            ))}
+          </div>
         </div>
       }
       body="overflow-x-auto px-2 pb-3"
