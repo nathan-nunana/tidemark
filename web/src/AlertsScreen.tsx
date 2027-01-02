@@ -1,5 +1,12 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import { type Change, formatClock, headline, shortActor, sourceLabels } from './changes.ts';
+import {
+  type Change,
+  formatClock,
+  formatWhen,
+  headline,
+  shortActor,
+  sourceLabels,
+} from './changes.ts';
 import {
   type Alert,
   type Cause,
@@ -99,7 +106,7 @@ function Alerts({
                 >
                   <span className="flex items-baseline gap-2">
                     <b className="min-w-0 flex-1 truncate font-semibold">{a.title}</b>
-                    <time className="text-t3 tabular-nums">{formatClock(a.fired_at)}</time>
+                    <time className="text-t3 tabular-nums">{formatWhen(a.fired_at)}</time>
                   </span>
                   {top && (
                     <span className="text-t2 flex min-w-0 items-center gap-1.5">
@@ -112,7 +119,7 @@ function Alerts({
                     {a.resolved_at === undefined ? (
                       <span className="text-failing">firing</span>
                     ) : (
-                      `resolved ${formatClock(a.resolved_at)}`
+                      `resolved ${formatWhen(a.resolved_at)}`
                     )}
                   </span>
                 </button>
@@ -184,12 +191,12 @@ function AlertDetail({
                 </span>
               ) : (
                 <span className="bg-tile text-t2 rounded-full px-2.5 leading-6">
-                  Resolved {formatClock(alert.resolved_at)}
+                  Resolved {formatWhen(alert.resolved_at)}
                 </span>
               )}
             </div>
             <p className="text-t3 mt-1 mb-0">
-              {alert.service}. Fired {formatClock(alert.fired_at)}.
+              {alert.service}. Fired {formatWhen(alert.fired_at)}.
             </p>
           </div>
           <button
@@ -318,8 +325,10 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
 
 /**
  * The few events that tell how the alert came about: the likely cause,
- * services going failing or affected, the alert, what was done before it
- * resolved, and the resolve.
+ * services going failing or affected, the alert, what was done to the
+ * alerting service before it resolved, and the resolve. Changes elsewhere
+ * while it fired are left out, as an alert open for hours would collect
+ * every background change in the cluster.
  */
 export function spreadOf(
   events: readonly ReplayEvent[],
@@ -336,7 +345,10 @@ export function spreadOf(
   const begin = Math.min(causeAt, fired);
   const chain = events.filter((e) => {
     if (e.at < begin || e.at > end) return false;
-    if (e.kind === 'change') return (e.change !== undefined && ids.has(e.change)) || e.at > fired;
+    if (e.kind === 'change')
+      return (
+        (e.change !== undefined && ids.has(e.change)) || (e.at > fired && e.node === alert.service)
+      );
     if (e.kind === 'alert' || e.kind === 'resolved')
       return e.node === alert.service && e.text === alert.title;
     return e.kind === 'failing' || e.kind === 'affected';
@@ -418,7 +430,7 @@ function Spread({
             >
               <span className="text-t3 flex items-center gap-1.5 tabular-nums">
                 <EventGlyph kind={e.kind} />
-                {formatClock(new Date(e.at).toISOString())}
+                {formatWhen(new Date(e.at).toISOString())}
               </span>
               <b className="truncate font-semibold">{stepWords(e, names)[0]}</b>
               <span className="text-t2 line-clamp-2 leading-snug" title={stepWords(e, names)[1]}>

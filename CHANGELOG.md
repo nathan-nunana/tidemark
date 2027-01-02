@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- The Alerts screen gives the day as well as the time for an alert that didn't fire today, so one still open from an earlier day no longer reads as this afternoon's.
+- The Alerts screen's **How it spread** no longer fills up with unrelated changes for an alert that stays open. It counted every change in the cluster after the alert fired; now only changes to the alerting service count.
+
 ## [0.4.6] - 2027-01-02
 
 ### Fixed

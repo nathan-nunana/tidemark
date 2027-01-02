@@ -160,6 +160,16 @@ export function formatClock(iso: string): string {
   return clockFormat.format(time(iso));
 }
 
+const dayFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+
+/** The time for today, such as 02:11, or the day and time for another day. */
+export function formatWhen(iso: string, now = Date.now()): string {
+  const at = new Date(time(iso));
+  return at.toDateString() === new Date(now).toDateString()
+    ? formatClock(iso)
+    : `${dayFormat.format(at)}, ${formatClock(iso)}`;
+}
+
 export type ChangesState =
   | { state: 'loading' }
   | { state: 'loaded'; changes: Change[]; gaps: Gap[] }
