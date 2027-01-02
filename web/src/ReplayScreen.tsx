@@ -50,7 +50,7 @@ export interface ReplayStart {
 /** Incident time per playback tick at 1×: a minute plays in a second. */
 const TICK_MS = 100;
 const STEP_MS = 6000;
-/** A node shows a change in teal for this long after it lands. */
+/** A node shows a change in the accent for this long after it lands. */
 const RECENT_MS = 3 * 60 * 1000;
 
 /** Map geometry in pixels: round nodes in columns, read left to right, each
@@ -261,8 +261,8 @@ function useWidth(): [(el: HTMLElement | null) => void, number] {
   return [setEl, width];
 }
 
-/** How a link is drawn: grey, teal when it touches the selected card, or
- * amber or red when neither end is healthy. Later tones draw on top, so a
+/** How a link is drawn: grey, the accent when it touches the selected card, or
+ * orange or red when neither end is healthy. Later tones draw on top, so a
  * failure path is never hidden behind a selected link. */
 type Tone = 'edge' | 'selected' | 'affected' | 'failing';
 const TONES: readonly Tone[] = ['edge', 'selected', 'affected', 'failing'];
