@@ -571,6 +571,30 @@ describe('groupedByProject', () => {
     expect(sg?.project).toBe('store');
     expect(grouped.services.every((s) => s.project !== undefined)).toBe(true);
   });
+
+  it('puts a repository in the demo first, in the app of what it deploys', () => {
+    const named = {
+      ...testReplay,
+      services: [
+        {
+          id: 'shop/payments',
+          name: 'shop/payments',
+          kind: 'GitLab',
+          column: 0,
+          row: 0,
+          resource: 'shop/payments',
+          healthy: 'Merged checkout 2.1',
+        },
+        ...testReplay.services.map((s) => (s.column === 0 ? s : { ...s, project: 'store' })),
+      ],
+      deploys: [['shop/payments', 'checkout']] as [string, string][],
+    };
+    const grouped = groupedByProject(named);
+    const repo = grouped.services.find((s) => s.id === 'shop/payments');
+    expect(repo?.project).toBe('store');
+    const others = grouped.services.filter((s) => s.id !== 'shop/payments');
+    expect(others.every((s) => s.column < (repo?.column ?? 0))).toBe(true);
+  });
 });
 
 describe('layOut', () => {

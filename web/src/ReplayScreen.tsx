@@ -106,6 +106,33 @@ function linkPath(caller: MapService, callee: MapService, geometry: Geometry) {
   };
 }
 
+/**
+ * A repository's line to what it deployed. On its own row with other cards
+ * in between, a level line would run through them and read as deploying the
+ * first, so it arches over their circles instead.
+ */
+function deployPath(
+  repo: MapService,
+  to: MapService,
+  geometry: Geometry,
+  services: readonly MapService[],
+) {
+  const { x, y } = geometry;
+  const blocked = services.some(
+    (s) => y(s) === y(repo) && y(s) === y(to) && x(s) > x(repo) && x(s) < x(to),
+  );
+  if (!blocked) return linkPath(repo, to, geometry);
+  const { cardW } = geometry;
+  const ax = x(repo) + cardW / 2 + R;
+  const bx = x(to) + cardW / 2 - R - 4;
+  const level = y(repo) + R;
+  const top = y(repo) - 12;
+  const r = 18;
+  return {
+    d: `M ${n(ax)} ${n(level)} C ${n(ax + r)} ${n(level)} ${n(ax + r)} ${n(top)} ${n(ax + 2 * r)} ${n(top)} L ${n(bx - 2 * r)} ${n(top)} C ${n(bx - r)} ${n(top)} ${n(bx - r)} ${n(level)} ${n(bx)} ${n(level)}`,
+  };
+}
+
 /** Follows an element's width, so the map can fit the panel it's in. */
 function useWidth(): [(el: HTMLElement | null) => void, number] {
   const [width, setWidth] = useState(0);
@@ -840,7 +867,7 @@ export function ServiceMap({
     const b = byId.get(to);
     if (!a || !b) return [];
     const tone: Tone = repo === selected || to === selected ? 'selected' : 'edge';
-    return [{ repo, to, tone, ...linkPath(a, b, geometry) }];
+    return [{ repo, to, tone, ...deployPath(a, b, geometry, replay.services) }];
   });
   const step = (dir: number) => {
     const at = ZOOM_STEPS.indexOf(zoom);

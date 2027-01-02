@@ -59,6 +59,8 @@ pub struct Replay {
     pub services: Vec<MapService>,
     /// Pairs of service ids the map draws a line between.
     pub links: Vec<[String; 2]>,
+    /// Each repository and a service its merges rolled out to.
+    pub deploys: Vec<[String; 2]>,
     pub health: Vec<HealthSpan>,
     pub alerts: Vec<Alert>,
 }
@@ -627,6 +629,7 @@ mod tests {
         let referenced = replay
             .links
             .iter()
+            .chain(&replay.deploys)
             .flatten()
             .chain(replay.health.iter().map(|s| &s.service))
             .chain(replay.alerts.iter().map(|a| &a.service));

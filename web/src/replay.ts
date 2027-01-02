@@ -787,9 +787,21 @@ export function groupedByProject(replay: Replay): Replay {
   );
   if (own.size === 0) return replay;
   const ids = replay.services.map((s) => s.id);
-  const outside = new Set(replay.services.filter((s) => s.column === 0).map((s) => s.id));
-  const project = projectsOf(ids, own, replay.links);
-  const place = layOutByProject(ids, outside, replay.links, project);
+  const deploys = replay.deploys ?? [];
+  const deploying = new Set(deploys.map(([repo]) => repo));
+  const outside = new Set(
+    replay.services.filter((s) => s.column === 0 && !deploying.has(s.id)).map((s) => s.id),
+  );
+  // As for a recorded replay: a repository joins the app of what it deploys
+  // and starts the flow.
+  const project = projectsOf(ids, own, [...replay.links, ...deploys]);
+  const place = layOutByProject(
+    ids,
+    outside,
+    [...replay.links, ...deploys.map(([repo, to]): [string, string] => [to, repo])],
+    project,
+    deploying,
+  );
   return {
     ...replay,
     services: replay.services.map((s) => ({

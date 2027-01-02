@@ -2,6 +2,7 @@
   "start": "2026-12-30T02:00:00Z",
   "end": "2026-12-30T02:30:00Z",
   "services": [
+    { "id": "shop/payments", "name": "shop/payments", "kind": "GitLab", "column": 0, "row": 0, "resource": "shop/payments", "project": "storefront", "healthy": "Merged payments 1.43" },
     { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "healthy": "Port 5432 open" },
     { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "healthy": "Healthy" },
     { "id": "reports-bucket", "name": "reports bucket", "kind": "AWS S3 bucket", "column": 0, "row": 3, "resource": "reports", "healthy": "Available" },
@@ -19,6 +20,7 @@
     ["search", "web"],
     ["reports-bucket", "reports"]
   ],
+  "deploys": [["shop/payments", "payments"]],
   "health": [
     { "service": "orders-db-sg", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "failing", "text": "Port 5432 closed" },
     { "service": "orders-db", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "affected", "text": "Unreachable from the cluster" },

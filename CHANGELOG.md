@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The demo's Replay map shows the `shop/payments` repository in the first column with its dashed **Deploys** line to payments, and its merge and pipeline name the repository as real GitLab changes do.
+- A **Deploys** line arches over the cards between a repository and what it deployed on the same row, instead of running through them.
+
 ### Fixed
 
 - Replay opens at the present when no alert fired, as documented. On a cluster with an agent it opened at the start of the window, so a workload that failed and recovered earlier, such as a single pod restarting during an upgrade, looked like a current problem.
