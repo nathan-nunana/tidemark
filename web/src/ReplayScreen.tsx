@@ -8,10 +8,9 @@ import {
   groupChangeSets,
   headline,
   shortActor,
-  sourceLabels,
   tickLabels,
 } from './changes.ts';
-import { Panel, WarningIcon } from './Panel.tsx';
+import { WarningIcon } from './Panel.tsx';
 import { PageTools, Variable, toolButton } from './page-tools.tsx';
 import {
   type Alert,
@@ -630,22 +629,6 @@ function Replayer({
             }
           />
         </div>
-        {firing && ranked.length > 0 && (
-          <Panel
-            title="Likely causes"
-            level={3}
-            info={`of the alert at ${clock(ms(firing.fired_at))}`}
-            className="w-[340px] shrink-0 max-xl:hidden"
-            body="min-h-0 flex-1 overflow-auto"
-          >
-            <Causes
-              ranked={ranked}
-              onPick={(change) => {
-                jump(ms(change.occurred_at), nodeFor(replay, change)?.id, change.id);
-              }}
-            />
-          </Panel>
-        )}
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
@@ -837,66 +820,6 @@ function CopyLink({ link }: { link: string }) {
       </svg>
       <span aria-live="polite">{copied === link ? 'Link copied' : 'Copy link'}</span>
     </button>
-  );
-}
-
-/** The firing alert's likely causes, best first, as a table of scores. */
-function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) => void }) {
-  const best = Math.max(1, ...ranked.map((c) => c.score));
-  return (
-    <>
-      <ol aria-label="Likely causes" className="m-0 list-none p-0">
-        {ranked.map((cause, i) => {
-          const change = headline(cause.changes);
-          if (!change) return null;
-          const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
-          return (
-            <li key={cause.change_set_id} className="border-line border-t">
-              <button
-                type="button"
-                onClick={() => {
-                  onPick(change);
-                }}
-                title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
-                className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
-              >
-                <span
-                  className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
-                    i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
-                  }`}
-                >
-                  {i + 1}
-                </span>
-                <span className="min-w-0">
-                  <span className="line-clamp-2 font-medium">{change.summary}</span>
-                  <span className="text-secondary text-t3 block truncate">
-                    {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
-                  </span>
-                  <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
-                    <span
-                      className={`block h-full rounded-sm ${i === 0 ? 'bg-accent' : 'bg-edge'}`}
-                      style={{ width: `${String((cause.score / best) * 100)}%` }}
-                    />
-                  </span>
-                </span>
-                <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
-                  {cause.score}
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ol>
-      {ranked[0] && ranked[0].reasons.length > 0 && (
-        <p className="text-t3 border-line m-0 border-t px-3 py-2 leading-snug">
-          Why #1:{' '}
-          {ranked[0].reasons
-            .map((r) => `${r.text} (${r.points > 0 ? '+' : ''}${String(r.points)})`)
-            .join('; ')}
-          .
-        </p>
-      )}
-    </>
   );
 }
 

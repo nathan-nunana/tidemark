@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - Replay's map draws only what went wrong in the window, its neighbours and the repositories that deployed to it, with the rest hidden and counted; **Show all** draws every service. Cards no longer pulse.
+- The Likely causes panel beside Replay's map is gone, so the map gets the width. The banner still names the most likely cause, the timeline ranks them, and so does the Alerts screen.
 
 ## [0.6.0] - 2027-01-02
 
