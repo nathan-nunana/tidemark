@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  worthShowing,
   alertAt,
   alertSpans,
   chainBetween,
@@ -902,5 +903,55 @@ describe('placeMarkers', () => {
     const crowd = [0, 2, 4, 6, 8, 10].map((x) => change(x));
     const placed = placeMarkers([...crowd, change(70), change(90)], 2);
     apart(placed);
+  });
+});
+
+describe('worthShowing', () => {
+  const extra = {
+    ...testReplay,
+    services: [
+      ...testReplay.services,
+      {
+        id: 'search',
+        name: 'search',
+        kind: 'Deployment in shop',
+        column: 1,
+        row: 0,
+        healthy: '2 of 2 ready',
+      },
+      {
+        id: 'shop/api',
+        name: 'shop/api',
+        kind: 'GitHub repository',
+        column: 3,
+        row: 0,
+        healthy: '',
+      },
+    ],
+    links: [...testReplay.links, ['checkout', 'search'] as [string, string]],
+    deploys: [['shop/api', 'checkout'] as [string, string]],
+  };
+
+  it('keeps what went wrong, its neighbours and what deployed to it', () => {
+    expect([...worthShowing(extra)].sort()).toEqual([
+      'checkout',
+      'orders-db',
+      'orders-db-sg',
+      'search',
+      'shop/api',
+    ]);
+  });
+
+  it('counts only trouble around a moment, when given one', () => {
+    // checkout failed from 02:15; orders-db-sg from 02:11.
+    const around = {
+      from: Date.parse('2026-12-30T02:12:00Z'),
+      to: Date.parse('2026-12-30T02:13:00Z'),
+    };
+    expect([...worthShowing(extra, around)].sort()).toEqual(['orders-db', 'orders-db-sg']);
+  });
+
+  it('is empty when nothing went wrong', () => {
+    expect(worthShowing({ ...extra, health: [], alerts: [] }).size).toBe(0);
   });
 });

@@ -8,10 +8,9 @@ import {
   groupChangeSets,
   headline,
   shortActor,
-  sourceLabels,
   tickLabels,
 } from './changes.ts';
-import { Panel, WarningIcon } from './Panel.tsx';
+import { WarningIcon } from './Panel.tsx';
 import { PageTools, Variable, toolButton } from './page-tools.tsx';
 import {
   type Alert,
@@ -28,6 +27,7 @@ import {
   chainBetween,
   diffLines,
   eventsOf,
+  worthShowing,
   failureOrder,
   fitWindow,
   incidentAt,
@@ -440,6 +440,18 @@ function Replayer({
           ? begin
           : end,
   );
+  // The map draws what went wrong around the alert it opens at: from 15
+  // minutes before it fired to 5 after it resolved, as the timeline does.
+  const [nearTrouble] = useState(() => {
+    const alert = incidentAt(replay, opening);
+    return worthShowing(
+      replay,
+      alert && {
+        from: ms(alert.fired_at) - 15 * 60_000,
+        to: ms(alert.resolved_at ?? replay.end) + 5 * 60_000,
+      },
+    );
+  });
   const [t, setT] = useState(opening);
   const [playing, setPlaying] = useState(false);
   /** Still at the moment Replay opened on, so Play starts from the beginning. */
@@ -581,6 +593,7 @@ function Replayer({
             alerted={firing?.service}
             cause={incident ? causeNode : undefined}
             events={events}
+            focus={nearTrouble}
             title={
               <h3 className="m-0 text-[13px] font-semibold">
                 Service map <span className="text-t3 font-normal">at {clock(t)}</span>
@@ -616,22 +629,6 @@ function Replayer({
             }
           />
         </div>
-        {firing && ranked.length > 0 && (
-          <Panel
-            title="Likely causes"
-            level={3}
-            info={`of the alert at ${clock(ms(firing.fired_at))}`}
-            className="w-[340px] shrink-0 max-xl:hidden"
-            body="min-h-0 flex-1 overflow-auto"
-          >
-            <Causes
-              ranked={ranked}
-              onPick={(change) => {
-                jump(ms(change.occurred_at), nodeFor(replay, change)?.id, change.id);
-              }}
-            />
-          </Panel>
-        )}
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
@@ -826,66 +823,6 @@ function CopyLink({ link }: { link: string }) {
   );
 }
 
-/** The firing alert's likely causes, best first, as a table of scores. */
-function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) => void }) {
-  const best = Math.max(1, ...ranked.map((c) => c.score));
-  return (
-    <>
-      <ol aria-label="Likely causes" className="m-0 list-none p-0">
-        {ranked.map((cause, i) => {
-          const change = headline(cause.changes);
-          if (!change) return null;
-          const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
-          return (
-            <li key={cause.change_set_id} className="border-line border-t">
-              <button
-                type="button"
-                onClick={() => {
-                  onPick(change);
-                }}
-                title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
-                className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
-              >
-                <span
-                  className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
-                    i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
-                  }`}
-                >
-                  {i + 1}
-                </span>
-                <span className="min-w-0">
-                  <span className="line-clamp-2 font-medium">{change.summary}</span>
-                  <span className="text-secondary text-t3 block truncate">
-                    {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
-                  </span>
-                  <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
-                    <span
-                      className={`block h-full rounded-sm ${i === 0 ? 'bg-accent' : 'bg-edge'}`}
-                      style={{ width: `${String((cause.score / best) * 100)}%` }}
-                    />
-                  </span>
-                </span>
-                <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
-                  {cause.score}
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ol>
-      {ranked[0] && ranked[0].reasons.length > 0 && (
-        <p className="text-t3 border-line m-0 border-t px-3 py-2 leading-snug">
-          Why #1:{' '}
-          {ranked[0].reasons
-            .map((r) => `${r.text} (${r.points > 0 ? '+' : ''}${String(r.points)})`)
-            .join('; ')}
-          .
-        </p>
-      )}
-    </>
-  );
-}
-
 const statusWord: Record<HealthStatus, string> = {
   healthy: '',
   affected: 'Affected',
@@ -938,35 +875,6 @@ const BADGE: Record<Exclude<HealthStatus, 'healthy'>, string> = {
   affected: 'M8 4.6v3.8M8 11v.4',
 };
 
-/** A card pulses this long, in replay time, after something happens to it. */
-const PULSE_MS = 60 * 1000;
-const PULSE_TONE: Record<EventKind, string> = {
-  change: 'text-accent',
-  failing: 'text-failing',
-  affected: 'text-affected',
-  alert: 'text-failing',
-  resolved: 'text-accent',
-  recovered: 'text-accent',
-};
-
-/** Whether the reader asked for less motion; animations that SVG runs
- * itself don't follow the CSS media query, so they ask this. */
-function useReducedMotion(): boolean {
-  const query = '(prefers-reduced-motion: reduce)';
-  const [reduced, setReduced] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const list = window.matchMedia(query);
-    const onChange = () => {
-      setReduced(list.matches);
-    };
-    list.addEventListener('change', onChange);
-    return () => {
-      list.removeEventListener('change', onChange);
-    };
-  }, []);
-  return reduced;
-}
-
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5];
 
 export function ServiceMap({
@@ -981,6 +889,7 @@ export function ServiceMap({
   panel,
   bare = false,
   title,
+  focus,
 }: {
   replay: Replay;
   changes: Change[];
@@ -999,12 +908,9 @@ export function ServiceMap({
   bare?: boolean;
   /** The panel's title, at the start of the bar above the map. */
   title?: ReactNode;
+  /** The services to draw until the reader asks for all; all when empty or left out. */
+  focus?: ReadonlySet<string>;
 }) {
-  const still = useReducedMotion();
-  /** What just happened to each node, which makes its card pulse. */
-  const touched = new Map(
-    events.filter((e) => e.node && e.at <= t && t - e.at < PULSE_MS).map((e) => [e.node, e.kind]),
-  );
   // Marker ids go in url(#…), where useId's punctuation doesn't parse.
   const markers = `map${useId().replace(/[^\w-]/g, '')}`;
   const [measure, available] = useWidth();
@@ -1014,6 +920,8 @@ export function ServiceMap({
   const [focusApp, setFocusApp] = useState<string>();
   /** Whether the list of what needs attention is open. */
   const [attention, setAttention] = useState(false);
+  /** Whether the reader asked for every service, not only those near the trouble. */
+  const [everything, setEverything] = useState(false);
   const scroller = useRef<HTMLDivElement | null>(null);
   const faded = (s: MapService | undefined) =>
     focusApp !== undefined && s !== undefined && s.project !== focusApp;
@@ -1026,8 +934,23 @@ export function ServiceMap({
         (w, st) => (st === 'failing' || w === 'failing' ? 'failing' : st === 'affected' ? st : w),
         'healthy',
       );
-  const byId = new Map(replay.services.map((s) => [s.id, s]));
+  const narrowed = !everything && focus !== undefined && focus.size > 0;
+  // The picked card always stays, so what the reader came for is on the map.
+  const shown = narrowed
+    ? replay.services.filter((s) => focus.has(s.id) || s.id === selected)
+    : replay.services;
+  const byId = new Map(shown.map((s) => [s.id, s]));
   const status = (s: MapService) => statusAt(replay, s, t);
+  // Hidden cards leave no holes: each column of an app closes up, in order.
+  const rowOf = new Map<string, number>();
+  const taken = new Map<string, number>();
+  for (const s of [...shown].sort((a, b) => a.row - b.row)) {
+    const slot = `${s.project ?? ''}|${String(s.column)}`;
+    const at = taken.get(slot) ?? 0;
+    rowOf.set(s.id, at);
+    taken.set(slot, at + 1);
+  }
+  const row = (s: MapService) => rowOf.get(s.id) ?? s.row;
   /** Unhealthy services, first to go unhealthy first: how the trouble spread. */
   const order = failureOrder(replay, t);
   const unhealthy = replay.services
@@ -1042,11 +965,11 @@ export function ServiceMap({
       })
       .sort((a, b) => ms(b.occurred_at) - ms(a.occurred_at))[0];
   // Without anything outside the cluster, its column isn't drawn.
-  const first = replay.services.some((s) => s.column === 0) ? 0 : 1;
-  const last = Math.max(first, ...replay.services.map((s) => s.column));
+  const first = shown.some((s) => s.column === 0) ? 0 : 1;
+  const last = Math.max(first, ...shown.map((s) => s.column));
   const columns = last - first + 1;
   // One band per app, stacked; without apps, one band and no box.
-  const names = [...new Set(replay.services.flatMap((s) => (s.project ? [s.project] : [])))];
+  const names = [...new Set(shown.flatMap((s) => (s.project ? [s.project] : [])))];
   const grouped = names.length > 0;
   // Apps linked to other apps come first, with trouble anywhere in the
   // window first among them, then the shared group they lean on, then apps
@@ -1070,8 +993,8 @@ export function ServiceMap({
   names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   let next = TOP;
   const bands = (grouped ? names : [undefined]).map((name) => {
-    const members = replay.services.filter((s) => s.project === name);
-    const rows = Math.max(1, ...members.map((s) => s.row + 1));
+    const members = shown.filter((s) => s.project === name);
+    const rows = Math.max(1, ...members.map((s) => row(s) + 1));
     const cards = rows * ROW_H - (ROW_H - CARD_H);
     const top = next;
     const h = grouped ? GROUP_HEAD + cards + GROUP_FOOT : cards;
@@ -1088,7 +1011,7 @@ export function ServiceMap({
     // the mock does: what calls on the left, what it calls on the right,
     // and things outside the cluster last.
     x: (s) => PAD + (last - s.column) * columnW,
-    y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + s.row * ROW_H,
+    y: (s) => (bandOf.get(s.id)?.top ?? TOP) + (grouped ? GROUP_HEAD : 0) + row(s) * ROW_H,
   };
   const { x, y } = geometry;
   const width = PAD * 2 + (columns - 1) * columnW + cardW;
@@ -1133,7 +1056,7 @@ export function ServiceMap({
     const b = byId.get(to);
     if (!a || !b) return [];
     const tone: Tone = repo === selected || to === selected ? 'selected' : 'edge';
-    return [{ repo, to, tone, ...deployPath(a, b, geometry, replay.services) }];
+    return [{ repo, to, tone, ...deployPath(a, b, geometry, shown) }];
   });
   const step = (dir: number) => {
     const at = ZOOM_STEPS.indexOf(zoom);
@@ -1148,6 +1071,10 @@ export function ServiceMap({
       {!bare && (
         <MapBar
           title={title}
+          hidden={replay.services.length - shown.length}
+          narrowed={narrowed}
+          canNarrow={focus !== undefined && focus.size > 0}
+          onEverything={setEverything}
           apps={
             grouped
               ? bands.flatMap((b) => (b.name ? [{ name: b.name, worst: worstOf(b.members) }] : []))
@@ -1360,11 +1287,10 @@ export function ServiceMap({
                   );
                 })}
               </svg>
-              {replay.services.map((s) => {
+              {shown.map((s) => {
                 const now = status(s);
                 const change = recent(s);
                 const fresh = change !== undefined && now.status === 'healthy';
-                const pulse = touched.get(s.id);
                 const place = order.indexOf(s.id) + 1;
                 return (
                   <button
@@ -1392,12 +1318,6 @@ export function ServiceMap({
                       } ${s.id === cause ? 'outline-accent outline-2 outline-offset-[5px] outline-dashed' : ''}`}
                       style={{ width: `${String(2 * R)}px`, height: `${String(2 * R)}px` }}
                     >
-                      {pulse && !still && (
-                        <span
-                          aria-hidden="true"
-                          className={`pulse-ring pointer-events-none absolute -inset-px rounded-full ${PULSE_TONE[pulse]}`}
-                        />
-                      )}
                       <svg
                         aria-hidden="true"
                         viewBox="0 0 16 16"
@@ -1521,6 +1441,10 @@ export function ServiceMap({
  * toolbar. */
 function MapBar({
   title,
+  hidden,
+  narrowed,
+  canNarrow,
+  onEverything,
   apps,
   focus,
   failing,
@@ -1530,6 +1454,13 @@ function MapBar({
   onFocus,
 }: {
   title: ReactNode;
+  /** How many services aren't drawn. */
+  hidden: number;
+  /** Only the services near the trouble are drawn. */
+  narrowed: boolean;
+  /** There was trouble, so the map can draw only what's near it. */
+  canNarrow: boolean;
+  onEverything: (everything: boolean) => void;
   apps: { name: string; worst: HealthStatus }[];
   focus: string | undefined;
   failing: number;
@@ -1541,6 +1472,22 @@ function MapBar({
   return (
     <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1 py-1 pr-2 pl-3">
       {title}
+      {canNarrow && (hidden > 0 || !narrowed) && (
+        <span className="text-t3 flex items-center gap-2 text-[12px]">
+          {narrowed
+            ? `What went wrong and its neighbours. ${String(hidden)} more hidden.`
+            : 'Every service.'}
+          <button
+            type="button"
+            onClick={() => {
+              onEverything(narrowed);
+            }}
+            className="text-accent hover:underline"
+          >
+            {narrowed ? 'Show all' : 'Only what went wrong'}
+          </button>
+        </span>
+      )}
       {apps.length > 1 && (
         <PageTools>
           <Variable
@@ -1994,7 +1941,6 @@ function TimeSlider({
   const pct = (at: number) => `${String(share(at) * 100)}%`;
   const sets = groupChangeSets(changes).filter((set) => inView(ms(set.startedAt)));
   const latest = events.findLast((e) => e.at <= t);
-  const lanes = replay.services.filter((s) => replay.health.some((h) => h.service === s.id));
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
 
@@ -2056,9 +2002,9 @@ function TimeSlider({
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h3 className="m-0 text-[13px] font-semibold">
-          Timeline{' '}
+          Time{' '}
           <span className="text-t3 font-normal">
-            health and changes, {clock(begin)} to {clock(end)}
+            changes and alerts, {clock(begin)} to {clock(end)}
           </span>
         </h3>
         <div className="flex gap-1">
@@ -2169,11 +2115,6 @@ function TimeSlider({
           <div style={{ height: `${String(lane)}px`, lineHeight: `${String(lane)}px` }}>
             Changes
           </div>
-          {lanes.map((s) => (
-            <div key={s.id} title={s.name} className="h-6 truncate pr-2 leading-6">
-              {s.name}
-            </div>
-          ))}
         </div>
         <div ref={measure} className="relative">
           <label htmlFor="replay-time" className="sr-only">
@@ -2193,15 +2134,6 @@ function TimeSlider({
             className="accent-accent relative z-10 -ml-2.5 block h-6 w-[calc(100%+20px)] cursor-ew-resize"
           />
           <div style={{ height: `${String(lane)}px` }} />
-          {lanes.map((s) => (
-            <Lane
-              key={s.id}
-              replay={replay}
-              service={s}
-              pct={pct}
-              px={(from, to) => (share(to) - share(from)) * track}
-            />
-          ))}
           {alertSpans(replay, begin, end).map(({ from, to }) => (
             <div
               key={`band${String(from)}`}
@@ -2233,18 +2165,6 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
-          {/* Each marker's dashed line down through the lanes, as a graph marks an annotation. */}
-          {lanes.length > 0 &&
-            placed.map(({ set, alert, at, row }) => (
-              <div
-                key={`line${set?.id ?? alert?.fired_at ?? ''}${alert?.service ?? ''}`}
-                aria-hidden="true"
-                style={{ left: pct(at), top: `${String(47 + row * MARKER_ROW)}px` }}
-                className={`pointer-events-none absolute bottom-5 border-l border-dashed ${
-                  alert ? 'border-lane-failing/60' : 'border-accent/45'
-                }`}
-              />
-            ))}
           {placed.map(({ set, alert, at, tag, row, more, alsoFired }) => {
             if (alert) {
               const label = [alert, ...alsoFired]
@@ -2317,7 +2237,7 @@ function TimeSlider({
         </div>
       </div>
       <div className="mt-2">
-        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
+        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} />
       </div>
     </section>
   );
@@ -2402,7 +2322,7 @@ export function EventGlyph({ kind }: { kind: EventKind }) {
 /** The panel never gets shorter than its controls, nor leaves the map less than this. */
 const PANEL_MIN = 96;
 const MAP_MIN = 160;
-const PANEL_KEY = 'tidemark.replayPanelHeight';
+const PANEL_KEY = 'tidemark.replayPanel';
 
 /** Remembers how tall the replay panel was dragged, between visits. */
 function usePanelHeight(): [number | undefined, (h: number) => void] {
@@ -2485,7 +2405,7 @@ function TransportButton({ label, d, onClick }: { label: string; d: string; onCl
 }
 
 /** What the marks on the timeline mean, showing only those drawn. */
-function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes: boolean }) {
+function Legend({ causes, gaps }: { causes: boolean; gaps: boolean }) {
   const item = 'flex items-center gap-1.5';
   return (
     <ul
@@ -2500,22 +2420,6 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
           Likely cause, by rank
         </li>
       )}
-      {lanes && (
-        <>
-          <li className={item}>
-            <span className="bg-lane-ok h-2.5 w-4 rounded-sm" />
-            Healthy
-          </li>
-          <li className={item}>
-            <span className="bg-lane-failing h-2.5 w-4 rounded-sm" />
-            Failing
-          </li>
-          <li className={item}>
-            <span className="bg-lane-affected lane-hatch h-2.5 w-4 rounded-sm" />
-            Affected
-          </li>
-        </>
-      )}
       {gaps && (
         <li className={item}>
           <span className="gap-hatch h-2.5 w-4 rounded-sm" />
@@ -2523,47 +2427,5 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
         </li>
       )}
     </ul>
-  );
-}
-
-const laneColor: Record<HealthStatus, string> = {
-  healthy: 'bg-lane-ok',
-  affected: 'bg-lane-affected lane-hatch',
-  failing: 'bg-lane-failing',
-};
-
-function Lane({
-  replay,
-  service,
-  pct,
-  px,
-}: {
-  replay: Replay;
-  service: MapService;
-  pct: (at: number) => string;
-  /** How wide a stretch of time is on the track, in pixels. */
-  px: (from: number, to: number) => number;
-}) {
-  const spans = replay.health.filter((h) => h.service === service.id);
-  const label = `${service.name}: ${spans
-    .map((h) => `${h.status}, ${h.text}, from ${formatWhen(h.from)} to ${formatWhen(h.to)}`)
-    .join('; ')}`;
-  return (
-    <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
-      <div className={`absolute top-1 right-0 left-0 h-4 rounded-sm ${laneColor.healthy}`} />
-      {spans.map((h) => (
-        <div
-          key={h.from}
-          className={`text-secondary text-on-lane absolute top-1 h-4 overflow-hidden rounded-sm px-1 leading-4 font-semibold whitespace-nowrap ${laneColor[h.status]}`}
-          style={{
-            left: pct(ms(h.from)),
-            width: `calc(${pct(ms(h.to))} - ${pct(ms(h.from))})`,
-          }}
-        >
-          {/* Words that don't fit are left to the lane's title, not clipped. */}
-          {px(ms(h.from), ms(h.to)) >= h.text.length * 6.5 + 8 && h.text}
-        </div>
-      ))}
-    </div>
   );
 }

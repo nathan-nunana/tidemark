@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App.tsx';
 import { type Gap, formatClock, formatWhen } from './changes.ts';
 import { ms } from './replay.ts';
@@ -25,9 +25,9 @@ describe('App', () => {
   it('says in words when the server is unreachable', async () => {
     stubFetch(new TypeError('Failed to fetch'));
     render(<App />);
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Unreachable: No response from the Tidemark server',
-    );
+    expect(
+      await screen.findByText(/Unreachable: No response from the Tidemark server/),
+    ).toBeInTheDocument();
   });
 
   it('switches screens from the navigation', () => {
@@ -60,7 +60,7 @@ describe('App', () => {
   it('says in words when no team gives the user access', async () => {
     stubMe({ signed_in: true, name: 'eve@example.com', admin: false, teams: [] });
     render(<App />);
-    expect(await screen.findByRole('status')).toHaveTextContent('No team gives you access yet.');
+    expect(await screen.findByText(/No team gives you access yet\./)).toBeInTheDocument();
   });
 
   it('shows no sign-in controls without sign-in', async () => {
@@ -348,6 +348,11 @@ describe('Changes screen', () => {
 });
 
 describe('Replay screen', () => {
+  // Replay opens on the timeline; most of these tests read the map.
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/?view=map');
+  });
+
   /** Every address Replay has fetched. */
   const asked = () => vi.mocked(fetch).mock.calls.map(([url]) => url as string);
 
@@ -405,6 +410,105 @@ describe('Replay screen', () => {
       'Port 5432 closed',
     );
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
+  });
+
+  it('opens on the timeline of the alert, and switches to the map and back', async () => {
+    window.history.replaceState(null, '', '/');
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'What we changed, what it did' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Timeline', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Alert' })).toHaveDisplayValue(
+      /Checkout is failing/,
+    );
+    const rail = screen.getByRole('region', { name: 'What we changed, what it did' });
+    expect(
+      within(rail).getByText('RevokeSecurityGroupIngress on orders-db-sg'),
+    ).toBeInTheDocument();
+    const sg = screen.getByRole('list', { name: 'orders-db-sg health' });
+    expect(
+      within(sg)
+        .getAllByRole('listitem')
+        .map((i) => i.textContent),
+    ).toContainEqual(expect.stringContaining('Port 5432 closed'));
+    const log = screen.getByRole('region', { name: 'Event log' });
+    expect(log).toHaveTextContent('fired: Checkout is failing');
+    // checkout's column says what it depends on, as the map's arrows would.
+    expect(within(rail).getByText('depends on orders-db')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Map' }));
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toBeInTheDocument();
+    expect(window.location.search).toContain('view=map');
+    fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+    expect(
+      await screen.findByRole('heading', { name: 'What we changed, what it did' }),
+    ).toBeInTheDocument();
+    expect(window.location.search).not.toContain('view=map');
+  });
+
+  it('shows what is picked on the timeline, from the rail or the log', async () => {
+    stubReplay(Response.json(testReplay));
+    window.history.replaceState(null, '', '/?screen=replay');
+    render(<App />);
+    const rail = await screen.findByRole('region', { name: 'What we changed, what it did' });
+    // The test alert has no causes, so nothing is picked to start with.
+    expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
+
+    const row = within(rail).getByRole('button', {
+      name: /RevokeSecurityGroupIngress on orders-db-sg/,
+    });
+    fireEvent.click(row);
+    expect(row).toHaveAttribute('aria-pressed', 'true');
+    let picked = screen.getByRole('region', { name: 'Picked' });
+    expect(picked).toHaveTextContent('Change');
+    expect(picked).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');
+    // Someone changed it by hand, with no pipeline behind it, and the card says so.
+    expect(picked).toHaveTextContent('Made outside CI');
+
+    // A stretch of health says what happened and which changes came just before.
+    fireEvent.click(
+      within(rail).getByRole('button', { name: /^orders-db-sg failing from .*Port 5432 closed/ }),
+    );
+    picked = screen.getByRole('region', { name: 'Picked' });
+    expect(picked).toHaveTextContent('Failing');
+    expect(picked).toHaveTextContent('Changes in the 10 minutes before:');
+    expect(row).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(
+      within(picked).getByRole('button', { name: /RevokeSecurityGroupIngress on orders-db-sg/ }),
+    );
+    expect(row).toHaveAttribute('aria-pressed', 'true');
+
+    // The log marks the same change, and picking it again lets it go.
+    const log = screen.getByRole('region', { name: 'Event log' });
+    const line = within(log).getByRole('button', {
+      name: /RevokeSecurityGroupIngress on orders-db-sg/,
+    });
+    expect(line).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(line);
+    expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
+
+    // The alert's story copies as Markdown for a postmortem, whatever the filter.
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    fireEvent.click(within(log).getByRole('button', { name: 'Copy as Markdown' }));
+    expect(await within(log).findByText('Copied as Markdown')).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('## Checkout is failing'));
+    // Its link opens this alert's timeline, though Replay was opened without one.
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining('?screen=replay&t=2026-12-30T02%3A16%3A00Z&node=checkout'),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining('| Made outside CI, Arrived 6 min late |'),
+    );
+
+    // The risky filter keeps only changes worth a second look.
+    fireEvent.click(within(log).getByRole('button', { name: 'risky' }));
+    expect(log).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');
+    expect(log).toHaveTextContent('Made outside CI');
+    expect(log).not.toHaveTextContent('fired: Checkout is failing');
   });
 
   it('draws a box per app that says in words when something in it fails', async () => {
@@ -465,6 +569,34 @@ describe('Replay screen', () => {
       const numbers = d.slice(2).replace('C ', '').split(' ').map(Number);
       expect(numbers.at(-2)).toBeGreaterThan(numbers[0] ?? Infinity);
     }
+  });
+
+  it('draws what went wrong and its neighbours, and everything on asking', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: [
+          ...testReplay.services,
+          {
+            id: 'search',
+            name: 'search',
+            kind: 'Deployment in shop',
+            column: 1,
+            row: 0,
+            healthy: '2 of 2 ready',
+          },
+        ],
+      }),
+    );
+    render(<App />);
+    await screen.findByRole('button', { name: /^orders-db-sg/ });
+    expect(screen.queryByRole('button', { name: /^search/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/1 more hidden/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+    expect(screen.getByRole('button', { name: /^search/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Only what went wrong' }));
+    expect(screen.queryByRole('button', { name: /^search/ })).not.toBeInTheDocument();
   });
 
   it('lists what needs attention and picks a card from the list', async () => {
@@ -648,10 +780,8 @@ describe('Replay screen', () => {
         'Most likely: ConfigMap orders-config: pool 20 → 2',
       );
     });
-    // The Likely causes panel beside the map scores the same cause.
-    const causes = screen.getByRole('list', { name: 'Likely causes' });
-    expect(within(causes).getByLabelText('71 points')).toBeInTheDocument();
-    expect(causes).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
+    // The map leaves the ranking to the timeline and the Alerts screen.
+    expect(screen.queryByRole('list', { name: 'Likely causes' })).not.toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
       'Alertmanager alert fired: Orders is failing its health check',
     );
@@ -688,7 +818,7 @@ describe('Replay screen', () => {
   it('replays the 2 hours around an older moment, and goes back to now', async () => {
     const hour = 60 * 60_000;
     const at = new Date(Math.floor((Date.now() - 3 * 24 * hour) / 60_000) * 60_000).toISOString();
-    window.history.replaceState(null, '', `/?screen=replay&t=${at}`);
+    window.history.replaceState(null, '', `/?view=map&screen=replay&t=${at}`);
     stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
       change({ id: 'old', service: 'orders', summary: 'ConfigMap orders-config', occurred_at: at }),
     ]);
@@ -962,7 +1092,7 @@ describe('Replay screen', () => {
     window.history.replaceState(
       null,
       '',
-      '/?screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
+      '/?view=map&screen=replay&t=2026-12-30T02:20:00.000Z&node=orders-db-sg',
     );
     stubReplay(Response.json(testReplay));
     render(<App />);
@@ -977,7 +1107,7 @@ describe('Replay screen', () => {
   });
 
   it('dates the times of a replay from another day', async () => {
-    window.history.replaceState(null, '', '/?screen=replay&t=2026-12-30T02:20:00.000Z');
+    window.history.replaceState(null, '', '/?view=map&screen=replay&t=2026-12-30T02:20:00.000Z');
     stubReplay(Response.json(testReplay));
     render(<App />);
     const at = formatWhen('2026-12-30T02:20:00.000Z');

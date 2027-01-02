@@ -372,6 +372,30 @@ export function upstreamOf(
   return paths;
 }
 
+/**
+ * The services the map draws by default: each one unhealthy or alerted on in
+ * `around`, else the whole window, what it calls and what calls it, and the
+ * repositories that deploy to it. Empty when nothing went wrong, and then
+ * the map draws all.
+ */
+export function worthShowing(replay: Replay, around?: { from: number; to: number }): Set<string> {
+  const inside = (from: number, to: number) =>
+    around === undefined || (from <= around.to && to >= around.from);
+  const troubled = new Set([
+    ...replay.health.filter((h) => inside(ms(h.from), ms(h.to))).map((h) => h.service),
+    ...replay.alerts
+      .filter((a) => inside(ms(a.fired_at), ms(a.resolved_at ?? replay.end)))
+      .map((a) => a.service),
+  ]);
+  const out = new Set(troubled);
+  for (const [a, b] of replay.links) {
+    if (troubled.has(a)) out.add(b);
+    if (troubled.has(b)) out.add(a);
+  }
+  for (const [repo, to] of replay.deploys ?? []) if (troubled.has(to)) out.add(repo);
+  return out;
+}
+
 /** The alert that fired last at or before `t`, firing or resolved. */
 export function incidentAt(replay: Replay, t: number): Alert | undefined {
   return replay.alerts

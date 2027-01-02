@@ -7,6 +7,7 @@ import {
   groupChangeSets,
   isLate,
   isOutsideCi,
+  tagsOf,
 } from './changes.ts';
 import { change } from './test-changes.ts';
 
@@ -94,6 +95,17 @@ describe('found late', () => {
     ]);
     expect(late?.foundLate).toBe(true);
     expect(onTime?.foundLate).toBe(false);
+  });
+});
+
+describe('tagsOf', () => {
+  it('says when nobody can tell who made a change', () => {
+    const [set] = groupChangeSets([change({ id: 'a', actor: 'unknown' })]);
+    if (set === undefined) throw new Error('one set');
+    expect(tagsOf(set).map((t) => t.text)).toContain('Who is unknown');
+    const [named] = groupChangeSets([change({ id: 'b' })]);
+    if (named === undefined) throw new Error('one set');
+    expect(tagsOf(named).map((t) => t.text)).not.toContain('Who is unknown');
   });
 });
 

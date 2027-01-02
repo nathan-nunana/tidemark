@@ -5,7 +5,6 @@ import {
   type Gap,
   type Since,
   type Source,
-  type Tag,
   describeGap,
   diffRows,
   formatClock,
@@ -19,6 +18,7 @@ import {
 } from './changes.ts';
 import { PageTools, Variable } from './page-tools.tsx';
 import { WarningIcon } from './Panel.tsx';
+import { Tags } from './Tags.tsx';
 import type { ReplayStart } from './ReplayScreen.tsx';
 import { type SourceRow, useSources } from './sources.ts';
 
@@ -259,23 +259,6 @@ function ChangeList({
 
 const at = (row: { set: ChangeSet } | { gap: Gap }) =>
   Date.parse('gap' in row ? row.gap.from : row.set.startedAt);
-
-const TAG_TONE: Record<Tag['tone'], string> = {
-  plain: 'border-line text-t2 border',
-  late: 'bg-affected-bg text-t1',
-  failing: 'bg-failing-bg text-failing font-semibold',
-};
-
-function Tags({ tags }: { tags: Tag[] }) {
-  return tags.map((tag) => (
-    <span
-      key={tag.text}
-      className={`text-secondary mr-1.5 inline-block rounded-sm px-1.5 leading-5 ${TAG_TONE[tag.tone]}`}
-    >
-      {tag.text}
-    </span>
-  ));
-}
 
 function ChangeRow({
   set,

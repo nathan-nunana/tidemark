@@ -14,7 +14,10 @@ Click a change to open it in the panel on the right: who made it and how the sou
 
 ## Labels
 
+The same labels show on Replay's [timeline](replay.md#timeline), on each change and in its event log.
+
 - **Made outside CI**: no event in the change carries a commit, image or pipeline, and every one names who made it. It usually means someone changed it by hand, in a console or with `kubectl`. Changes by `unknown` or by a `system:` account, such as the autoscaler, never get the label.
+- **Who is unknown**: the source can't say who made the change, such as a Kubernetes change without audit logs. Tidemark never guesses, so a change nobody can name is worth a second look in itself.
 - **Found late**: the agent found the change after the fact, when it started or after its watch dropped, so the time shown is when the object was last written, or when the agent's list finished if Kubernetes no longer says.
 - **Arrived N min late**: the change wasn't found late but reached Tidemark 2 minutes or more after it happened, such as a CloudTrail event, which AWS delivers minutes late. Ranking still uses the time it happened.
 - **Failed**: a Helm upgrade or another action that failed.

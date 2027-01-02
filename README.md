@@ -2,7 +2,7 @@
 
 # Tidemark
 
-Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD, Flux and Helm changes to their effect in Kubernetes, groups related events into one change, and replays an incident on a time slider. AI agents can ask the same questions through MCP.
+Tidemark shows what changed outside your Kubernetes cluster and what it broke inside. It links AWS, GitLab, GitHub, Terraform, Argo CD, Flux and Helm changes to their effect in Kubernetes, groups related events into one change, and lays each alert out on a timeline: what changed on one side, what it broke on the other. A service map replays the same moments on a time slider. AI agents can ask the same questions through MCP.
 
 Tidemark is in early development. The plan, scope and trade-offs are in the [design doc](docs/design.md), and the docs, published at https://nathan-nunana.github.io/tidemark/ from [`docs/guide`](docs/guide/introduction.md), cover trying it, installing it and connecting each source. Start with the [Quickstart](docs/guide/quickstart.md).
 
@@ -12,7 +12,7 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 
 These are from the demo, which you can run yourself in a minute with the [Quickstart](docs/guide/quickstart.md).
 
-![Replay: the service map at the moment an alert fired, the likely causes beside it, and the timeline of changes and health below](docs/assets/screens/replay.png)
+![Replay's timeline: an alert, its most likely cause with its diff, and the changes on the left lining up with each service's health on the right](docs/assets/screens/replay.png)
 
 ## How it works
 
@@ -21,17 +21,21 @@ Tidemark only reads. It never changes the systems it watches and never stores Se
 1. **Sources send changes in.** An agent in each cluster watches workloads, ConfigMaps, Services, HPAs, Nodes, Argo CD and Flux, and sends each spec change and each health change to the server. AWS CloudTrail, GitLab, GitHub and Terraform send webhooks or events. Each change records who made it when the source can say, and `unknown` when it can't.
 2. **Related events become one change.** Events that share a commit, an image or a pipeline are grouped, so a merge, its CI pipeline and the rollout it caused show as one change instead of three.
 3. **Alerts arrive from your alerting tools.** Alertmanager, Grafana and PagerDuty send alerts to Tidemark. For each alert it looks at the changes before it and scores them by simple rules you can read: did it change the service that alerted or something it depends on, was it in the same namespace, how close was it to the alert, was it made by a person rather than automation. The best few are the likely causes, each shown with its points and the reason for each.
-4. **You replay what happened.** Replay puts the service map and every change on one time slider, so you can watch services go unhealthy in order and see which change came just before.
+4. **You read what happened.** Replay's timeline runs down the page like a log: the changes on the left, each service's health on the right, and the alert across the middle, so the change that came just before the trouble lines up with it. The map shows how the services depend on each other at any moment on a time slider.
 
 ### The screens
 
-**Replay** shows the services and how they call each other, at any moment you choose. Press Play or drag the slider: services turn red while failing and orange while affected by something they depend on. The banner names the alert and its most likely cause. [More on Replay](docs/guide/use/replay.md).
+**Replay** opens on the timeline of the latest alert. Every minute is labelled with its time and how long before or after the alert it was, such as T−4m. The changes sit on the left, labelled when they were made outside CI, when nobody can tell who made them, or when they arrived late. Each service that went unhealthy gets a column on the right that says what happened in words, such as "Port 5432 closed", and what it depends on. Click a change or a stretch of health to see it in full, and **Copy as Markdown** to paste the whole story into a postmortem. [More on Replay](docs/guide/use/replay.md).
+
+**Map** beside it shows the services that went wrong and their neighbours, and how they call each other, at any moment you choose. Press Play or drag the slider: services turn red while failing and orange while affected by something they depend on.
+
+![Replay's map: the services near the trouble, the likely cause tagged, and a row of changes and alerts on a time slider below](docs/assets/screens/replay-map.png)
 
 **Alerts** lists recent alerts. Pick one to see its most likely cause and score, how the failure spread from service to service, and a place to record what actually caused it, so the next person starts from that. [More on Alerts](docs/guide/use/alerts.md) and [how causes are ranked](docs/guide/use/causes.md).
 
 ![Alerts: an alert with its most likely cause, its score and how it spread](docs/assets/screens/alerts.png)
 
-**Changes** lists every change, newest first, across clusters and sources, with who made it and what changed. It warns when an agent was offline, since changes from then may be missing or late. **Replay from here** opens Replay at that change. [More on Changes](docs/guide/use/changes.md).
+**Changes** lists every change, newest first, across clusters and sources, with who made it and what changed, labelled when it was made outside CI, when nobody can tell who made it, or when it arrived late. It warns when an agent was offline, since changes from then may be missing or late. **Replay from here** opens Replay at that change. [More on Changes](docs/guide/use/changes.md).
 
 ![Changes: changes from AWS, Helm, Kubernetes, Terraform and GitLab, with one opened](docs/assets/screens/changes.png)
 
