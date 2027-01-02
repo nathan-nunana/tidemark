@@ -439,6 +439,46 @@ describe('Replay screen', () => {
     expect(window.location.search).not.toContain('view=timeline');
   });
 
+  it('shows what is picked on the timeline, from the rail or the log', async () => {
+    stubReplay(Response.json(testReplay));
+    window.history.replaceState(null, '', '/?view=timeline&screen=replay');
+    render(<App />);
+    const rail = await screen.findByRole('region', { name: 'What we changed, what it did' });
+    // The test alert has no causes, so nothing is picked to start with.
+    expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
+
+    const row = within(rail).getByRole('button', {
+      name: /RevokeSecurityGroupIngress on orders-db-sg/,
+    });
+    fireEvent.click(row);
+    expect(row).toHaveAttribute('aria-pressed', 'true');
+    let picked = screen.getByRole('region', { name: 'Picked' });
+    expect(picked).toHaveTextContent('Change');
+    expect(picked).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');
+
+    // A stretch of health says what happened and which changes came just before.
+    fireEvent.click(
+      within(rail).getByRole('button', { name: /^orders-db-sg failing from .*Port 5432 closed/ }),
+    );
+    picked = screen.getByRole('region', { name: 'Picked' });
+    expect(picked).toHaveTextContent('Failing');
+    expect(picked).toHaveTextContent('Changes in the 10 minutes before:');
+    expect(row).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(
+      within(picked).getByRole('button', { name: /RevokeSecurityGroupIngress on orders-db-sg/ }),
+    );
+    expect(row).toHaveAttribute('aria-pressed', 'true');
+
+    // The log marks the same change, and picking it again lets it go.
+    const log = screen.getByRole('region', { name: 'Event log' });
+    const line = within(log).getByRole('button', {
+      name: /RevokeSecurityGroupIngress on orders-db-sg/,
+    });
+    expect(line).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(line);
+    expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
+  });
+
   it('draws a box per app that says in words when something in it fails', async () => {
     stubReplay(
       Response.json({

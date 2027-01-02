@@ -194,6 +194,16 @@ export function gapsIn(
     .filter((g) => g.to > g.from);
 }
 
+/** What the timeline has picked: a change set, or one stretch of a service's health. */
+export type Pick =
+  { kind: 'change'; id: string } | { kind: 'health'; service: string; from: number };
+
+export function samePick(a: Pick | undefined, b: Pick | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  if (a.kind === 'change') return b.kind === 'change' && a.id === b.id;
+  return b.kind === 'health' && a.service === b.service && a.from === b.from;
+}
+
 export type LogKind =
   'change' | 'failing' | 'affected' | 'recovered' | 'alert' | 'resolved' | 'agent';
 
@@ -206,6 +216,8 @@ export interface LogLine {
   text: string;
   /** Who made it, for a change. */
   actor?: string;
+  /** What picking the line shows: its change set, or the health stretch it starts. */
+  pick?: Pick;
 }
 
 /** Every event inside the span, oldest first, as the event log lists them. */
@@ -229,6 +241,7 @@ export function logOf(
       object: object === '' ? c.kind : object,
       text: c.summary,
       actor: c.actor,
+      pick: { kind: 'change', id: c.change_set_id },
     });
   }
   for (const h of replay.health) {
@@ -242,6 +255,7 @@ export function logOf(
         source: 'Health',
         object: name(h.service),
         text: `${h.status}: ${h.text}`,
+        pick: { kind: 'health', service: h.service, from },
       });
     }
     if (inside(to) && to < ms(replay.end) && !continues) {
@@ -251,6 +265,7 @@ export function logOf(
         source: 'Health',
         object: name(h.service),
         text: 'healthy again',
+        pick: { kind: 'health', service: h.service, from: to },
       });
     }
   }
@@ -290,11 +305,11 @@ export function logOf(
 }
 
 /**
- * How long after a cause its service first went unhealthy, in the span, or
- * undefined when it didn't. Says whether the cause and the trouble line up.
+ * How long after a change set its service first went unhealthy, or undefined
+ * when it didn't. Says whether the change and the trouble line up.
  */
-export function troubleAfter(cause: Cause, replay: Replay): number | undefined {
-  const head = headline(cause.changes);
+export function troubleAfter(events: readonly Change[], replay: Replay): number | undefined {
+  const head = headline(events);
   if (head?.service === undefined) return undefined;
   const at = ms(head.occurred_at);
   const next = replay.health

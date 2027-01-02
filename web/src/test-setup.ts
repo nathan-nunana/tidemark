@@ -13,4 +13,6 @@ afterEach(() => {
 });
 
 // jsdom lays nothing out, so it has no scrolling; the map scrolls to the app chosen.
+// The timeline scrolls what's picked into view.
 Element.prototype.scrollTo = () => undefined;
+Element.prototype.scrollIntoView = () => undefined;

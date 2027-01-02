@@ -1,5 +1,5 @@
-import { type ReactNode, useState } from 'react';
-import { type Change, type Gap, headline, sourceLabels } from './changes.ts';
+import { type ReactNode, type Ref, useRef, useState } from 'react';
+import { type Change, type Gap, groupChangeSets, headline, sourceLabels } from './changes.ts';
 import { PageTools, Variable } from './page-tools.tsx';
 import { Panel, WarningIcon } from './Panel.tsx';
 import {
@@ -13,7 +13,9 @@ import {
 } from './replay.ts';
 import type { ReplayStart } from './ReplayScreen.tsx';
 import {
+  type Column,
   type LogKind,
+  type Pick,
   type Segment,
   type Span,
   MAX_COLUMNS,
@@ -24,6 +26,7 @@ import {
   logOf,
   offset,
   rowsOf,
+  samePick,
   stack,
   timelineSpan,
   troubleAfter,
@@ -49,6 +52,12 @@ const seconds = new Intl.DateTimeFormat(undefined, {
 });
 
 const keyOf = (a: Alert) => `${a.service}@${a.fired_at}`;
+
+/** How far before a health change the detail looks for changes. */
+const BEFORE_MS = 10 * 60 * 1000;
+
+/** How long from one time to a later one: 4m, 13m20s. */
+const lasted = (from: number, to: number) => offset(to, from).replace('T+', '');
 
 /**
  * The Timeline screen: one alert's minutes down a rail, with the changes
@@ -126,8 +135,6 @@ function Loaded({
     return opening ? keyOf(opening) : alerts[0] ? keyOf(alerts[0]) : '';
   });
   const alert = alerts.find((a) => keyOf(a) === picked) ?? alerts[0];
-  const causesState = useCauses(alert?.id);
-  const causes = causesState.state === 'loaded' ? causesState.causes : [];
 
   if (alert === undefined) {
     return (
@@ -157,22 +164,116 @@ function Loaded({
           ))}
         </Variable>
       </PageTools>
-      <Strip alert={alert} causes={causes} />
-      {causes[0] && <LookHere cause={causes[0]} next={causes[1]?.score} replay={replay} />}
+      <Story key={keyOf(alert)} replay={replay} changes={changes} gaps={gaps} alert={alert} />
+    </div>
+  );
+}
+
+/**
+ * One alert's story. What's picked, on the rail, in the strip or in the log,
+ * shows in the card under the strip; until something is, the top cause does.
+ */
+function Story({
+  replay,
+  changes,
+  gaps,
+  alert,
+}: {
+  replay: Replay;
+  changes: Change[];
+  gaps: Gap[];
+  alert: Alert;
+}) {
+  const causesState = useCauses(alert.id);
+  const causes = causesState.state === 'loaded' ? causesState.causes : [];
+  const [chosen, setChosen] = useState<Pick | undefined>();
+  const [unfolded, setUnfolded] = useState(false);
+  const card = useRef<HTMLElement>(null);
+
+  const top = causes[0];
+  const first: Pick | undefined =
+    top === undefined ? undefined : { kind: 'change', id: top.change_set_id };
+  const pick = chosen ?? first;
+  const choose = (next: Pick, reveal = false) => {
+    // Picking what's already shown goes back to the top cause.
+    setChosen(samePick(next, chosen) ? undefined : next);
+    if (reveal) {
+      requestAnimationFrame(() => {
+        card.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      });
+    }
+  };
+
+  const t0 = ms(alert.fired_at);
+  const tight = timelineSpan(replay, alert, causes);
+  const span: Span = unfolded ? { ...tight, from: ms(replay.start) } : tight;
+  const columns = columnsOf(replay, span);
+
+  return (
+    <>
+      <Strip alert={alert} causes={causes} pick={pick} onPick={choose} />
+      {pick !== undefined && (
+        <Detail
+          ref={card}
+          pick={pick}
+          picked={chosen !== undefined && !samePick(chosen, first)}
+          causes={causes}
+          changes={changes}
+          columns={columns}
+          replay={replay}
+          t0={t0}
+          onPick={choose}
+          onReset={
+            top === undefined
+              ? undefined
+              : () => {
+                  setChosen(undefined);
+                }
+          }
+        />
+      )}
       <Rail
-        key={keyOf(alert)}
         replay={replay}
         changes={changes}
         gaps={gaps}
         alert={alert}
         causes={causes}
+        span={span}
+        columns={columns}
+        unfolded={unfolded}
+        onFold={() => {
+          setUnfolded(!unfolded);
+        }}
+        pick={pick}
+        onPick={choose}
       />
-    </div>
+      <Log
+        replay={replay}
+        changes={changes}
+        gaps={gaps}
+        span={span}
+        t0={t0}
+        pick={pick}
+        onPick={(p) => {
+          choose(p, true);
+        }}
+      />
+    </>
   );
 }
 
 /** The alert, how long it has fired or when it resolved, and its top 3 causes. */
-function Strip({ alert, causes }: { alert: Alert; causes: readonly Cause[] }) {
+function Strip({
+  alert,
+  causes,
+  pick,
+  onPick,
+}: {
+  alert: Alert;
+  causes: readonly Cause[];
+  pick: Pick | undefined;
+  onPick: (pick: Pick) => void;
+}) {
   const firing = alert.resolved_at === undefined;
   return (
     <section
@@ -192,18 +293,27 @@ function Strip({ alert, causes }: { alert: Alert; causes: readonly Cause[] }) {
           ` · resolved ${offset(ms(alert.resolved_at), ms(alert.fired_at))}`}
       </span>
       <ol aria-label="Likely causes" className="m-0 ml-auto flex list-none flex-wrap gap-1.5 p-0">
-        {causes.slice(0, 3).map((c, i) => (
-          <li
-            key={c.change_set_id}
-            className="border-card-line rounded-sm border px-2 font-mono text-[12px] tabular-nums"
-          >
-            <span className="text-accent">#{i + 1}</span>{' '}
-            <span className="inline-block max-w-56 truncate align-bottom">
-              {headline(c.changes)?.summary}
-            </span>{' '}
-            · <span aria-label={`${String(c.score)} points`}>{c.score}</span>
-          </li>
-        ))}
+        {causes.slice(0, 3).map((c, i) => {
+          const mine: Pick = { kind: 'change', id: c.change_set_id };
+          return (
+            <li key={c.change_set_id}>
+              <button
+                type="button"
+                aria-pressed={samePick(mine, pick)}
+                onClick={() => {
+                  onPick(mine);
+                }}
+                className="border-card-line hover:bg-hover aria-pressed:border-accent aria-pressed:bg-tint rounded-sm border px-2 font-mono text-[12px] tabular-nums"
+              >
+                <span className="text-accent">#{i + 1}</span>{' '}
+                <span className="inline-block max-w-56 truncate align-bottom">
+                  {headline(c.changes)?.summary}
+                </span>{' '}
+                · <span aria-label={`${String(c.score)} points`}>{c.score}</span>
+              </button>
+            </li>
+          );
+        })}
       </ol>
     </section>
   );
@@ -215,24 +325,47 @@ const SEGMENT: Record<Segment['status'], string> = {
   failing: 'bg-failing-bg border-lane-failing text-failing',
 };
 
+const STATUS_WORD: Record<Segment['status'], string> = {
+  healthy: 'Healthy',
+  affected: 'Affected',
+  failing: 'Failing',
+};
+
+const STATUS_BADGE: Record<Segment['status'], string> = {
+  healthy: 'bg-healthy-bg text-healthy',
+  affected: 'bg-affected-bg text-affected',
+  failing: 'bg-failing-bg text-failing',
+};
+
 function Rail({
   replay,
   changes,
   gaps,
   alert,
   causes,
+  span,
+  columns: allColumns,
+  unfolded,
+  onFold,
+  pick,
+  onPick,
 }: {
   replay: Replay;
   changes: Change[];
   gaps: Gap[];
   alert: Alert;
   causes: readonly Cause[];
+  span: Span;
+  columns: Column[];
+  unfolded: boolean;
+  onFold: () => void;
+  pick: Pick | undefined;
+  onPick: (pick: Pick) => void;
 }) {
-  const [unfolded, setUnfolded] = useState(false);
   const [now] = useState(() => Date.now());
+  const [hovered, setHovered] = useState<string | undefined>();
+  const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const t0 = ms(alert.fired_at);
-  const tight = timelineSpan(replay, alert, causes);
-  const span: Span = unfolded ? { ...tight, from: ms(replay.start) } : tight;
   const folded = unfolded ? 0 : foldedCount(changes, span);
   const y = (t: number) => PAD + ((t - span.from) / 60_000) * PX;
   const height = y(span.to) + PAD;
@@ -242,7 +375,6 @@ function Rail({
     rows.map((r) => y(r.at) - ROW / 2),
     ROW,
   );
-  const allColumns = columnsOf(replay, span);
   const columns = allColumns.slice(0, MAX_COLUMNS);
   const lines = alertLines(replay, alert, span);
   const offline = gapsIn(gaps, span, now);
@@ -251,238 +383,366 @@ function Rail({
   for (let k = Math.ceil((span.from - t0) / 60_000); t0 + k * 60_000 <= span.to; k++) {
     minutes.push(t0 + k * 60_000);
   }
+  const isPicked = (id: string) => pick?.kind === 'change' && pick.id === id;
+  // Arrow keys walk the changes, picking each as they go.
+  const step = (from: number, by: number) => {
+    const next = rows[from + by];
+    if (next === undefined) return;
+    buttons.current[from + by]?.focus();
+    onPick({ kind: 'change', id: next.id });
+  };
 
   return (
-    <>
-      <Panel
-        title="What we changed, what it did"
-        label="What we changed, what it did"
-        info="Time runs down. Changes on the left, each service's health on the right."
-        body="min-w-0 pb-3"
-      >
-        {(folded > 0 || unfolded) && (
-          <button
-            type="button"
-            onClick={() => {
-              setUnfolded(!unfolded);
-            }}
-            className="bg-well border-card-line text-t2 hover:bg-hover flex w-full items-baseline gap-3 border-y border-dashed px-3 py-2 text-left"
-          >
-            <span>
-              {unfolded
-                ? 'Showing the whole window.'
-                : `${String(folded)} earlier change${folded === 1 ? '' : 's'} before ${clock.format(span.from)} folded away.`}
-            </span>
-            <span className="text-accent ml-auto">{unfolded ? 'Fold' : 'Unfold'}</span>
-          </button>
-        )}
-        <div className="overflow-x-auto">
+    <Panel
+      title="What we changed, what it did"
+      label="What we changed, what it did"
+      info="Time runs down. Pick a change or a stretch of health to see it above."
+      body="min-w-0 pb-3"
+    >
+      {(folded > 0 || unfolded) && (
+        <button
+          type="button"
+          onClick={onFold}
+          className="bg-well border-card-line text-t2 hover:bg-hover flex w-full items-baseline gap-3 border-y border-dashed px-3 py-2 text-left"
+        >
+          <span>
+            {unfolded
+              ? 'Showing the whole window.'
+              : `${String(folded)} earlier change${folded === 1 ? '' : 's'} before ${clock.format(span.from)} folded away.`}
+          </span>
+          <span className="text-accent ml-auto">{unfolded ? 'Fold' : 'Unfold'}</span>
+        </button>
+      )}
+      <div className="overflow-x-auto">
+        <div
+          className="relative grid min-w-[640px] px-3"
+          style={{
+            // Services share what the changes leave, between 80 and 112 px each.
+            gridTemplateColumns: `minmax(220px,1fr) 96px minmax(${String(Math.max(1, columns.length) * 80)}px,${String(Math.max(1, columns.length) * 112)}px)`,
+          }}
+        >
+          <div className="text-t3 flex h-9 items-center justify-end text-right font-mono text-[12px]">
+            changes
+          </div>
+          <div className="text-t3 flex h-9 items-center justify-center text-center font-mono text-[12px]">
+            time · T
+          </div>
           <div
-            className="relative grid min-w-[640px] px-3"
+            className="text-t3 grid h-9 items-center gap-1.5 pl-2 font-mono text-[12px]"
             style={{
-              // Services share what the changes leave, between 80 and 112 px each.
-              gridTemplateColumns: `minmax(220px,1fr) 96px minmax(${String(Math.max(1, columns.length) * 80)}px,${String(Math.max(1, columns.length) * 112)}px)`,
+              gridTemplateColumns: `repeat(${String(Math.max(1, columns.length))}, minmax(0,1fr))`,
             }}
           >
-            <div className="text-t3 flex h-9 items-center justify-end text-right font-mono text-[12px]">
-              changes
-            </div>
-            <div className="text-t3 flex h-9 items-center justify-center text-center font-mono text-[12px]">
-              time · T
-            </div>
+            {columns.map((c) => (
+              <span key={c.id} title={c.name} className="truncate">
+                {c.name}
+              </span>
+            ))}
+          </div>
+
+          <div className="relative" style={{ height }}>
+            {rows.map((r, i) => (
+              <button
+                key={r.id}
+                ref={(el) => {
+                  buttons.current[i] = el;
+                }}
+                type="button"
+                aria-pressed={isPicked(r.id)}
+                onClick={() => {
+                  onPick({ kind: 'change', id: r.id });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    step(i, e.key === 'ArrowDown' ? 1 : -1);
+                  }
+                }}
+                onMouseEnter={() => {
+                  setHovered(r.id);
+                }}
+                onMouseLeave={() => {
+                  setHovered(undefined);
+                }}
+                className="hover:bg-hover aria-pressed:bg-tint absolute right-0 left-0 flex items-center justify-end gap-2 rounded-sm pl-1.5 text-left whitespace-nowrap"
+                style={{ top: tops[i], height: ROW }}
+              >
+                <span className="min-w-0 truncate" title={`${r.title} · ${r.actor}`}>
+                  {r.title} <span className="text-t3 font-mono text-[12px]">{r.actor}</span>
+                </span>
+                <span
+                  title={r.sources}
+                  className="border-card-line text-t2 max-w-[40%] shrink-0 truncate rounded-sm border px-1.5 font-mono text-[11px]"
+                >
+                  {r.sources}
+                </span>
+                <span className="text-accent w-6 text-right font-mono text-[12px]">
+                  {r.rank === undefined ? '' : `#${String(r.rank)}`}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`bg-accent mr-2.5 h-0.5 ${isPicked(r.id) ? 'w-5' : 'w-3.5'}`}
+                />
+              </button>
+            ))}
+            {offline.map((g) => (
+              <div
+                key={`${g.cluster}${String(g.from)}`}
+                className="bg-affected-bg text-affected absolute left-0 max-w-80 rounded-sm px-2.5 py-1 text-[12px]"
+                style={{ top: y(g.from) + 4 }}
+              >
+                {g.cluster} agent offline {clock.format(g.from)}–{clock.format(g.to)}. Changes from
+                then may have arrived late.
+              </div>
+            ))}
+          </div>
+
+          <div className="border-card-line relative border-x" style={{ height }}>
+            {offline.map((g) => (
+              <div
+                key={`${g.cluster}${String(g.from)}`}
+                aria-hidden="true"
+                className="absolute inset-x-0 bg-[repeating-linear-gradient(135deg,var(--color-edge)_0_1px,transparent_1px_7px)] opacity-60"
+                style={{ top: y(g.from), height: y(g.to) - y(g.from) }}
+              />
+            ))}
+            {minutes.map((t) => (
+              <div
+                key={t}
+                className="absolute inset-x-0 z-[3] text-center font-mono text-[11px] leading-[14px] tabular-nums"
+                style={{ top: y(t) - 7 }}
+              >
+                <span
+                  className={`bg-panel px-1 ${t === t0 ? 'text-failing font-semibold' : 'text-t3'}`}
+                >
+                  {clock.format(t)} {offset(t, t0)}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="relative pl-2" style={{ height }}>
+            {rows.map((r) => {
+              const lit = isPicked(r.id) || hovered === r.id;
+              return (
+                <div
+                  key={r.id}
+                  aria-hidden="true"
+                  className={`absolute right-0 left-2 z-[2] ${lit ? 'border-accent border-t-2' : `border-t border-dashed ${r.rank === undefined ? 'border-accent/30' : 'border-accent/70'}`}`}
+                  style={{ top: y(r.at) }}
+                />
+              );
+            })}
             <div
-              className="text-t3 grid h-9 items-center gap-1.5 pl-2 font-mono text-[12px]"
+              className="absolute inset-y-0 right-0 left-2 z-[1] grid gap-1.5"
               style={{
                 gridTemplateColumns: `repeat(${String(Math.max(1, columns.length))}, minmax(0,1fr))`,
               }}
             >
               {columns.map((c) => (
-                <span key={c.id} title={c.name} className="truncate">
-                  {c.name}
-                </span>
-              ))}
-            </div>
-
-            <div className="relative" style={{ height }}>
-              {rows.map((r, i) => (
-                <div
-                  key={r.id}
-                  className="absolute right-2.5 left-0 flex items-center justify-end gap-2 whitespace-nowrap"
-                  style={{ top: tops[i], height: ROW }}
-                >
-                  <span className="min-w-0 truncate" title={`${r.title} · ${r.actor}`}>
-                    {r.title} <span className="text-t3 font-mono text-[12px]">{r.actor}</span>
-                  </span>
-                  <span
-                    title={r.sources}
-                    className="border-card-line text-t2 max-w-[40%] shrink-0 truncate rounded-sm border px-1.5 font-mono text-[11px]"
-                  >
-                    {r.sources}
-                  </span>
-                  <span className="text-accent w-6 text-right font-mono text-[12px]">
-                    {r.rank === undefined ? '' : `#${String(r.rank)}`}
-                  </span>
-                  <span aria-hidden="true" className="bg-accent h-0.5 w-3.5" />
-                </div>
-              ))}
-              {offline.map((g) => (
-                <div
-                  key={`${g.cluster}${String(g.from)}`}
-                  className="bg-affected-bg text-affected absolute left-0 max-w-80 rounded-sm px-2.5 py-1 text-[12px]"
-                  style={{ top: y(g.from) + 4 }}
-                >
-                  {g.cluster} agent offline {clock.format(g.from)}–{clock.format(g.to)}. Changes
-                  from then may have arrived late.
-                </div>
-              ))}
-            </div>
-
-            <div className="border-card-line relative border-x" style={{ height }}>
-              {offline.map((g) => (
-                <div
-                  key={`${g.cluster}${String(g.from)}`}
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bg-[repeating-linear-gradient(135deg,var(--color-edge)_0_1px,transparent_1px_7px)] opacity-60"
-                  style={{ top: y(g.from), height: y(g.to) - y(g.from) }}
-                />
-              ))}
-              {minutes.map((t) => (
-                <div
-                  key={t}
-                  className="absolute inset-x-0 z-[3] text-center font-mono text-[11px] leading-[14px] tabular-nums"
-                  style={{ top: y(t) - 7 }}
-                >
-                  <span
-                    className={`bg-panel px-1 ${t === t0 ? 'text-failing font-semibold' : 'text-t3'}`}
-                  >
-                    {clock.format(t)} {offset(t, t0)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="relative pl-2" style={{ height }}>
-              {rows.map((r) => (
-                <div
-                  key={r.id}
-                  aria-hidden="true"
-                  className={`absolute right-0 left-2 border-t border-dashed ${r.rank === undefined ? 'border-accent/30' : 'border-accent/70'}`}
-                  style={{ top: y(r.at) }}
-                />
-              ))}
-              <div
-                className="absolute inset-y-0 right-0 left-2 z-[1] grid gap-1.5"
-                style={{
-                  gridTemplateColumns: `repeat(${String(Math.max(1, columns.length))}, minmax(0,1fr))`,
-                }}
-              >
-                {columns.map((c) => (
-                  <div key={c.id} className="relative" aria-label={`${c.name} health`} role="list">
-                    {c.segments.map((s) => {
-                      const h = y(s.to) - y(s.from);
-                      return (
-                        <div
-                          key={s.from}
-                          role="listitem"
-                          className={`absolute inset-x-0 overflow-hidden rounded-sm border-l-[3px] px-1.5 py-1 text-[11px] leading-tight ${SEGMENT[s.status]}`}
-                          style={{ top: y(s.from), height: h }}
+                <div key={c.id} className="relative" aria-label={`${c.name} health`} role="list">
+                  {c.segments.map((s) => {
+                    const h = y(s.to) - y(s.from);
+                    const mine: Pick = { kind: 'health', service: c.id, from: s.from };
+                    return (
+                      <div
+                        key={s.from}
+                        role="listitem"
+                        className="absolute inset-x-0"
+                        style={{ top: y(s.from), height: h }}
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={samePick(mine, pick)}
+                          aria-label={`${c.name} ${STATUS_WORD[s.status].toLowerCase()} from ${clock.format(s.from)}: ${s.text}`}
+                          onClick={() => {
+                            onPick(mine);
+                          }}
+                          className={`aria-pressed:ring-accent flex size-full flex-col justify-start overflow-hidden rounded-sm border-l-[3px] px-1.5 py-1 text-left text-[11px] leading-tight hover:brightness-110 aria-pressed:ring-2 aria-pressed:ring-inset ${SEGMENT[s.status]}`}
                           title={`${s.text}, from ${clock.format(s.from)}`}
                         >
                           {h > 18 && (
-                            <>
+                            <span aria-hidden="true">
                               {s.status === 'healthy' ? 'healthy' : s.text}
                               {h > 40 && (
                                 <span className="block font-mono opacity-85">
                                   {clock.format(s.from)}
                                 </span>
                               )}
-                            </>
+                            </span>
                           )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="pointer-events-none absolute inset-x-3 z-[2]" style={{ top: 36 }}>
-              {lines.map((l) => (
-                <div
-                  key={`${l.label}${String(l.at)}`}
-                  className="absolute inset-x-0"
-                  style={{ top: y(l.at) }}
-                >
-                  <div
-                    className={`border-lane-failing border-t ${l.current ? 'border-t-2' : 'border-dashed'}`}
-                  />
-                  <span className="text-failing bg-panel absolute left-0 max-w-full truncate rounded-sm pr-1.5 text-[12px] font-semibold">
-                    {l.current ? `T0 ${l.label}` : l.label}
-                  </span>
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               ))}
             </div>
           </div>
+
+          <div className="pointer-events-none absolute inset-x-3 z-[3]" style={{ top: 36 }}>
+            {lines.map((l) => (
+              <div
+                key={`${l.label}${String(l.at)}`}
+                className="absolute inset-x-0"
+                style={{ top: y(l.at) }}
+              >
+                <div
+                  className={`border-lane-failing border-t ${l.current ? 'border-t-2' : 'border-dashed'}`}
+                />
+                <span className="text-failing bg-panel absolute left-0 max-w-full truncate rounded-sm pr-1.5 text-[12px] font-semibold">
+                  {l.current ? `T0 ${l.label}` : l.label}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
-        {allColumns.length > MAX_COLUMNS && (
-          <p className="text-t3 m-0 px-3 pt-2 text-[12px]">
-            Also unhealthy:{' '}
-            {allColumns
-              .slice(MAX_COLUMNS)
-              .map((c) => c.name)
-              .join(', ')}
-            .
-          </p>
-        )}
-        {columns.length === 0 && (
-          <p className="text-t3 m-0 px-3 pt-2 text-[12px]">
-            No agent reported a service unhealthy in this stretch.
-          </p>
-        )}
-      </Panel>
-      <Log replay={replay} changes={changes} gaps={gaps} span={span} t0={t0} />
-    </>
+      </div>
+      {allColumns.length > MAX_COLUMNS && (
+        <p className="text-t3 m-0 px-3 pt-2 text-[12px]">
+          Also unhealthy:{' '}
+          {allColumns
+            .slice(MAX_COLUMNS)
+            .map((c) => c.name)
+            .join(', ')}
+          .
+        </p>
+      )}
+      {columns.length === 0 && (
+        <p className="text-t3 m-0 px-3 pt-2 text-[12px]">
+          No agent reported a service unhealthy in this stretch.
+        </p>
+      )}
+    </Panel>
   );
 }
 
-/** The top cause's evidence: what it changed, when, by whom, its points, and its diff. */
-function LookHere({
-  cause,
-  next,
+/** What's picked, in full: a change set's evidence, or a stretch of a service's health. */
+function Detail({
+  ref,
+  pick,
+  picked,
+  causes,
+  changes,
+  columns,
   replay,
+  t0,
+  onPick,
+  onReset,
 }: {
-  cause: Cause;
-  next: number | undefined;
+  ref: Ref<HTMLElement>;
+  pick: Pick;
+  /** Someone picked it, rather than it being the top cause by default. */
+  picked: boolean;
+  causes: readonly Cause[];
+  changes: Change[];
+  columns: Column[];
   replay: Replay;
+  t0: number;
+  onPick: (pick: Pick) => void;
+  onReset: (() => void) | undefined;
 }) {
-  const head = headline(cause.changes);
-  if (head === undefined) return null;
-  const after = troubleAfter(cause, replay);
-  const diff = diffLines(head.diff);
+  const back = picked && onReset !== undefined && (
+    <button type="button" onClick={onReset} className="text-accent text-[12px] hover:underline">
+      Back to #1
+    </button>
+  );
   return (
     <section
-      aria-label="Look here first"
-      className="bg-surface border-card-line rounded-md border px-3 py-2.5"
+      ref={ref}
+      aria-label="Picked"
+      aria-live="polite"
+      className="bg-surface border-card-line scroll-mt-3 rounded-md border px-3 py-2.5"
     >
+      {pick.kind === 'change' ? (
+        <ChangeDetail
+          id={pick.id}
+          causes={causes}
+          changes={changes}
+          replay={replay}
+          t0={t0}
+          back={back}
+        />
+      ) : (
+        <HealthDetail
+          pick={pick}
+          columns={columns}
+          causes={causes}
+          changes={changes}
+          t0={t0}
+          onPick={onPick}
+          back={back}
+        />
+      )}
+    </section>
+  );
+}
+
+function ChangeDetail({
+  id,
+  causes,
+  changes,
+  replay,
+  t0,
+  back,
+}: {
+  id: string;
+  causes: readonly Cause[];
+  changes: Change[];
+  replay: Replay;
+  t0: number;
+  back: ReactNode;
+}) {
+  const rank = causes.findIndex((c) => c.change_set_id === id);
+  const cause = causes[rank];
+  const events = groupChangeSets(changes).find((s) => s.id === id)?.events ?? cause?.changes ?? [];
+  const head = headline(events);
+  if (head === undefined) return null;
+  const at = ms(head.occurred_at);
+  const after = troubleAfter(events, replay);
+  const diff = diffLines(head.diff);
+  const next = rank === 0 ? causes[1]?.score : undefined;
+  // Like the strip and the rail, only the top 3 are called likely.
+  const likely = rank >= 0 && rank < 3;
+  return (
+    <>
       <div className="flex items-baseline gap-2">
-        <span className="text-accent font-mono">#1</span>
-        <strong className="font-semibold">Look here first</strong>
+        {likely && <span className="text-accent font-mono">#{rank + 1}</span>}
+        <strong className="font-semibold">
+          {rank === 0 ? 'Look here first' : likely ? 'Likely cause' : 'Change'}
+        </strong>
+        {back}
         <span className="text-t3 ml-auto font-mono text-[12px]">
-          {cause.score} pts{next === undefined ? '' : ` · next ${String(next)}`}
+          {cause !== undefined
+            ? `${likely ? '' : `ranked #${String(rank + 1)} · `}${String(cause.score)} pts${next === undefined ? '' : ` · next ${String(next)}`}`
+            : causes.length > 0
+              ? 'Not among the likely causes'
+              : ''}
         </span>
       </div>
       <p className="m-0 mt-1">{head.summary}</p>
       <p className="text-t3 m-0 text-[12px]">
-        {sourceLabels[head.source]} · {clock.format(ms(head.occurred_at))} · {head.actor}
+        {sourceLabels[head.source]} · {clock.format(at)} ({offset(at, t0)}) · {head.actor}
         {after !== undefined &&
-          ` · ${head.service ?? 'its service'} unhealthy ${offset(ms(head.occurred_at) + after, ms(head.occurred_at)).replace('T+', '')} later`}
+          ` · ${head.service ?? 'its service'} unhealthy ${lasted(at, at + after)} later`}
       </p>
-      {cause.reasons.length > 0 && (
+      {cause !== undefined && cause.reasons.length > 0 && (
         <p className="text-t2 m-0 mt-1 font-mono text-[12px]">
           {cause.reasons
             .map((r) => `${r.points > 0 ? '+' : ''}${String(r.points)} ${r.text}`)
             .join('  ·  ')}
         </p>
+      )}
+      {events.length > 1 && (
+        <ol className="text-t2 m-0 mt-1.5 list-none p-0 font-mono text-[12px] leading-5 tabular-nums">
+          {events.map((e) => (
+            <li key={e.id} className="flex gap-3">
+              <span className="text-t3">{seconds.format(ms(e.occurred_at))}</span>
+              <span className="text-t3 w-20 shrink-0">{sourceLabels[e.source]}</span>
+              <span className="truncate">{e.summary}</span>
+            </li>
+          ))}
+        </ol>
       )}
       {diff.length > 0 && (
         <pre className="bg-well m-0 mt-2 overflow-x-auto rounded-sm px-2.5 py-1.5 font-mono text-[12px] leading-relaxed">
@@ -493,7 +753,80 @@ function LookHere({
           ))}
         </pre>
       )}
-    </section>
+    </>
+  );
+}
+
+function HealthDetail({
+  pick,
+  columns,
+  causes,
+  changes,
+  t0,
+  onPick,
+  back,
+}: {
+  pick: Pick & { kind: 'health' };
+  columns: Column[];
+  causes: readonly Cause[];
+  changes: Change[];
+  t0: number;
+  onPick: (pick: Pick) => void;
+  back: ReactNode;
+}) {
+  const column = columns.find((c) => c.id === pick.service);
+  const segment = column?.segments.find((s) => s.from === pick.from);
+  if (column === undefined || segment === undefined) return null;
+  const before = rowsOf(changes, causes, { from: segment.from - BEFORE_MS, to: segment.from });
+  return (
+    <>
+      <div className="flex items-baseline gap-2">
+        <strong className="font-semibold">{column.name}</strong>
+        <span
+          className={`rounded-sm px-2 text-[12px] font-semibold ${STATUS_BADGE[segment.status]}`}
+        >
+          {STATUS_WORD[segment.status]}
+        </span>
+        {back}
+        <span className="text-t3 ml-auto font-mono text-[12px] tabular-nums">
+          {clock.format(segment.from)}–{clock.format(segment.to)} ·{' '}
+          {lasted(segment.from, segment.to)}
+        </span>
+      </div>
+      <p className="m-0 mt-1">{segment.text}</p>
+      <p className="text-t3 m-0 text-[12px]">
+        From {offset(segment.from, t0)} to {offset(segment.to, t0)}.
+      </p>
+      <p className="text-t2 m-0 mt-2 text-[12px]">
+        {before.length === 0
+          ? `No changes in the ${String(BEFORE_MS / 60_000)} minutes before.`
+          : `Changes in the ${String(BEFORE_MS / 60_000)} minutes before:`}
+      </p>
+      {before.length > 0 && (
+        <ol className="m-0 mt-1 list-none p-0 text-[13px]">
+          {before.map((r) => (
+            <li key={r.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  onPick({ kind: 'change', id: r.id });
+                }}
+                className="hover:bg-hover flex w-full items-baseline gap-3 rounded-sm px-1 text-left"
+              >
+                <span className="text-t3 font-mono text-[12px] tabular-nums">
+                  {lasted(r.at, segment.from)} before
+                </span>
+                <span className="min-w-0 truncate">{r.title}</span>
+                <span className="text-t3 font-mono text-[12px]">{r.sources}</span>
+                {r.rank !== undefined && (
+                  <span className="text-accent ml-auto font-mono text-[12px]">#{r.rank}</span>
+                )}
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+    </>
   );
 }
 
@@ -516,6 +849,9 @@ const FILTERS = {
 
 type Filter = keyof typeof FILTERS;
 
+const LOG_ROW =
+  'grid w-full grid-cols-[76px_80px_96px_220px_1fr] gap-3 px-1 text-left whitespace-nowrap';
+
 /** Every event in the stretch, oldest first, as log lines. */
 function Log({
   replay,
@@ -523,12 +859,16 @@ function Log({
   gaps,
   span,
   t0,
+  pick,
+  onPick,
 }: {
   replay: Replay;
   changes: Change[];
   gaps: Gap[];
   span: Span;
   t0: number;
+  pick: Pick | undefined;
+  onPick: (pick: Pick) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
   const lines = logOf(replay, changes, gaps, span).filter((l) => FILTERS[filter](l.kind));
@@ -536,7 +876,7 @@ function Log({
     <Panel
       title="Event log"
       label="Event log"
-      info="Oldest first, newest last."
+      info="Oldest first. Pick a change or health line to see it above."
       actions={
         <div role="group" aria-label="Show" className="flex gap-1">
           {(Object.keys(FILTERS) as Filter[]).map((f) => (
@@ -554,24 +894,42 @@ function Log({
           ))}
         </div>
       }
-      body="overflow-x-auto px-3 pb-3"
+      body="overflow-x-auto px-2 pb-3"
     >
       <ol className="m-0 list-none p-0 font-mono text-[12px] leading-6 tabular-nums">
-        {lines.map((l, i) => (
-          <li
-            key={i}
-            className={`grid grid-cols-[76px_80px_96px_220px_1fr] gap-3 whitespace-nowrap ${LOG_COLOUR[l.kind]}`}
-          >
-            <span className="text-t3">{seconds.format(l.at)}</span>
-            <span className="text-t3">{offset(l.at, t0)}</span>
-            <span>{l.source}</span>
-            <span className="truncate">{l.object}</span>
-            <span>
-              {l.text}
-              {l.actor !== undefined && <span className="text-t3"> · {l.actor}</span>}
-            </span>
-          </li>
-        ))}
+        {lines.map((l, i) => {
+          const cells = (
+            <>
+              <span className="text-t3">{seconds.format(l.at)}</span>
+              <span className="text-t3">{offset(l.at, t0)}</span>
+              <span>{l.source}</span>
+              <span className="truncate">{l.object}</span>
+              <span>
+                {l.text}
+                {l.actor !== undefined && <span className="text-t3"> · {l.actor}</span>}
+              </span>
+            </>
+          );
+          const linePick = l.pick;
+          return (
+            <li key={i} className={LOG_COLOUR[l.kind]}>
+              {linePick === undefined ? (
+                <div className={LOG_ROW}>{cells}</div>
+              ) : (
+                <button
+                  type="button"
+                  aria-pressed={samePick(linePick, pick)}
+                  onClick={() => {
+                    onPick(linePick);
+                  }}
+                  className={`${LOG_ROW} hover:bg-hover aria-pressed:bg-tint rounded-sm`}
+                >
+                  {cells}
+                </button>
+              )}
+            </li>
+          );
+        })}
         {lines.length === 0 && <li className="text-t3">Nothing of this kind in the stretch.</li>}
       </ol>
     </Panel>

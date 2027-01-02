@@ -15,6 +15,9 @@ The **Map | Timeline** switch beside the title turns Replay into a timeline of o
 - The alert crosses the rail as a solid red line marked T0, and other alerts that fired as dashed ones. A hatched stretch on the rail is a time an agent was offline, when changes may have arrived late.
 - The timeline starts 15 minutes before the alert, or at an earlier top cause. **Unfold** shows the whole window.
 - **Look here first** gives the top cause's points, why it scored them and what it changed. The **Event log** below lists every change, health change, alert and agent return in order, with the time and the offset from the alert; the buttons show only changes, health or alerts.
+- Click a change, on the left, in the causes above or in the event log, to see it in that card instead: every event in it, its diff, and its points if it was ranked. The up and down arrow keys move to the change before or after.
+- Click a stretch of a service's health to see what it said, how long it lasted and which changes came in the 10 minutes before it. Click one of those to jump to it.
+- What you picked is marked on the timeline and in the log. Click it again, or **Back to #1**, to return to the top cause.
 
 Switch back to **Map** to see the same alert on the map. The address keeps the view, so a link you share opens on the timeline.
 

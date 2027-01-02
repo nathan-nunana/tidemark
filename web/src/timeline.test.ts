@@ -10,6 +10,7 @@ import {
   logOf,
   offset,
   rowsOf,
+  samePick,
   stack,
   timelineSpan,
   troubleAfter,
@@ -149,13 +150,35 @@ describe('logOf', () => {
     expect(lines[1]).toMatchObject({
       text: 'Revoke tcp 5432 on orders-db-sg',
       actor: 'platform-admin',
+      pick: { kind: 'change', id: 'sg' },
     });
+    // A health line picks the stretch it starts, and a recovery the healthy one after.
+    expect(lines[2]?.pick).toEqual({
+      kind: 'health',
+      service: 'orders-db-sg',
+      from: at('02:11:00'),
+    });
+    expect(lines[5]?.pick).toMatchObject({ kind: 'health', service: 'orders-db-sg' });
+    expect(lines[0]?.pick).toBeUndefined();
+  });
+});
+
+describe('samePick', () => {
+  it('matches a change set by id and a health stretch by service and start', () => {
+    expect(samePick({ kind: 'change', id: 'a' }, { kind: 'change', id: 'a' })).toBe(true);
+    expect(samePick({ kind: 'change', id: 'a' }, { kind: 'change', id: 'b' })).toBe(false);
+    const h = { kind: 'health', service: 's', from: 1 } as const;
+    expect(samePick(h, { ...h })).toBe(true);
+    expect(samePick(h, { ...h, from: 2 })).toBe(false);
+    expect(samePick(h, undefined)).toBe(false);
   });
 });
 
 describe('troubleAfter', () => {
   it('says how soon the cause’s service went unhealthy', () => {
-    expect(troubleAfter(cause('sg', '2026-12-30T02:10:30Z', 60), testReplay)).toBe(30_000);
-    expect(troubleAfter(cause('sg', '2026-12-30T02:12:00Z', 60), testReplay)).toBeUndefined();
+    expect(troubleAfter(cause('sg', '2026-12-30T02:10:30Z', 60).changes, testReplay)).toBe(30_000);
+    expect(
+      troubleAfter(cause('sg', '2026-12-30T02:12:00Z', 60).changes, testReplay),
+    ).toBeUndefined();
   });
 });
