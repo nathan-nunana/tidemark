@@ -12,6 +12,7 @@ import {
   tickLabels,
 } from './changes.ts';
 import { Panel } from './Panel.tsx';
+import { PageTools, Variable, toolButton } from './page-tools.tsx';
 import {
   type Alert,
   alertTool,
@@ -286,10 +287,13 @@ const clock = (t: number) => formatWhen(new Date(t).toISOString());
 export function ReplayScreen({
   start,
   onGo,
+  onOpenAlert,
 }: {
   start?: ReplayStart | undefined;
   /** Open Replay at a moment, or at the present without one. */
   onGo: (at?: number) => void;
+  /** Opens the alert that fired at this moment on the Alerts screen. */
+  onOpenAlert?: ((alert: Alert) => void) | undefined;
 }) {
   const at = start ? ms(start.at) : undefined;
   const replay = useReplay(at);
@@ -325,6 +329,7 @@ export function ReplayScreen({
           start={start}
           past={past}
           onGo={replay.demo ? undefined : onGo}
+          onOpenAlert={onOpenAlert}
         />
       );
   }
@@ -355,13 +360,9 @@ function GoTo({ past, onGo }: { past: boolean; onGo: (at?: number) => void }) {
         onChange={(e) => {
           setValue(e.target.value);
         }}
-        className="bg-panel border-line text-secondary min-h-7 rounded-lg border px-2 max-md:min-h-10"
+        className="bg-page border-card-line min-h-8 rounded-sm border px-2 max-md:min-h-10"
       />
-      <button
-        type="submit"
-        disabled={value === ''}
-        className="text-secondary text-t2 hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold disabled:opacity-50 max-md:min-h-10"
-      >
+      <button type="submit" disabled={value === ''} className={`${toolButton} max-md:min-h-10`}>
         Go
       </button>
       {past && (
@@ -370,7 +371,7 @@ function GoTo({ past, onGo }: { past: boolean; onGo: (at?: number) => void }) {
           onClick={() => {
             onGo();
           }}
-          className="text-secondary text-accent hover:bg-hover min-h-7 rounded-lg px-2.5 font-semibold max-md:min-h-10"
+          className={`${toolButton} max-md:min-h-10`}
         >
           Back to now
         </button>
@@ -394,6 +395,7 @@ function Replayer({
   start,
   past,
   onGo,
+  onOpenAlert,
 }: {
   replay: Replay;
   changes: Change[];
@@ -407,6 +409,7 @@ function Replayer({
   past: boolean;
   /** Opens Replay at another moment; the demo has none to offer. */
   onGo: ((at?: number) => void) | undefined;
+  onOpenAlert: ((alert: Alert) => void) | undefined;
 }) {
   const events = useMemo(() => eventsOf(replay, changes), [replay, changes]);
   const fit = useMemo(() => fitWindow(replay, events), [replay, events]);
@@ -544,7 +547,7 @@ function Replayer({
   };
 
   return (
-    <div ref={frame} className="flex h-full min-h-0 flex-col gap-2 p-2 max-md:h-auto">
+    <div ref={frame} className="flex h-full min-h-0 flex-col gap-2 px-3 pb-3 max-md:h-auto">
       <Shortcuts onPlay={togglePlay} onStep={stepTo} />
       <Banner
         replay={replay}
@@ -552,12 +555,20 @@ function Replayer({
         health={health}
         changes={changes}
         cause={firing ? ranked[0] : undefined}
-        link={`?${new URLSearchParams({
-          screen: 'replay',
-          t: new Date(t).toISOString(),
-          node: selected,
-        }).toString()}`}
+        onOpenAlert={onOpenAlert}
       />
+      <PageTools>
+        <div className="order-last ml-auto flex flex-wrap items-center gap-2">
+          <CopyLink
+            link={`?${new URLSearchParams({
+              screen: 'replay',
+              t: new Date(t).toISOString(),
+              node: selected,
+            }).toString()}`}
+          />
+          {onGo && <GoTo past={past} onGo={onGo} />}
+        </div>
+      </PageTools>
       <div className="flex min-h-0 flex-1 gap-2 max-md:flex-none max-md:flex-col">
         <Panel
           title="Service map"
@@ -648,7 +659,6 @@ function Replayer({
         onStep={stepTo}
         onPlay={togglePlay}
         onJump={jump}
-        goTo={onGo && <GoTo past={past} onGo={onGo} />}
       />
     </div>
   );
@@ -663,7 +673,7 @@ function Banner({
   health,
   changes,
   cause,
-  link,
+  onOpenAlert,
 }: {
   replay: Replay;
   t: number;
@@ -671,10 +681,8 @@ function Banner({
   changes: Change[];
   /** The firing alert's most likely cause, once ranked. */
   cause: Cause | undefined;
-  /** The query string that opens this moment. */
-  link: string;
+  onOpenAlert: ((alert: Alert) => void) | undefined;
 }) {
-  const [copied, setCopied] = useState<string>();
   const alert = alertAt(replay, t);
   const incident = incidentAt(replay, t);
   const unhealthy = replay.services
@@ -737,37 +745,87 @@ function Banner({
       : unhealthy.length > 0
         ? 'bg-affected-bg border-lane-affected'
         : 'bg-panel border-edge';
+  const bad = alert !== undefined || unhealthy.length > 0;
   return (
     <div
-      className={`flex min-h-[54px] shrink-0 items-center gap-x-4 gap-y-2 rounded-md border-l-4 px-3 py-2 max-md:flex-col max-md:items-start ${tone}`}
+      className={`flex min-h-[54px] shrink-0 items-start gap-x-3 gap-y-2 rounded-md border-l-4 px-3 py-2 max-md:flex-col ${tone}`}
     >
+      {bad && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className={`mt-0.5 size-4 shrink-0 fill-none stroke-current stroke-[1.5] ${
+            alert !== undefined || failing ? 'text-failing' : 'text-affected'
+          }`}
+        >
+          <path d="M8 2l6.5 11.5h-13zM8 6.5v3M8 11.5v.1" strokeLinejoin="round" />
+        </svg>
+      )}
       <div className="min-w-0 flex-1">
-        <h2 aria-live="polite" className="text-title m-0 leading-tight font-semibold">
+        <h2
+          aria-live="polite"
+          className="text-title m-0 flex flex-wrap items-center gap-2 leading-tight font-semibold"
+        >
           {title}
+          {bad && (
+            <span
+              className={`rounded-sm px-1.5 text-[12px] leading-5 font-medium ${
+                alert !== undefined || failing
+                  ? 'bg-failing-bg text-failing'
+                  : 'bg-affected-bg text-affected'
+              }`}
+            >
+              {alert !== undefined || failing ? 'Failing' : 'Affected'}
+            </span>
+          )}
         </h2>
-        {answer && <p className="m-0 mt-0.5 leading-snug font-semibold">{answer}</p>}
+        {answer && <p className="m-0 mt-0.5 leading-snug">{answer}</p>}
         <div className="text-t2">{detail}</div>
       </div>
-      <button
-        type="button"
-        onClick={() => {
-          const url = new URL(link, window.location.href).toString();
-          void navigator.clipboard.writeText(url).then(
-            () => {
-              setCopied(link);
-            },
-            () => {
-              setCopied(undefined);
-            },
-          );
-        }}
-        className="bg-surface border-card-line hover:bg-hover text-secondary min-h-8 shrink-0 rounded-sm border px-3 font-semibold max-md:min-h-11"
-      >
-        <span aria-live="polite">
-          {copied === link ? 'Link copied' : 'Copy link to this moment'}
-        </span>
-      </button>
+      {alert && onOpenAlert && (
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAlert(alert);
+          }}
+          className={`${toolButton} shrink-0`}
+        >
+          Open alert
+        </button>
+      )}
     </div>
+  );
+}
+
+/** Copies the address of the moment on screen. */
+function CopyLink({ link }: { link: string }) {
+  const [copied, setCopied] = useState<string>();
+  return (
+    <button
+      type="button"
+      title="Copy link to this moment"
+      onClick={() => {
+        const url = new URL(link, window.location.href).toString();
+        void navigator.clipboard.writeText(url).then(
+          () => {
+            setCopied(link);
+          },
+          () => {
+            setCopied(undefined);
+          },
+        );
+      }}
+      className={toolButton}
+    >
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className="size-4 fill-none stroke-current stroke-[1.5]"
+      >
+        <path d="M6.5 9.5l3-3M5.5 7L4 8.5a2.5 2.5 0 0 0 3.5 3.5L9 10.5M10.5 9L12 7.5A2.5 2.5 0 0 0 8.5 4L7 5.5" />
+      </svg>
+      <span aria-live="polite">{copied === link ? 'Link copied' : 'Copy link'}</span>
+    </button>
   );
 }
 
@@ -1436,9 +1494,9 @@ export function ServiceMap({
   );
 }
 
-/** The bar above the map: a chip per app to look at one, the count of
- * what's unhealthy, which opens the list of it, and what the map's marks
- * mean. */
+/** The bar above the map: the count of what's unhealthy, which opens the
+ * list of it, and what the map's marks mean. The app picker goes to the page
+ * toolbar. */
 function MapBar({
   apps,
   focus,
@@ -1456,53 +1514,25 @@ function MapBar({
   onOpen: (open: boolean) => void;
   onFocus: (name: string | undefined) => void;
 }) {
-  const chip =
-    'text-t3 hover:text-t1 aria-pressed:bg-card-line aria-pressed:text-t1 flex min-h-7 items-center gap-[7px] rounded-md px-[11px] text-[13px] font-medium whitespace-nowrap aria-pressed:shadow-sm max-md:min-h-10';
   return (
     <div className="border-line bg-page flex flex-wrap items-center gap-x-[18px] gap-y-2 border-b px-[18px] py-2">
       {apps.length > 1 && (
-        <div
-          role="group"
-          aria-label="Show one app"
-          className="bg-tile flex flex-wrap gap-0.5 rounded-lg p-0.5"
-        >
-          <button
-            type="button"
-            aria-pressed={focus === undefined}
-            onClick={() => {
-              onFocus(undefined);
+        <PageTools>
+          <Variable
+            label="App"
+            value={focus ?? ''}
+            onChange={(name) => {
+              onFocus(name === '' ? undefined : name);
             }}
-            className={chip}
           >
-            All apps
-          </button>
-          {apps.map((app) => (
-            <button
-              key={app.name}
-              type="button"
-              aria-pressed={focus === app.name}
-              onClick={() => {
-                onFocus(focus === app.name ? undefined : app.name);
-              }}
-              className={chip}
-            >
-              <span
-                aria-hidden="true"
-                className={`size-2 rounded-full ${
-                  app.worst === 'failing'
-                    ? 'bg-lane-failing'
-                    : app.worst === 'affected'
-                      ? 'bg-lane-affected'
-                      : 'bg-lane-ok'
-                }`}
-              />
-              {app.name}
-              {app.worst !== 'healthy' && (
-                <span className="sr-only">, {statusWord[app.worst]}</span>
-              )}
-            </button>
-          ))}
-        </div>
+            <option value="">All</option>
+            {apps.map((app) => (
+              <option key={app.name} value={app.name}>
+                {app.worst === 'healthy' ? app.name : `${app.name} (${statusWord[app.worst]})`}
+              </option>
+            ))}
+          </Variable>
+        </PageTools>
       )}
       {failing + affected > 0 ? (
         <button
@@ -1899,7 +1929,6 @@ function TimeSlider({
   onStep,
   onPlay,
   onJump,
-  goTo,
 }: {
   /** Everything that happened, oldest first. */
   events: ReplayEvent[];
@@ -1932,8 +1961,6 @@ function TimeSlider({
   onStep: (dir: 1 | -1) => void;
   onPlay: () => void;
   onJump: (at: number, node?: string, change?: string) => void;
-  /** The control that opens Replay at another moment. */
-  goTo: ReactNode;
 }) {
   const [measure, track] = useWidth();
   const inView = (at: number) => at >= begin && at <= end;
@@ -1997,7 +2024,12 @@ function TimeSlider({
       style={height === undefined ? undefined : { height: `${String(height)}px` }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <h3 className="m-0 text-[13px] font-semibold">Timeline</h3>
+        <h3 className="m-0 text-[13px] font-semibold">
+          Timeline{' '}
+          <span className="text-t3 font-normal">
+            health and changes, {clock(begin)} to {clock(end)}
+          </span>
+        </h3>
         <div className="flex gap-1">
           <TransportButton
             label="Previous event"
@@ -2011,7 +2043,7 @@ function TimeSlider({
             aria-label={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
             title={running ? 'Pause' : fromStart ? 'Play from start' : 'Play'}
             onClick={onPlay}
-            className="bg-accent grid h-8 w-10 place-items-center rounded-lg hover:opacity-90 max-md:h-11 max-md:w-12"
+            className="bg-accent grid h-8 w-10 place-items-center rounded-sm hover:opacity-90 max-md:h-11 max-md:w-12"
           >
             <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-on-accent size-3.5">
               <path d={running ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} />
@@ -2043,7 +2075,11 @@ function TimeSlider({
             <span className="text-t3">Nothing has happened yet in this window.</span>
           )}
         </p>
-        <div role="group" aria-label="Replay speed" className="bg-tile flex rounded-lg p-0.5">
+        <div
+          role="group"
+          aria-label="Replay speed"
+          className="border-card-line flex overflow-hidden rounded-sm border"
+        >
           {[1, 2, 5].map((v) => (
             <button
               key={v}
@@ -2052,7 +2088,7 @@ function TimeSlider({
               onClick={() => {
                 onSpeed(v);
               }}
-              className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+              className="text-t2 aria-pressed:bg-hover aria-pressed:text-t1 hover:bg-hover bg-surface min-h-8 px-2.5 font-medium max-md:min-h-10"
             >
               {v}×
             </button>
@@ -2070,7 +2106,11 @@ function TimeSlider({
           Pause at each event
         </label>
         {canFit && (
-          <div role="group" aria-label="Timeline shows" className="bg-tile flex rounded-lg p-0.5">
+          <div
+            role="group"
+            aria-label="Timeline shows"
+            className="border-card-line flex overflow-hidden rounded-sm border"
+          >
             {(
               [
                 [false, 'Incident'],
@@ -2084,15 +2124,13 @@ function TimeSlider({
                 onClick={() => {
                   onWide(w);
                 }}
-                className="text-secondary text-t3 aria-pressed:bg-surface aria-pressed:text-t1 min-h-7 rounded-md px-2.5 font-semibold aria-pressed:shadow-sm max-md:min-h-10"
+                className="text-t2 aria-pressed:bg-hover aria-pressed:text-t1 hover:bg-hover bg-surface min-h-8 px-2.5 font-medium max-md:min-h-10"
               >
                 {label}
               </button>
             ))}
           </div>
         )}
-        {goTo}
-        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
 
       <div className="mt-1.5 grid grid-cols-[128px_minmax(0,1fr)] max-md:grid-cols-[76px_minmax(0,1fr)]">
@@ -2237,6 +2275,9 @@ function TimeSlider({
             ))}
           </div>
         </div>
+      </div>
+      <div className="mt-2">
+        <Legend causes={ranked.length > 0} gaps={gaps.length > 0} lanes={lanes.length > 0} />
       </div>
     </section>
   );
@@ -2394,7 +2435,7 @@ function TransportButton({ label, d, onClick }: { label: string; d: string; onCl
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="bg-tile hover:bg-hover grid size-8 place-items-center rounded-lg max-md:size-11"
+      className="bg-surface border-card-line hover:bg-hover grid size-8 place-items-center rounded-sm border max-md:size-11"
     >
       <svg aria-hidden="true" viewBox="0 0 16 16" className="fill-t1 size-3">
         <path d={d} />

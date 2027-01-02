@@ -15,6 +15,7 @@ import {
   type NewFinding,
   type Replay,
   type ReplayEvent,
+  alertTool,
   eventsOf,
   findingCause,
   fitWindow,
@@ -26,9 +27,17 @@ import {
   useReplay,
 } from './replay.ts';
 import { EventGlyph, type ReplayStart, ServiceMap, kindIcon } from './ReplayScreen.tsx';
+import { PageTools, Variable } from './page-tools.tsx';
 
 /** Every alert in the window with its likely causes, the answer first. */
-export function AlertsScreen({ onOpen }: { onOpen: (start: ReplayStart) => void }) {
+export function AlertsScreen({
+  picked,
+  onOpen,
+}: {
+  /** The alert to show first, by `keyOf`; the latest without one. */
+  picked?: string | undefined;
+  onOpen: (start: ReplayStart) => void;
+}) {
   const loaded = useReplay();
   switch (loaded.state) {
     case 'loading':
@@ -50,7 +59,7 @@ export function AlertsScreen({ onOpen }: { onOpen: (start: ReplayStart) => void 
           they show up here with their likely causes.
         </Message>
       ) : (
-        <Alerts replay={loaded.replay} changes={loaded.changes} onOpen={onOpen} />
+        <Alerts replay={loaded.replay} changes={loaded.changes} picked={picked} onOpen={onOpen} />
       );
   }
 }
@@ -74,28 +83,63 @@ const changeIcon = (change: Change) => kindIcon(`${change.kind} ${sourceLabels[c
 function Alerts({
   replay,
   changes,
+  picked,
   onOpen,
 }: {
   replay: Replay;
   changes: Change[];
+  picked: string | undefined;
   onOpen: (start: ReplayStart) => void;
 }) {
-  const alerts = [...replay.alerts].sort((a, b) => ms(b.fired_at) - ms(a.fired_at));
-  const [pickedKey, setPicked] = useState(() => keyOf(alerts[0]));
+  const all = [...replay.alerts].sort((a, b) => ms(b.fired_at) - ms(a.fired_at));
+  const tools = [...new Set(all.map((a) => toolOf(a)))].sort();
+  const [state, setState] = useState('');
+  const [tool, setTool] = useState('');
+  const alerts = all.filter(
+    (a) =>
+      (state === '' || (state === 'firing') === (a.resolved_at === undefined)) &&
+      (tool === '' || toolOf(a) === tool),
+  );
+  const [pickedKey, setPicked] = useState(() => picked ?? keyOf(all[0]));
   const alert = alerts.find((a) => keyOf(a) === pickedKey) ?? alerts[0];
-  const all = useAllCauses(alerts.flatMap((a) => (a.id === undefined ? [] : [a.id])));
+  const causesById = useAllCauses(alerts.flatMap((a) => (a.id === undefined ? [] : [a.id])));
   const causesOf = (a: Alert | undefined): CausesState | undefined =>
-    a?.id === undefined ? undefined : all.get(a.id);
+    a?.id === undefined ? undefined : causesById.get(a.id);
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 gap-2 p-2 md:grid-cols-[320px_minmax(0,1fr)]">
+    <div className="grid h-full min-h-0 grid-cols-1 gap-2 px-3 pb-3 md:grid-cols-[340px_minmax(0,1fr)]">
+      <PageTools>
+        <Variable label="State" value={state} onChange={setState}>
+          <option value="">All</option>
+          <option value="firing">Firing</option>
+          <option value="resolved">Resolved</option>
+        </Variable>
+        <Variable label="Tool" value={tool} onChange={setTool}>
+          <option value="">All</option>
+          {tools.map((t) => (
+            <option key={t} value={t}>
+              {t}
+            </option>
+          ))}
+        </Variable>
+      </PageTools>
       <section
         aria-label="Alerts"
         className="bg-panel border-line min-h-0 overflow-auto rounded-md border"
       >
-        <p className="m-0 flex min-h-8 items-center gap-2 px-3 font-semibold">
-          Alerts <span className="text-secondary text-t3 font-normal">Last 2 hours</span>
+        <p className="m-0 flex min-h-9 items-center gap-2 px-3 text-[13px] font-medium">
+          Alert list{' '}
+          <span className="text-t3 font-normal">
+            {alerts.length === all.length
+              ? `${String(all.length)} in the last 2 hours`
+              : `${String(alerts.length)} of ${String(all.length)} in the last 2 hours`}
+          </span>
         </p>
+        {alerts.length === 0 && (
+          <p className="text-t3 border-line m-0 border-t px-3 py-2.5">
+            No alerts match these filters.
+          </p>
+        )}
         <ul className="m-0 grid list-none p-0">
           {alerts.map((a) => {
             const causes = causesOf(a);
@@ -108,24 +152,27 @@ function Alerts({
                   onClick={() => {
                     setPicked(keyOf(a));
                   }}
-                  className="hover:bg-hover aria-[current=true]:bg-tint grid w-full gap-1 px-3 py-2.5 text-left aria-[current=true]:shadow-[inset_3px_0_var(--color-accent)]"
+                  className="hover:bg-hover aria-[current=true]:bg-tint grid w-full grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-0.5 px-3 py-2.5 text-left aria-[current=true]:shadow-[inset_3px_0_var(--color-accent)]"
                 >
-                  <span className="flex items-baseline gap-2">
-                    <b className="min-w-0 flex-1 truncate font-semibold">{a.title}</b>
-                    <time className="text-t3 tabular-nums">{formatWhen(a.fired_at)}</time>
-                  </span>
-                  {top && (
-                    <span className="text-t2 flex min-w-0 items-center gap-1.5">
-                      <Icon d={changeIcon(top)} />
-                      <span className="truncate">{top.summary}</span>
+                  <StateTag alert={a} />
+                  <span className="grid min-w-0 gap-0.5">
+                    <b className="truncate font-medium">{a.title}</b>
+                    <span className="text-t3 truncate">
+                      {[
+                        alertTool(a.source),
+                        a.service,
+                        a.resolved_at === undefined
+                          ? `fired ${formatWhen(a.fired_at)}`
+                          : `${formatWhen(a.fired_at)} to ${formatWhen(a.resolved_at)}`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </span>
-                  )}
-                  <span className="text-t3">
-                    {a.service},{' '}
-                    {a.resolved_at === undefined ? (
-                      <span className="text-failing">firing</span>
-                    ) : (
-                      `resolved ${formatWhen(a.resolved_at)}`
+                    {top && (
+                      <span className="text-t2 flex min-w-0 items-center gap-1.5">
+                        <Icon d={changeIcon(top)} />
+                        <span className="truncate">{top.summary}</span>
+                      </span>
                     )}
                   </span>
                 </button>
@@ -148,7 +195,23 @@ function Alerts({
   );
 }
 
-const keyOf = (a: Alert | undefined) => (a ? `${a.service}@${a.fired_at}` : '');
+/** The tool that sent an alert, for the Tool filter. */
+const toolOf = (a: Alert) => alertTool(a.source) ?? 'Other';
+
+/** Whether an alert still fires, in words and the colour that goes with them. */
+function StateTag({ alert }: { alert: Alert }) {
+  return alert.resolved_at === undefined ? (
+    <span className="bg-failing-bg text-failing rounded-sm px-1.5 text-[12px] leading-5 font-medium">
+      Firing
+    </span>
+  ) : (
+    <span className="bg-tile text-t2 rounded-sm px-1.5 text-[12px] leading-5 font-medium">
+      Resolved
+    </span>
+  );
+}
+
+export const keyOf = (a: Alert | undefined) => (a ? `${a.service}@${a.fired_at}` : '');
 
 function Icon({ d, className = 'size-4' }: { d: string; className?: string }) {
   return (
@@ -195,20 +258,20 @@ function AlertDetail({
           }`}
         >
           <div>
-            <div className="flex flex-wrap items-center gap-3">
-              <h2 className="text-heading m-0 font-semibold">{alert.title}</h2>
-              {alert.resolved_at === undefined ? (
-                <span className="bg-failing-bg text-failing rounded-full px-2.5 leading-6 font-semibold">
-                  Firing
-                </span>
-              ) : (
-                <span className="bg-tile text-t2 rounded-full px-2.5 leading-6">
-                  Resolved {formatWhen(alert.resolved_at)}
-                </span>
-              )}
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-title m-0 font-semibold">{alert.title}</h2>
+              <StateTag alert={alert} />
             </div>
-            <p className="text-t3 mt-1 mb-0">
-              {alert.service}. Fired {formatWhen(alert.fired_at)}.
+            <p className="text-t2 mt-0.5 mb-0">
+              {[
+                alert.service,
+                alertTool(alert.source),
+                alert.resolved_at === undefined
+                  ? `fired ${formatWhen(alert.fired_at)}, still firing`
+                  : `fired ${formatWhen(alert.fired_at)}, resolved ${formatWhen(alert.resolved_at)}`,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </p>
           </div>
           <button
@@ -306,46 +369,59 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
       body = <p className="text-t3 m-0">No changes you can see came before the alert.</p>;
     } else {
       const before = minutes(ms(change.occurred_at), ms(alert.fired_at));
-      body = (
-        <div className="flex items-center gap-4">
-          <span className="bg-tint grid size-11 shrink-0 place-items-center rounded-sm">
-            <Icon d={changeIcon(change)} className="stroke-accent size-5" />
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="text-t3">Most likely cause</span>
-            <b className="text-title font-semibold">{change.summary}</b>
-            <span className="text-t2">
-              {ms(change.occurred_at) > ms(alert.fired_at)
-                ? 'Just after the alert'
-                : `${String(before)} min before the alert`}
-              ,{' '}
-              {change.actor === 'unknown'
-                ? 'by someone the source does not record'
-                : `by ${shortActor(change.actor)}`}
-            </span>
-          </span>
-          <span
-            className="flex shrink-0 flex-col items-end"
-            aria-label={`${String(top.score)} points`}
-          >
-            <b className="text-accent text-[28px] leading-none font-semibold tabular-nums">
-              {top.score}
-            </b>
-            <span className="text-t3">points</span>
-          </span>
-        </div>
+      const next = causes.causes[1];
+      return (
+        <section aria-label="Most likely cause" className="grid gap-2 md:grid-cols-[2fr_1fr]">
+          <div className={card}>
+            <h3 className="m-0 mb-1.5 text-[13px] font-medium">Most likely cause</h3>
+            <div className="flex items-start gap-3">
+              <span className="bg-tint grid size-9 shrink-0 place-items-center rounded-sm">
+                <Icon d={changeIcon(change)} className="stroke-accent size-4" />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col">
+                <b className="text-[14px] font-medium">{change.summary}</b>
+                <span className="text-t3">
+                  {sourceLabels[change.source]} · {formatClock(change.occurred_at)},{' '}
+                  {ms(change.occurred_at) > ms(alert.fired_at)
+                    ? 'just after the alert'
+                    : `${String(before)} min before the alert`}{' '}
+                  ·{' '}
+                  {change.actor === 'unknown' ? 'who is unknown' : `by ${shortActor(change.actor)}`}
+                </span>
+              </span>
+            </div>
+          </div>
+          <div className={card}>
+            <h3 className="m-0 mb-1.5 text-[13px] font-medium">Score</h3>
+            <div className="flex items-center gap-3" aria-label={`${String(top.score)} points`}>
+              <b className="text-accent text-[36px] leading-none font-medium tabular-nums">
+                {top.score}
+              </b>
+              <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+                <span aria-hidden="true" className="bg-tile block h-2.5 overflow-hidden rounded-sm">
+                  <span
+                    className="bg-accent block h-full"
+                    style={{ width: `${String(Math.min(100, top.score))}%` }}
+                  />
+                </span>
+                <span className="text-t3">
+                  points{next ? `, next best ${String(next.score)}` : ''}
+                </span>
+              </span>
+            </div>
+          </div>
+        </section>
       );
     }
   }
   return (
-    <section
-      aria-label="Most likely cause"
-      className="bg-panel border-line rounded-md border px-3 py-2.5"
-    >
+    <section aria-label="Most likely cause" className={card}>
       {body}
     </section>
   );
 }
+
+const card = 'bg-panel border-line rounded-md border px-3 py-2.5';
 
 /**
  * What people or agents recorded about the alert afterwards, the latest

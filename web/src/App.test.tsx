@@ -287,9 +287,11 @@ describe('Changes screen', () => {
   it('filters by source and by search', async () => {
     stubRoutes(Response.json({ changes: demo }));
     openChanges();
-    fireEvent.click(await screen.findByRole('button', { name: 'AWS 1' }));
+    const source = await screen.findByRole('combobox', { name: 'Source' });
+    expect(within(source).getByRole('option', { name: 'AWS (1)' })).toBeInTheDocument();
+    fireEvent.change(source, { target: { value: 'cloudtrail' } });
     expect(rowsOf()).toHaveLength(1);
-    fireEvent.click(screen.getByRole('button', { name: 'All 2' }));
+    fireEvent.change(source, { target: { value: 'all' } });
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search changes' }), {
       target: { value: 'payments' },
     });
@@ -503,8 +505,9 @@ describe('Replay screen', () => {
       }),
     );
     render(<App />);
-    const apps = await screen.findByRole('group', { name: 'Show one app' });
-    fireEvent.click(within(apps).getByRole('button', { name: /^store/ }));
+    fireEvent.change(await screen.findByRole('combobox', { name: 'App' }), {
+      target: { value: 'store' },
+    });
     expect(screen.getByRole('region', { name: 'App data' })).toHaveClass('opacity-40');
     expect(screen.getByRole('region', { name: 'App store' })).not.toHaveClass('opacity-40');
   });
@@ -654,8 +657,9 @@ describe('Replay screen', () => {
     );
     expect(screen.getByText(/^Alertmanager alert fired at /)).toBeInTheDocument();
 
-    // The Alerts screen answers first, then ranks the causes with their points.
-    fireEvent.click(screen.getByRole('button', { name: /^Alerts/ }));
+    // Open alert shows it on the Alerts screen, which answers first, then
+    // ranks the causes with their points.
+    fireEvent.click(screen.getByRole('button', { name: 'Open alert' }));
     const answer = await screen.findByRole('region', { name: 'Most likely cause' });
     // The region shows a loading line until the causes arrive.
     expect(await within(answer).findByLabelText('71 points')).toBeInTheDocument();
@@ -665,6 +669,20 @@ describe('Replay screen', () => {
     expect(first).toHaveAttribute('aria-pressed', 'true');
     expect(first).toHaveTextContent('Changed orders, the service that alerted +50');
     expect(first).toHaveTextContent('Arrived late');
+
+    // The State and Tool filters narrow the list.
+    const list = screen.getByRole('region', { name: 'Alerts' });
+    expect(list).toHaveTextContent('Firing');
+    fireEvent.change(screen.getByRole('combobox', { name: 'State' }), {
+      target: { value: 'resolved' },
+    });
+    expect(list).toHaveTextContent('No alerts match these filters.');
+    fireEvent.change(screen.getByRole('combobox', { name: 'State' }), { target: { value: '' } });
+    expect(
+      within(screen.getByRole('combobox', { name: 'Tool' })).getByRole('option', {
+        name: 'Alertmanager',
+      }),
+    ).toBeInTheDocument();
   });
 
   it('replays the 2 hours around an older moment, and goes back to now', async () => {

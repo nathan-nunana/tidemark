@@ -17,6 +17,7 @@ import {
   tagsOf,
   useChanges,
 } from './changes.ts';
+import { PageTools, Variable } from './page-tools.tsx';
 import type { ReplayStart } from './ReplayScreen.tsx';
 import { type SourceRow, useSources } from './sources.ts';
 
@@ -26,7 +27,14 @@ const plural = (n: number, one: string, many: string) => `${String(n)} ${n === 1
 
 const SINCE_WORDS: Record<Since, string> = { '2h': 'last 2 hours', '24h': 'last 24 hours' };
 
-export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => void }) {
+export function ChangesScreen({
+  query = '',
+  onReplay,
+}: {
+  /** A search to start with, from the top bar. */
+  query?: string;
+  onReplay: (start: ReplayStart) => void;
+}) {
   const [since, setSince] = useState<Since>('2h');
   const changes = useChanges(since);
   const known = useSources();
@@ -56,6 +64,7 @@ export function ChangesScreen({ onReplay }: { onReplay: (start: ReplayStart) => 
           gaps={changes.gaps}
           since={since}
           onSince={setSince}
+          query={query}
           sourceRows={known.state === 'loaded' ? known.sources : []}
           onReplay={onReplay}
         />
@@ -96,6 +105,7 @@ function ChangeList({
   gaps,
   since,
   onSince,
+  query: initialQuery,
   sourceRows,
   onReplay,
 }: {
@@ -103,11 +113,12 @@ function ChangeList({
   gaps: Gap[];
   since: Since;
   onSince: (since: Since) => void;
+  query: string;
   sourceRows: SourceRow[];
   onReplay: (start: ReplayStart) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [cluster, setCluster] = useState('');
   const sets = groupChangeSets(changes);
   const clusters = [...new Set(sets.flatMap(clusterOf))].sort();
@@ -138,64 +149,44 @@ function ChangeList({
   );
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 gap-2 p-2 lg:grid-cols-[minmax(0,1fr)_400px]">
+    <div className="grid h-full min-h-0 grid-cols-1 gap-2 px-3 pb-3 lg:grid-cols-[minmax(0,1fr)_400px]">
       <div className="flex min-h-0 flex-col gap-2 overflow-auto">
-        <div className="flex flex-wrap gap-2">
+        <PageTools>
           <input
             type="search"
             aria-label="Search changes"
-            placeholder="Search summary, resource or actor"
+            placeholder="Search summary, resource or who"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
             }}
-            className="bg-page border-card-line placeholder:text-t3 min-h-8 min-w-0 flex-[0_1_320px] rounded-sm border px-3"
+            className="bg-page border-card-line placeholder:text-t3 min-h-8 w-[280px] min-w-0 rounded-sm border px-3"
           />
           {clusters.length > 0 && (
-            <select
-              aria-label="Cluster"
-              value={cluster}
-              onChange={(e) => {
-                setCluster(e.target.value);
-              }}
-              className="bg-page border-card-line min-h-8 rounded-sm border px-2"
-            >
-              <option value="">All clusters</option>
+            <Variable label="Cluster" value={cluster} onChange={setCluster}>
+              <option value="">All</option>
               {clusters.map((c) => (
                 <option key={c} value={c}>
                   {c}
                 </option>
               ))}
-            </select>
+            </Variable>
           )}
-          <select
-            aria-label="Time"
-            value={since}
-            onChange={(e) => {
-              onSince(e.target.value === '24h' ? '24h' : '2h');
+          <Variable
+            label="Source"
+            value={filter}
+            onChange={(v) => {
+              setFilter(filters.find((f) => f.id === v)?.id ?? 'all');
             }}
-            className="bg-surface border-card-line ml-auto min-h-8 rounded-sm border px-2"
           >
-            <option value="2h">Last 2 hours</option>
-            <option value="24h">Last 24 hours</option>
-          </select>
-        </div>
-
-        <div role="group" aria-label="Filter by source" className="flex flex-wrap gap-1.5">
-          {filters.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              aria-pressed={filter === f.id}
-              onClick={() => {
-                setFilter(f.id);
-              }}
-              className="border-card-line hover:bg-hover aria-pressed:bg-tint aria-pressed:border-accent aria-pressed:text-t1 text-t2 min-h-7 rounded-sm border px-3 font-medium"
-            >
-              {f.label} <span className="ml-1 opacity-75">{f.count}</span>
-            </button>
-          ))}
-        </div>
+            {filters.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.label} ({f.count})
+              </option>
+            ))}
+          </Variable>
+          <TimeRange value={since} onChange={onSince} />
+        </PageTools>
 
         <Gaps gaps={gaps} />
 
@@ -218,8 +209,11 @@ function ChangeList({
                 <th scope="col" className="px-3 py-2 font-medium">
                   Change
                 </th>
-                <th scope="col" className="w-[30%] px-3 py-2 font-medium">
-                  Source and place
+                <th scope="col" className="w-[15%] px-3 py-2 font-medium">
+                  Source
+                </th>
+                <th scope="col" className="w-[20%] px-3 py-2 font-medium">
+                  Where
                 </th>
               </tr>
             </thead>
@@ -228,7 +222,7 @@ function ChangeList({
                 'gap' in row ? (
                   <tr key={`gap-${row.gap.cluster}-${row.gap.from}`}>
                     <td
-                      colSpan={3}
+                      colSpan={4}
                       className="border-line bg-affected-bg/60 text-t2 border-t px-3 py-2"
                     >
                       {describeGap(row.gap)} Changes made then may be missing.
@@ -272,7 +266,7 @@ function Tags({ tags }: { tags: Tag[] }) {
   return tags.map((tag) => (
     <span
       key={tag.text}
-      className={`text-secondary mr-1.5 inline-block rounded-full px-2 leading-5 ${TAG_TONE[tag.tone]}`}
+      className={`text-secondary mr-1.5 inline-block rounded-sm px-1.5 leading-5 ${TAG_TONE[tag.tone]}`}
     >
       {tag.text}
     </span>
@@ -309,7 +303,7 @@ function ChangeRow({
             e.stopPropagation();
             onPick();
           }}
-          className="mr-2 text-left font-semibold"
+          className="mr-2 text-left font-medium"
         >
           {set.title}
         </button>
@@ -322,11 +316,11 @@ function ChangeRow({
       </td>
       <td className="border-line border-t px-3 py-2">
         {set.sources.map((s) => sourceLabels[s]).join(', ')}
-        {place !== '' && <span className="text-t3 block">{place}</span>}
         {set.events.length > 1 && (
           <span className="text-t3 block">{plural(set.events.length, 'event', 'events')}</span>
         )}
       </td>
+      <td className="border-line text-t2 border-t px-3 py-2">{place}</td>
     </tr>
   );
 }
@@ -378,8 +372,9 @@ function Drawer({
   return (
     <aside
       aria-label="Change detail"
-      className="bg-panel border-line flex min-h-0 flex-col gap-4 overflow-auto rounded-md border px-4 py-3"
+      className="bg-panel border-line flex min-h-0 flex-col gap-3 overflow-auto rounded-md border px-4 py-3"
     >
+      <p className="-mx-1 -mt-1 mb-0 font-semibold">Change details</p>
       <div>
         <span className="text-t3">
           {formatClock(set.startedAt)}, {set.sources.map((s) => sourceLabels[s]).join(', ')}
@@ -459,5 +454,32 @@ function Drawer({
         Replay from here
       </button>
     </aside>
+  );
+}
+
+/** The time the list covers, drawn as a dashboard's time picker. */
+function TimeRange({ value, onChange }: { value: Since; onChange: (since: Since) => void }) {
+  return (
+    <label className="bg-surface border-card-line hover:bg-hover ml-auto flex min-h-8 items-center gap-1.5 rounded-sm border pl-2.5">
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className="stroke-t2 size-4 shrink-0 fill-none stroke-[1.5]"
+        strokeLinecap="round"
+      >
+        <path d="M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2M8 4.5V8l2.5 1.5" />
+      </svg>
+      <select
+        aria-label="Time"
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value === '24h' ? '24h' : '2h');
+        }}
+        className="min-h-8 bg-transparent pr-2 font-medium"
+      >
+        <option value="2h">Last 2 hours</option>
+        <option value="24h">Last 24 hours</option>
+      </select>
+    </label>
   );
 }

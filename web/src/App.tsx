@@ -1,10 +1,11 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { AgentScreen } from './AgentScreen.tsx';
-import { AlertsScreen } from './AlertsScreen.tsx';
+import { AlertsScreen, keyOf } from './AlertsScreen.tsx';
 import { ChangesScreen } from './ChangesScreen.tsx';
 import { IncidentsScreen } from './IncidentsScreen.tsx';
 import { Logo } from './Logo.tsx';
 import { type Me, useMe } from './me.ts';
+import { ToolbarSlot } from './page-tools.tsx';
 import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
 import { useServerHealth, type ServerHealth } from './server-health.ts';
 import { type Sidebar, useSidebar } from './sidebar.ts';
@@ -44,6 +45,8 @@ function fromLink(): { screen: ScreenId; start?: ReplayStart } {
 export function App() {
   const [link] = useState(fromLink);
   const [screen, setScreen] = useState<ScreenId>(link.screen);
+  /** The alert the Alerts screen opens on, when Replay sent it there. */
+  const [alertKey, setAlertKey] = useState<string>();
   // Bumped on each "Replay from here", so the replay starts again at the change.
   const [replayStart, setReplayStart] = useState<{ start?: ReplayStart; key: number }>(() => ({
     ...(link.start ? { start: link.start } : {}),
@@ -58,6 +61,10 @@ export function App() {
   const me = useMe();
   const sidebar = useSidebar();
   const current = screens.find((s) => s.id === screen) ?? screens[0];
+  /** Where each screen puts its filters and time controls, beside its title. */
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  /** A search from the top bar, which opens Changes with it. */
+  const [search, setSearch] = useState({ query: '', key: 0 });
 
   return (
     <div className="grid h-dvh grid-cols-1 print:block print:h-auto grid-rows-[48px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[48px_minmax(0,1fr)]">
@@ -111,73 +118,162 @@ export function App() {
             <span aria-hidden="true" className="max-md:hidden">
               ›
             </span>
-            <h1 className="text-t1 m-0 truncate text-[13px] font-semibold">{current.label}</h1>
+            <span className="text-t1 truncate font-semibold">{current.label}</span>
           </nav>
         </div>
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3">
+          <Search
+            onSearch={(query) => {
+              setSearch(({ key }) => ({ query, key: key + 1 }));
+              open('changes');
+            }}
+          />
+          <a
+            href="https://nathan-nunana.github.io/tidemark/"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Help"
+            title="Help"
+            className="border-card-line hover:bg-hover grid size-8 place-items-center rounded-sm border max-md:hidden"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              className="stroke-t2 size-4 fill-none stroke-[1.5]"
+              strokeLinecap="round"
+            >
+              <path d="M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2M6.3 6.2a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1M8 11.2v.1" />
+            </svg>
+          </a>
           <HealthBadge health={health} />
           <SignedIn me={me} />
         </div>
       </header>
 
-      {me && !me.admin && me.teams.length === 0 ? (
-        <main className="text-t3 flex min-h-0 items-center justify-center p-6 max-md:row-start-2">
-          <p role="status" className="max-w-md text-center">
-            No team gives you access yet. Ask an admin to add one of your groups to the teams file.
-          </p>
-        </main>
-      ) : screen === 'replay' ? (
-        <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">
-          <ReplayScreen
-            key={replayStart.key}
-            start={replayStart.start}
-            onGo={(at) => {
-              const start = at === undefined ? undefined : { at: new Date(at).toISOString() };
-              setReplayStart(({ key }) => ({ ...(start ? { start } : {}), key: key + 1 }));
-              // The address names the moment, so reloading or sharing it opens the same one.
-              window.history.replaceState(
-                null,
-                '',
-                start
-                  ? `?${new URLSearchParams({ screen: 'replay', t: start.at }).toString()}`
-                  : '?',
-              );
-            }}
-          />
-        </main>
-      ) : screen === 'alerts' ? (
-        <main className="min-h-0 min-w-0 max-md:row-start-2 max-md:overflow-auto">
-          <AlertsScreen
-            onOpen={(start) => {
-              setReplayStart(({ key }) => ({ start, key: key + 1 }));
-              open('replay');
-            }}
-          />
-        </main>
-      ) : (
-        <main className="min-h-0 overflow-auto max-md:row-start-2 print:overflow-visible">
-          {screen === 'changes' ? (
-            <ChangesScreen
-              onReplay={(start) => {
-                setReplayStart(({ key }) => ({ start, key: key + 1 }));
-                open('replay');
-              }}
-            />
-          ) : screen === 'incidents' ? (
-            <IncidentsScreen
-              onOpen={(start) => {
-                setReplayStart(({ key }) => ({ start, key: key + 1 }));
-                open('replay');
-              }}
-            />
-          ) : screen === 'sources' ? (
-            <SourcesScreen />
+      <div className="flex min-h-0 min-w-0 flex-col max-md:row-start-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-3 pb-2 print:hidden">
+          <h1 className="m-0 mr-2 text-[18px] leading-8 font-medium">{current.label}</h1>
+          <div ref={setSlot} className="flex flex-1 flex-wrap items-center gap-2" />
+        </div>
+        <ToolbarSlot.Provider value={slot}>
+          {me && !me.admin && me.teams.length === 0 ? (
+            <main className="text-t3 flex min-h-0 flex-1 items-center justify-center p-6">
+              <p role="status" className="max-w-md text-center">
+                No team gives you access yet. Ask an admin to add one of your groups to the teams
+                file.
+              </p>
+            </main>
+          ) : screen === 'replay' ? (
+            <main className="min-h-0 min-w-0 flex-1 max-md:overflow-auto">
+              <ReplayScreen
+                key={replayStart.key}
+                start={replayStart.start}
+                onOpenAlert={(alert) => {
+                  setAlertKey(keyOf(alert));
+                  open('alerts');
+                }}
+                onGo={(at) => {
+                  const start = at === undefined ? undefined : { at: new Date(at).toISOString() };
+                  setReplayStart(({ key }) => ({ ...(start ? { start } : {}), key: key + 1 }));
+                  // The address names the moment, so reloading or sharing it opens the same one.
+                  window.history.replaceState(
+                    null,
+                    '',
+                    start
+                      ? `?${new URLSearchParams({ screen: 'replay', t: start.at }).toString()}`
+                      : '?',
+                  );
+                }}
+              />
+            </main>
+          ) : screen === 'alerts' ? (
+            <main className="min-h-0 min-w-0 flex-1 max-md:overflow-auto">
+              <AlertsScreen
+                key={alertKey}
+                picked={alertKey}
+                onOpen={(start) => {
+                  setReplayStart(({ key }) => ({ start, key: key + 1 }));
+                  open('replay');
+                }}
+              />
+            </main>
           ) : (
-            <AgentScreen />
+            <main className="min-h-0 flex-1 overflow-auto print:overflow-visible">
+              {screen === 'changes' ? (
+                <ChangesScreen
+                  key={search.key}
+                  query={search.query}
+                  onReplay={(start) => {
+                    setReplayStart(({ key }) => ({ start, key: key + 1 }));
+                    open('replay');
+                  }}
+                />
+              ) : screen === 'incidents' ? (
+                <IncidentsScreen
+                  onOpen={(start) => {
+                    setReplayStart(({ key }) => ({ start, key: key + 1 }));
+                    open('replay');
+                  }}
+                />
+              ) : screen === 'sources' ? (
+                <SourcesScreen />
+              ) : (
+                <AgentScreen />
+              )}
+            </main>
           )}
-        </main>
-      )}
+        </ToolbarSlot.Provider>
+      </div>
     </div>
+  );
+}
+
+/** The top bar's search, which searches changes; Cmd or Ctrl and K focuses it. */
+function Search({ onSearch }: { onSearch: (query: string) => void }) {
+  const [query, setQuery] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        input.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+  return (
+    <form
+      role="search"
+      className="bg-page border-card-line text-t3 focus-within:border-accent flex min-h-8 w-[340px] items-center gap-2 rounded-sm border px-2.5 max-lg:hidden"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSearch(query.trim());
+      }}
+    >
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className="size-4 shrink-0 fill-none stroke-current stroke-[1.5]"
+        strokeLinecap="round"
+      >
+        <path d="M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9M10.5 10.5L14 14" />
+      </svg>
+      <input
+        ref={input}
+        type="search"
+        aria-label="Search all changes"
+        placeholder="Search changes, services or people"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+        }}
+        className="text-t1 placeholder:text-t3 min-w-0 flex-1 bg-transparent outline-none"
+      />
+      <kbd className="border-card-line rounded-sm border px-1 font-sans text-[11px]">⌘K</kbd>
+    </form>
   );
 }
 
