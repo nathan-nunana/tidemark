@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
 ### Added
 
 - Replay opens on a **Timeline**, with a switch to the **Map**. Timeline follows one alert down a vertical time rail: the changes made on the left, each service's health in a column of its own on the right, in words such as "Port 5432 closed", and a faint line from each change across the columns so it lines up with what broke after it. Every minute is labelled with its time and its offset from the alert, such as T−4m. The alert and any other that fired cross the rail, an agent's offline time is hatched on it, and earlier changes fold into one line. **Look here first** shows the top cause's points, reasons and diff, and an **Event log** lists every change, health change, alert and agent return in order, with filters. Each service column names what it depends on. Click a change or a stretch of health to see it in full. Pick another alert in the toolbar, and the map follows it when you switch. Alerts and Incidents open Replay on the timeline; Changes opens the map.
@@ -246,7 +248,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/nathan-nunana/tidemark/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/nathan-nunana/tidemark/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/nathan-nunana/tidemark/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/nathan-nunana/tidemark/compare/v0.4.8...v0.5.0

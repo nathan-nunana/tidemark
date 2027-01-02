@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.6.0 to 0.7.0
+
+Upgrade the server, which serves the web UI. The agents don't change, and there is no migration. Replay now opens on the Timeline; links that name `view=map` still open the map. The height you dragged Replay's bottom panel to resets once.
+
 ## From 0.5.1 to 0.6.0
 
 Upgrade the server, which serves the web UI. The agents don't change, and there is no migration. The UI takes on Grafana's palette and panel layout, so it looks different after the upgrade, but every screen keeps what it shows.
