@@ -184,7 +184,7 @@ export function ReplayScreen({
           health={replay.health}
           start={start}
           past={past}
-          onGo={onGo}
+          onGo={replay.demo ? undefined : onGo}
         />
       );
   }
@@ -262,7 +262,8 @@ function Replayer({
   start: ReplayStart | undefined;
   /** Showing a window that ended before the last 2 hours. */
   past: boolean;
-  onGo: (at?: number) => void;
+  /** Opens Replay at another moment; the demo has none to offer. */
+  onGo: ((at?: number) => void) | undefined;
 }) {
   const events = useMemo(() => eventsOf(replay, changes), [replay, changes]);
   const fit = useMemo(() => fitWindow(replay, events), [replay, events]);
@@ -479,7 +480,7 @@ function Replayer({
         onStep={stepTo}
         onPlay={togglePlay}
         onJump={jump}
-        goTo={<GoTo past={past} onGo={onGo} />}
+        goTo={onGo && <GoTo past={past} onGo={onGo} />}
       />
     </div>
   );

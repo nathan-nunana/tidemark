@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- An **Incidents** screen: a month of alerts on a calendar, with alerts on one service whose firing overlaps joined into one incident. Each shows its recorded cause and resolution, or the change ranked most likely, marked as not confirmed, and can have a cause recorded whatever its age. **Print or save as PDF** prints the month as a report for stakeholders.
+
 - Record what caused an alert and how it was resolved. The Alerts screen's **Cause and resolution** lets people pick one of the ranked causes or write the cause, and the resolution; agents can do the same with the new `record_finding` MCP tool when their teams file entry says `record: true`. Each record is kept with who made it, and the latest shows on the alert, in `GET /v1/alerts` and in `changes_before_alert`. New endpoints: `GET` and `POST /v1/alerts/{id}/findings`. The server runs a migration that adds the table.
 
 - Replay can look further back than 2 hours. Pick a date and time with **Go to a time** and it shows the 2 hours around it, as far back as the server keeps changes; **Back to now** returns. A link to an older moment, or an alert older than 2 hours opened from another screen, now opens the 2 hours around it instead of the start of the current window.

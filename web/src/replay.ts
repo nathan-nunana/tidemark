@@ -423,7 +423,15 @@ export function diffLines(diff: unknown): { sign: '-' | '+'; text: string }[] {
 
 export type ReplayState =
   | { state: 'loading' }
-  | { state: 'loaded'; replay: Replay; changes: Change[]; gaps: Gap[]; health: boolean }
+  | {
+      state: 'loaded';
+      replay: Replay;
+      changes: Change[];
+      gaps: Gap[];
+      health: boolean;
+      /** The sample incident, which is the same whatever moment is asked for. */
+      demo?: boolean;
+    }
   | { state: 'unavailable'; reason: string }
   | { state: 'failed'; reason: string };
 
@@ -496,10 +504,20 @@ export function withOwners(
   });
 }
 
-/** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
-export async function fetchAlerts(init: RequestInit, query = 'since=2h'): Promise<RecordedAlert[]> {
+/**
+ * Alerts from Alertmanager, Grafana or PagerDuty. A server that can't answer
+ * has none, unless `strict`, when its answer is thrown.
+ */
+export async function fetchAlerts(
+  init: RequestInit,
+  query = 'since=2h',
+  strict = false,
+): Promise<RecordedAlert[]> {
   const response = await fetch(`/v1/alerts?${query}`, init);
-  if (!response.ok) return [];
+  if (!response.ok) {
+    if (strict) throw new Error(`the server answered ${String(response.status)}`);
+    return [];
+  }
   return alertListSchema.parse(await response.json()).alerts;
 }
 
@@ -981,6 +999,24 @@ export type Cause = z.infer<typeof causesSchema>['causes'][number];
 export type CausesState =
   { state: 'loading' } | { state: 'loaded'; causes: Cause[] } | { state: 'failed'; reason: string };
 
+/**
+ * The cause a finding gives, in words: the summary of the change it names,
+ * found among the causes and changes given, else the change's id, then any
+ * cause written out.
+ */
+export function findingCause(
+  finding: Finding,
+  causes: readonly Cause[],
+  changes: readonly Change[] = [],
+): string | undefined {
+  if (finding.cause_change === undefined) return finding.cause;
+  const change = [...causes.flatMap((c) => c.changes), ...changes].find(
+    (c) => c.id === finding.cause_change,
+  );
+  const named = change?.summary ?? `Change ${finding.cause_change}`;
+  return finding.cause === undefined ? named : `${named}. ${finding.cause}`;
+}
+
 /** A finding to record: the change that caused an alert, the cause in words, or how it was resolved. */
 export interface NewFinding {
   cause_change?: string;
@@ -1088,7 +1124,7 @@ export async function fetchReplay(
       return { state: 'failed', reason: `The server answered ${String(changesResponse.status)}` };
     }
     const { changes } = changeListSchema.parse(await changesResponse.json());
-    return { state: 'loaded', replay, changes, gaps, health: true };
+    return { state: 'loaded', replay, changes, gaps, health: true, demo: true };
   } catch (error) {
     if (error instanceof HttpError) return { state: 'failed', reason: error.message };
     if (error instanceof z.ZodError) {

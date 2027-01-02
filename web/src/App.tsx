@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react';
 import { AgentScreen } from './AgentScreen.tsx';
 import { AlertsScreen } from './AlertsScreen.tsx';
 import { ChangesScreen } from './ChangesScreen.tsx';
+import { IncidentsScreen } from './IncidentsScreen.tsx';
 import { Logo } from './Logo.tsx';
 import { type Me, useMe } from './me.ts';
 import { type ReplayStart, ReplayScreen } from './ReplayScreen.tsx';
@@ -13,6 +14,7 @@ const screens = [
   { id: 'replay', label: 'Replay', section: 'Now' },
   { id: 'alerts', label: 'Alerts', section: 'Now' },
   { id: 'changes', label: 'Changes', section: 'History' },
+  { id: 'incidents', label: 'Incidents', section: 'History' },
   { id: 'agent', label: 'Ask an agent', section: 'History' },
   { id: 'sources', label: 'Sources', section: 'Setup' },
 ] as const;
@@ -22,6 +24,7 @@ const ICONS: Record<ScreenId, string> = {
   replay: 'M3 4.5h5v4H3zM12 4.5h5v4h-5zM7.5 12.5h5v4h-5zM5.5 8.5v2h9v-2M10 10.5v2',
   alerts: 'M10 3a5 5 0 0 0-5 5v3l-1.5 3h13L15 11V8a5 5 0 0 0-5-5zM8 16a2 2 0 0 0 4 0',
   changes: 'M4 5h12M4 10h12M4 15h8',
+  incidents: 'M4 5h12v11H4zM4 8.5h12M7.5 3v3.5M12.5 3v3.5',
   agent: 'M4 4h12v9H9l-4 3v-3H4z',
   sources: 'M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v2',
 };
@@ -57,8 +60,8 @@ export function App() {
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
   return (
-    <div className="grid h-dvh grid-cols-1 grid-rows-[52px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[52px_minmax(0,1fr)]">
-      <aside className="bg-side border-line flex min-h-0 flex-col gap-3 px-2.5 py-3 max-md:row-start-3 max-md:border-t max-md:p-1 md:row-span-2 md:border-r">
+    <div className="grid h-dvh grid-cols-1 print:block print:h-auto grid-rows-[52px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[52px_minmax(0,1fr)]">
+      <aside className="bg-side border-line flex print:hidden min-h-0 flex-col gap-3 px-2.5 py-3 max-md:row-start-3 max-md:border-t max-md:p-1 md:row-span-2 md:border-r">
         <div className="flex items-center gap-2.5 px-2 max-md:hidden">
           <Logo size={24} />
           <span className="text-title font-semibold">Tidemark</span>
@@ -96,7 +99,7 @@ export function App() {
         </nav>
         <Clusters sidebar={sidebar} health={health} />
       </aside>
-      <header className="border-line flex min-w-0 items-center justify-between gap-3 border-b px-4">
+      <header className="border-line flex min-w-0 print:hidden items-center justify-between gap-3 border-b px-4">
         <h1 className="text-title m-0 flex items-center gap-2 font-semibold">
           <span className="md:hidden">
             <Logo size={22} />
@@ -144,10 +147,17 @@ export function App() {
           />
         </main>
       ) : (
-        <main className="min-h-0 overflow-auto max-md:row-start-2">
+        <main className="min-h-0 overflow-auto max-md:row-start-2 print:overflow-visible">
           {screen === 'changes' ? (
             <ChangesScreen
               onReplay={(start) => {
+                setReplayStart(({ key }) => ({ start, key: key + 1 }));
+                open('replay');
+              }}
+            />
+          ) : screen === 'incidents' ? (
+            <IncidentsScreen
+              onOpen={(start) => {
                 setReplayStart(({ key }) => ({ start, key: key + 1 }));
                 open('replay');
               }}

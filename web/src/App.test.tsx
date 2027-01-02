@@ -743,6 +743,64 @@ describe('Replay screen', () => {
     });
   });
 
+  it('puts a month of incidents on a calendar, and prints a report of them', async () => {
+    const now = new Date();
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const at = (minutes: number) => new Date(midnight + minutes * 60_000).toISOString();
+    const pool = change({
+      id: 'c1',
+      service: 'orders',
+      summary: 'ConfigMap orders-config: pool 20 → 2',
+    });
+    const alert = (id: number, from: number, to: number) => ({
+      id,
+      source: 'alertmanager',
+      name: `Orders${String(id)}`,
+      summary: `Orders alert ${String(id)}`,
+      service: 'orders',
+      started_at: at(from),
+      ended_at: at(to),
+    });
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      [alert(7, 0, 25), alert(8, 10, 20)],
+      [{ change_set_id: 'set-1', score: 71, late: false, reasons: [], changes: [pool] }],
+    );
+    const print = vi.fn();
+    vi.stubGlobal('print', print);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Incidents/ }));
+    const calendar = await screen.findByRole('table', { name: 'Calendar' });
+    expect(asked()).toContain(
+      `/v1/alerts?${new URLSearchParams({
+        since: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(),
+        until: new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString(),
+      }).toString()}`,
+    );
+    // The two overlapping alerts make one incident.
+    fireEvent.click(within(calendar).getByRole('button', { name: /^orders/ }));
+    const incident = screen.getByRole('region', { name: 'Incident' });
+    expect(incident).toHaveTextContent('after 25 min');
+    expect(incident).toHaveTextContent('Orders alert 7');
+    expect(incident).toHaveTextContent('Orders alert 8');
+    expect(
+      await within(incident).findByText('ConfigMap orders-config: pool 20 → 2'),
+    ).toBeInTheDocument();
+    expect(
+      within(incident).getByRole('region', { name: 'Cause and resolution' }),
+    ).toBeInTheDocument();
+
+    const report = screen.getByRole('region', { name: 'Report' });
+    expect(report).toHaveTextContent('1 incident. 0 with a recorded cause');
+    expect(report).toHaveTextContent('Likely: ConfigMap orders-config: pool 20 → 2');
+    fireEvent.click(screen.getByRole('button', { name: 'Print or save as PDF' }));
+    expect(print).toHaveBeenCalled();
+  });
+
   it('shows a failing workload from the health an agent reported', async () => {
     const now = new Date();
     const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();

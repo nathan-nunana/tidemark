@@ -16,6 +16,7 @@ import {
   type Replay,
   type ReplayEvent,
   eventsOf,
+  findingCause,
   fitWindow,
   ms,
   nodeForSet,
@@ -335,34 +336,22 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
   );
 }
 
-/** The summary of the change a finding names, else its id. */
-function causeWords(
-  finding: Finding,
-  causes: readonly Cause[],
-  changes: readonly Change[],
-): string | undefined {
-  if (finding.cause_change === undefined) return finding.cause;
-  const change = [...causes.flatMap((c) => c.changes), ...changes].find(
-    (c) => c.id === finding.cause_change,
-  );
-  const named = change?.summary ?? `Change ${finding.cause_change}`;
-  return finding.cause === undefined ? named : `${named}. ${finding.cause}`;
-}
-
 /**
  * What people or agents recorded about the alert afterwards, the latest
  * first, and a form to record what caused it and how it was resolved.
  */
-function WhatHappened({
+export function WhatHappened({
   alertId,
   recorded,
   causes,
   changes,
+  onSaved,
 }: {
   alertId: number;
   recorded: Finding | undefined;
   causes: readonly Cause[];
   changes: readonly Change[];
+  onSaved?: (finding: Finding) => void;
 }) {
   const [finding, setFinding] = useState(recorded);
   const [editing, setEditing] = useState(false);
@@ -377,7 +366,7 @@ function WhatHappened({
   const [resolution, setResolution] = useState(finding?.resolution ?? '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
-  const said = finding ? causeWords(finding, causes, changes) : undefined;
+  const said = finding ? findingCause(finding, causes, changes) : undefined;
 
   const save = async () => {
     const next: NewFinding = {
@@ -390,6 +379,7 @@ function WhatHappened({
     setSaving(false);
     if (result.ok) {
       setFinding(result.finding);
+      onSaved?.(result.finding);
       setEditing(false);
       setError(undefined);
     } else {
@@ -429,7 +419,7 @@ function WhatHappened({
           </dl>
         ) : (
           <p className="text-t3 m-0">
-            Nobody has recorded what caused this or how it was resolved yet. The ranking above is a
+            Nobody has recorded what caused this or how it was resolved yet. The likely cause is a
             guess from what changed; record what you found so later checks start from it.
           </p>
         ))}
