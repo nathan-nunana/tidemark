@@ -57,6 +57,8 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
   });
   const causes = useAllCauses(incidents.map((i) => i.id));
   const [picked, setPicked] = useState<number>();
+  /** The day whose every incident shows, when it has more than fit. */
+  const [opened, setOpened] = useState<string>();
   const incident = incidents.find((i) => i.id === picked);
   const monthStart = new Date(shown.year, shown.month, 1).getTime();
   const name = monthFormat.format(monthStart);
@@ -65,6 +67,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
     const next = new Date(shown.year, shown.month + by, 1);
     setShown({ year: next.getFullYear(), month: next.getMonth() });
     setPicked(undefined);
+    setOpened(undefined);
   };
   // An incident that began before the month shows on its first day.
   const startsOn = (i: Incident) => new Date(Math.max(i.from, monthStart)).toDateString();
@@ -109,30 +112,15 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
                       >
                         {day.getDate()}
                       </span>
-                      <ul className="m-0 mt-1 grid list-none gap-1 p-0">
-                        {incidents
-                          .filter((i) => startsOn(i) === day.toDateString())
-                          .map((i) => (
-                            <li key={i.id}>
-                              <button
-                                type="button"
-                                aria-pressed={i.id === picked}
-                                onClick={() => {
-                                  setPicked(i.id);
-                                }}
-                                className="bg-tile hover:bg-hover aria-pressed:bg-tint aria-pressed:text-accent grid w-full min-w-0 rounded-md px-1.5 py-0.5 text-left"
-                              >
-                                <span className="truncate font-medium">{i.service}</span>
-                                <span className="text-t3 truncate tabular-nums">
-                                  {formatClock(iso(i.from))}
-                                  {i.to === undefined && (
-                                    <span className="text-failing font-semibold"> firing</span>
-                                  )}
-                                </span>
-                              </button>
-                            </li>
-                          ))}
-                      </ul>
+                      <DayIncidents
+                        incidents={incidents.filter((i) => startsOn(i) === day.toDateString())}
+                        picked={picked}
+                        open={opened === day.toDateString()}
+                        onPick={setPicked}
+                        onOpen={(open) => {
+                          setOpened(open ? day.toDateString() : undefined);
+                        }}
+                      />
                     </>
                   )}
                 </td>
@@ -176,6 +164,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
               onClick={() => {
                 setShown({ year: today.getFullYear(), month: today.getMonth() });
                 setPicked(undefined);
+                setOpened(undefined);
               }}
               className="hover:bg-hover text-accent min-h-8 rounded-lg px-2.5 font-semibold"
             >
@@ -214,6 +203,69 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
         <Report month={name} incidents={incidents} causes={causes} printed={today} />
       )}
     </>
+  );
+}
+
+/** A day with more incidents than this shows one fewer and a button for the rest. */
+const FITS = 3;
+
+/** A day's incidents, one line each, with the overflow behind a button. */
+function DayIncidents({
+  incidents,
+  picked,
+  open,
+  onPick,
+  onOpen,
+}: {
+  incidents: Incident[];
+  picked: number | undefined;
+  open: boolean;
+  onPick: (id: number) => void;
+  onOpen: (open: boolean) => void;
+}) {
+  if (incidents.length === 0) return null;
+  const shown = open || incidents.length <= FITS ? incidents : incidents.slice(0, FITS - 1);
+  const rest = incidents.length - shown.length;
+  return (
+    <ul className="@container m-0 mt-1 grid list-none grid-cols-[minmax(0,1fr)] gap-0.5 p-0">
+      {shown.map((i) => (
+        <li key={i.id}>
+          <button
+            type="button"
+            aria-pressed={i.id === picked}
+            title={`${i.service}, ${formatClock(iso(i.from))}`}
+            onClick={() => {
+              onPick(i.id);
+            }}
+            className="bg-tile hover:bg-hover aria-pressed:bg-tint aria-pressed:text-accent flex w-full min-w-0 items-baseline gap-1.5 rounded px-1.5 py-px text-left text-[12px]"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">{i.service}</span>
+            {i.to === undefined ? (
+              <span className="text-failing shrink-0 font-semibold">firing</span>
+            ) : (
+              // In a narrow cell the name keeps the room; the time is in the title and the detail.
+              <span className="text-t3 shrink-0 tabular-nums @max-[7rem]:hidden">
+                {formatClock(iso(i.from))}
+              </span>
+            )}
+          </button>
+        </li>
+      ))}
+      {incidents.length > FITS && (
+        <li>
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => {
+              onOpen(!open);
+            }}
+            className="text-accent hover:bg-hover w-full rounded px-1.5 py-px text-left text-[12px] font-semibold"
+          >
+            {open ? 'Show fewer' : `${String(rest)} more`}
+          </button>
+        </li>
+      )}
+    </ul>
   );
 }
 

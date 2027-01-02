@@ -801,6 +801,39 @@ describe('Replay screen', () => {
     expect(print).toHaveBeenCalled();
   });
 
+  it('keeps a busy day to a few lines and opens the rest on request', async () => {
+    const now = new Date();
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const at = (minutes: number) => new Date(midnight + minutes * 60_000).toISOString();
+    // Five services, each alerting on its own, make five incidents on one day.
+    const alerts = [0, 1, 2, 3, 4].map((n) => ({
+      id: n + 1,
+      source: 'alertmanager',
+      name: `Down${String(n)}`,
+      summary: `Service ${String(n)} down`,
+      service: `svc-${String(n)}`,
+      started_at: at(n * 10),
+      ended_at: at(n * 10 + 5),
+    }));
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      alerts,
+      [],
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Incidents/ }));
+    const calendar = await screen.findByRole('table', { name: 'Calendar' });
+    expect(within(calendar).getAllByRole('button', { name: /^svc-/ })).toHaveLength(2);
+    fireEvent.click(within(calendar).getByRole('button', { name: '3 more' }));
+    expect(within(calendar).getAllByRole('button', { name: /^svc-/ })).toHaveLength(5);
+    fireEvent.click(within(calendar).getByRole('button', { name: 'Show fewer' }));
+    expect(within(calendar).getAllByRole('button', { name: /^svc-/ })).toHaveLength(2);
+  });
+
   it('shows a failing workload from the health an agent reported', async () => {
     const now = new Date();
     const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();

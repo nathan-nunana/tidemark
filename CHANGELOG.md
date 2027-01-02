@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The Incidents calendar takes less room: each incident is one line, and a day with more than three shows two and a **more** button for the rest, so a busy day no longer stretches its week.
+
 ## [0.5.0] - 2027-01-02
 
 ### Added

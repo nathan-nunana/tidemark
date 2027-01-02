@@ -1,6 +1,6 @@
 # Incidents
 
-Incidents puts a month of alerts on a calendar, for looking back and for telling people outside the team what happened. Alerts on one service whose firing times overlap count as one incident, so an outage that sets off three alerts shows once. Each incident sits on the day it started, or on the month's first day if it began the month before, with its start time; one still firing says **firing**. The arrows move between months, back as far as the server keeps alerts.
+Incidents puts a month of alerts on a calendar, for looking back and for telling people outside the team what happened. Alerts on one service whose firing times overlap count as one incident, so an outage that sets off three alerts shows once. Each incident sits on the day it started, or on the month's first day if it began the month before, on one line with its start time; one still firing says **firing** in place of the time. A day with more than three incidents shows the first two and a **more** button that opens the rest. The arrows move between months, back as far as the server keeps alerts.
 
 Pick an incident to see:
 
