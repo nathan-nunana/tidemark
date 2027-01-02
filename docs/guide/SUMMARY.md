@@ -9,6 +9,7 @@
 - [Replay](use/replay.md)
 - [Alerts](use/alerts.md)
 - [Changes](use/changes.md)
+- [Incidents](use/incidents.md)
 - [Likely causes](use/causes.md)
 - [Sources](use/sources.md)
 - [Ask an agent](use/ask-an-agent.md)

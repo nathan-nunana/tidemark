@@ -28,4 +28,20 @@ Upgrade the server with the new teams file as in [sign-in and teams](install/eks
 }
 ```
 
+## Recording what caused an alert
+
+An agent only reads unless its teams file entry says `record: true`. With it, the `record_finding` tool saves what caused an alert it can see, as the change id or in words, and how it was resolved. Each finding is kept with the agent's name, as `agent:<name>`, beside the ones people record on the Alerts screen, and the latest one shows there, in the alert list and in `changes_before_alert`. It never changes anything in the systems Tidemark watches.
+
+```yaml
+agents:
+  - name: holmes
+    token_sha256: <the SHA-256>
+    teams: [payments]
+    record: true
+```
+
+Turn it on for agents you trust to record what people confirmed, not what they guess.
+
+## From a terminal
+
 `tm changes` and `tm causes` read with the same token from a terminal, for example `tm changes --ns payments --since 2h`. An agent sees what its teams see and is never an admin. Check it: ask the agent which changes came before the last alert. Its answer names the changes Replay ranks first, and an admin sees the question, the reads it made and what each answered on the Ask an agent screen.

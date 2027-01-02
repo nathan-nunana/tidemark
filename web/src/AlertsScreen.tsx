@@ -11,12 +11,16 @@ import {
   type Alert,
   type Cause,
   type CausesState,
+  type Finding,
+  type NewFinding,
   type Replay,
   type ReplayEvent,
   eventsOf,
+  findingCause,
   fitWindow,
   ms,
   nodeForSet,
+  recordFinding,
   statusAt,
   useAllCauses,
   useReplay,
@@ -217,6 +221,15 @@ function AlertDetail({
 
         <Answer alert={alert} causes={causes} />
 
+        {alert.id !== undefined && (
+          <WhatHappened
+            alertId={alert.id}
+            recorded={alert.finding}
+            causes={causes?.state === 'loaded' ? causes.causes : []}
+            changes={changes}
+          />
+        )}
+
         <Spread
           events={events}
           names={new Map(replay.services.map((s) => [s.id, s.name]))}
@@ -319,6 +332,179 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
       className="bg-panel border-line rounded-2xl border px-5 py-4"
     >
       {body}
+    </section>
+  );
+}
+
+/**
+ * What people or agents recorded about the alert afterwards, the latest
+ * first, and a form to record what caused it and how it was resolved.
+ */
+export function WhatHappened({
+  alertId,
+  recorded,
+  causes,
+  changes,
+  onSaved,
+}: {
+  alertId: number;
+  recorded: Finding | undefined;
+  causes: readonly Cause[];
+  changes: readonly Change[];
+  onSaved?: (finding: Finding) => void;
+}) {
+  const [finding, setFinding] = useState(recorded);
+  const [editing, setEditing] = useState(false);
+  const picks = causes.slice(0, 5).flatMap((c) => {
+    const change = lead(c);
+    return change ? [change] : [];
+  });
+  const [cause, setCause] = useState<string>(
+    () => finding?.cause_change ?? (finding?.cause === undefined ? '' : 'other'),
+  );
+  const [words, setWords] = useState(finding?.cause ?? '');
+  const [resolution, setResolution] = useState(finding?.resolution ?? '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const said = finding ? findingCause(finding, causes, changes) : undefined;
+
+  const save = async () => {
+    const next: NewFinding = {
+      ...(cause !== '' && cause !== 'other' ? { cause_change: cause } : {}),
+      ...(cause === 'other' && words.trim() !== '' ? { cause: words.trim() } : {}),
+      ...(resolution.trim() === '' ? {} : { resolution: resolution.trim() }),
+    };
+    setSaving(true);
+    const result = await recordFinding(alertId, next);
+    setSaving(false);
+    if (result.ok) {
+      setFinding(result.finding);
+      onSaved?.(result.finding);
+      setEditing(false);
+      setError(undefined);
+    } else {
+      setError(result.reason);
+    }
+  };
+
+  return (
+    <section
+      aria-label="Cause and resolution"
+      className="bg-panel border-line grid gap-3 rounded-2xl border px-5 py-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-title m-0 font-semibold">Cause and resolution</h3>
+        {!editing && (
+          <button
+            type="button"
+            onClick={() => {
+              setEditing(true);
+            }}
+            className="border-line hover:bg-hover min-h-8 rounded-lg border px-3 font-medium"
+          >
+            Record what happened
+          </button>
+        )}
+      </div>
+      {!editing &&
+        (finding ? (
+          <dl className="m-0 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">
+            <dt className="text-t3">Cause</dt>
+            <dd className="m-0">{said ?? 'Not recorded'}</dd>
+            <dt className="text-t3">Resolution</dt>
+            <dd className="m-0">{finding.resolution ?? 'Not recorded'}</dd>
+            <dd className="text-t3 col-span-2 m-0">
+              Recorded by {finding.recorded_by}, {formatWhen(finding.recorded_at)}
+            </dd>
+          </dl>
+        ) : (
+          <p className="text-t3 m-0">
+            Nobody has recorded what caused this or how it was resolved yet. The likely cause is a
+            guess from what changed; record what you found so later checks start from it.
+          </p>
+        ))}
+      {editing && (
+        <form
+          className="grid gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <fieldset className="m-0 grid gap-1.5 border-0 p-0">
+            <legend className="text-t2 mb-1.5 font-medium">What caused it</legend>
+            {[
+              ...picks.map((change) => ({ value: change.id, label: change.summary })),
+              { value: 'other', label: 'Something else' },
+              { value: '', label: 'Not known yet' },
+            ].map((option) => (
+              <label key={option.value} className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name={`cause-${String(alertId)}`}
+                  value={option.value}
+                  checked={cause === option.value}
+                  onChange={() => {
+                    setCause(option.value);
+                  }}
+                  className="accent-accent"
+                />
+                {option.label}
+              </label>
+            ))}
+          </fieldset>
+          {cause === 'other' && (
+            <label className="grid gap-1">
+              <span className="text-t2 font-medium">The cause in words</span>
+              <textarea
+                value={words}
+                maxLength={2000}
+                rows={2}
+                onChange={(e) => {
+                  setWords(e.target.value);
+                }}
+                className="bg-surface border-line rounded-lg border px-2.5 py-1.5"
+              />
+            </label>
+          )}
+          <label className="grid gap-1">
+            <span className="text-t2 font-medium">How it was resolved</span>
+            <textarea
+              value={resolution}
+              maxLength={2000}
+              rows={3}
+              onChange={(e) => {
+                setResolution(e.target.value);
+              }}
+              className="bg-surface border-line rounded-lg border px-2.5 py-1.5"
+            />
+          </label>
+          {error !== undefined && (
+            <p role="alert" className="text-failing m-0">
+              Could not save: {error}
+            </p>
+          )}
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              disabled={saving}
+              className="bg-accent text-on-accent min-h-8 rounded-lg px-3 font-semibold disabled:opacity-60"
+            >
+              {saving ? 'Saving' : 'Save'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditing(false);
+                setError(undefined);
+              }}
+              className="hover:bg-hover min-h-8 rounded-lg px-3 font-medium"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
     </section>
   );
 }

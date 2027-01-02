@@ -19,6 +19,7 @@ import {
   replayFromChanges,
   statusAt,
   upstreamOf,
+  windowFor,
   withOwners,
 } from './replay.ts';
 import { change } from './test-changes.ts';
@@ -706,5 +707,21 @@ describe('replayFromChanges with alerts', () => {
     );
     expect(alertAt(both, ms('2026-12-30T03:55:00Z'))?.id).toBe(2);
     expect(alertAt(both, ms('2026-12-30T03:10:00Z'))?.id).toBe(1);
+  });
+});
+
+describe('windowFor', () => {
+  const now = Date.parse('2027-01-02T12:00:00Z');
+  const hours = (n: number) => n * 60 * 60 * 1000;
+
+  it('is the last 2 hours without a moment, or for one inside them', () => {
+    const live = { from: now - hours(2), to: now };
+    expect(windowFor(undefined, now)).toEqual(live);
+    expect(windowFor(now - hours(1), now)).toEqual(live);
+  });
+
+  it('centres 2 hours on an older moment', () => {
+    const at = Date.parse('2026-12-28T09:30:00Z');
+    expect(windowFor(at, now)).toEqual({ from: at - hours(1), to: at + hours(1) });
   });
 });

@@ -172,6 +172,22 @@ impl Reader {
             Self::User { access, .. } => access.admin,
         }
     }
+    /// Whether they may record what caused an alert and how it was resolved.
+    pub fn may_record(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::User { access, .. } => access.record,
+        }
+    }
+
+    /// Who a finding is recorded as: the reader's name, or `unknown` at the
+    /// machine itself, where nobody signed in.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Local => "unknown",
+            Self::User { name, .. } => name,
+        }
+    }
 }
 
 impl Oidc {
@@ -292,7 +308,7 @@ impl Oidc {
     /// `Origin` is the public URL's, or without one, `Sec-Fetch-Site` says
     /// same-origin. A client that sends neither isn't a browser, and can't
     /// carry a user's cookie from another site.
-    fn posted_from_here(&self, headers: &HeaderMap) -> bool {
+    pub fn posted_from_here(&self, headers: &HeaderMap) -> bool {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         match (header("origin"), header("sec-fetch-site")) {
             (Some(origin), _) => origin == self.origin,

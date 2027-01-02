@@ -1,10 +1,12 @@
-//! `POST /v1/alerts`, where Alertmanager and Grafana send alerts, and
-//! `GET /v1/alerts`, the alerts firing in a window, for the Replay screen.
+//! `POST /v1/alerts`, where Alertmanager and Grafana send alerts,
+//! `GET /v1/alerts`, the alerts firing in a window, for the Replay screen,
+//! and `/v1/alerts/{id}/findings`, what people and agents recorded about an
+//! alert afterwards.
 //!
 //! Grafana's webhook sends Alertmanager's format with a few more fields, so
 //! one shape reads both. Only the labels ranking reads are kept.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr};
 
 use axum::{
     Extension, Json, Router,
@@ -12,20 +14,21 @@ use axum::{
         DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection,
         rejection::PathRejection, rejection::QueryRejection,
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use ulid::Ulid;
 
 use super::{ApiError, changes::window, ingest::bearer_matches};
 use crate::{
     app::AppState,
     auth::{self, Reader},
     ranking::Cause,
-    store::{Alert, StoredAlert},
+    store::{Alert, Finding, StoredAlert},
     teams::Scope,
 };
 
@@ -34,6 +37,8 @@ const MAX_ALERTS: usize = 1000;
 pub(super) const MAX_NAME_BYTES: usize = 253;
 pub(super) const MAX_SUMMARY_CHARS: usize = 1024;
 const MAX_URL_BYTES: usize = 2048;
+/// The longest cause or resolution someone may write.
+const MAX_FINDING_CHARS: usize = 2000;
 /// Labels that can name the service an alert is about, in order.
 const SERVICE_LABELS: [&str; 3] = ["service", "app_kubernetes_io_name", "app"];
 /// Prometheus Operator labels every series it scrapes with the target's
@@ -59,6 +64,10 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             get(list).layer(reader()).merge(receive(state)),
         )
         .route("/v1/alerts/{id}/causes", get(causes).layer(reader()))
+        .route(
+            "/v1/alerts/{id}/findings",
+            get(findings).post(record_finding).layer(reader()),
+        )
 }
 
 fn receive(state: &AppState) -> axum::routing::MethodRouter<AppState> {
@@ -266,6 +275,35 @@ pub(super) struct Listed {
         skip_serializing_if = "Option::is_none"
     )]
     ended_at: Option<OffsetDateTime>,
+    /// The latest finding recorded about it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finding: Option<ShownFinding>,
+}
+
+/// A finding as the API gives it.
+#[derive(Debug, Serialize)]
+pub(super) struct ShownFinding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause_change: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<String>,
+    recorded_by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    recorded_at: OffsetDateTime,
+}
+
+impl From<Finding> for ShownFinding {
+    fn from(finding: Finding) -> Self {
+        Self {
+            cause_change: finding.cause_change,
+            cause: finding.cause,
+            resolution: finding.resolution,
+            recorded_by: finding.recorded_by,
+            recorded_at: finding.recorded_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -289,9 +327,18 @@ async fn list(
         return Ok(Json(AlertList { alerts: Vec::new() }));
     }
     let stored = state.store.alerts_between(since, until, scope).await?;
-    let alerts = super::at_most(stored, crate::store::MAX_ALERTS, "alerts")?
+    let stored = super::at_most(stored, crate::store::MAX_ALERTS, "alerts")?;
+    let ids: Vec<i64> = stored.iter().map(|alert| alert.id).collect();
+    let mut findings = state.store.latest_findings(&ids).await?;
+    let alerts = stored
         .into_iter()
-        .map(listed)
+        .map(|alert| {
+            let finding = findings.remove(&alert.id).map(ShownFinding::from);
+            Listed {
+                finding,
+                ..listed(alert)
+            }
+        })
         .collect();
     Ok(Json(AlertList { alerts }))
 }
@@ -328,12 +375,142 @@ async fn causes(
         .ranking
         .rank_stored(&state.store, &stored.alert, scope, &state.services)
         .await?;
+    let finding = state
+        .store
+        .findings(id)
+        .await?
+        .into_iter()
+        .next()
+        .map(ShownFinding::from);
     Ok(Json(Ranked {
-        alert: listed(stored),
+        alert: Listed {
+            finding,
+            ..listed(stored)
+        },
         since,
         until,
         causes,
     }))
+}
+
+/// An alert the reader can see, or 404 as if it didn't exist.
+async fn visible_alert(
+    state: &AppState,
+    reader: &Reader,
+    id: i64,
+) -> Result<StoredAlert, ApiError> {
+    state
+        .store
+        .alert(id)
+        .await?
+        .filter(|stored| visible(reader.scope(), &stored.alert))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no alert with that id"))
+}
+
+#[derive(Debug, Serialize)]
+struct FindingList {
+    findings: Vec<ShownFinding>,
+}
+
+/// Every finding recorded about an alert, latest first.
+async fn findings(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+    id: Result<Path<i64>, PathRejection>,
+) -> Result<Json<FindingList>, ApiError> {
+    let Path(id) = id.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    visible_alert(&state, &reader, id).await?;
+    let findings = state.store.findings(id).await?;
+    Ok(Json(FindingList {
+        findings: findings.into_iter().map(ShownFinding::from).collect(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewFinding {
+    cause_change: Option<String>,
+    cause: Option<String>,
+    resolution: Option<String>,
+}
+
+/// Records what caused an alert and how it was resolved, as the reader.
+/// Earlier findings stay, so the history of what was thought is kept.
+async fn record_finding(
+    State(state): State<AppState>,
+    Extension(reader): Extension<Reader>,
+    headers: HeaderMap,
+    id: Result<Path<i64>, PathRejection>,
+    body: Result<Json<NewFinding>, JsonRejection>,
+) -> Result<(StatusCode, Json<ShownFinding>), ApiError> {
+    let Path(id) = id.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let Json(body) = body.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    // A session rides along with any request the browser makes, so a post
+    // must come from Tidemark's own pages. An agent's token doesn't.
+    let session = matches!(reader, Reader::User { agent: false, .. });
+    if session
+        && !state
+            .oidc
+            .as_deref()
+            .is_some_and(|oidc| oidc.posted_from_here(&headers))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a finding must be recorded from Tidemark's own pages",
+        ));
+    }
+    if !reader.may_record() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this agent may not record findings; the teams file allows it with record: true",
+        ));
+    }
+    visible_alert(&state, &reader, id).await?;
+    let text = |field: Option<String>, name: &str| -> Result<Option<String>, ApiError> {
+        let field = field
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if field
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > MAX_FINDING_CHARS)
+        {
+            return Err(ApiError::bad_request(format!(
+                "{name} is longer than {MAX_FINDING_CHARS} characters"
+            )));
+        }
+        Ok(field)
+    };
+    let cause = text(body.cause, "cause")?;
+    let resolution = text(body.resolution, "resolution")?;
+    let cause_change = match body.cause_change.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(change) => {
+            // Only a change the reader can see can be named as the cause.
+            let ulid = Ulid::from_str(change)
+                .map_err(|_| ApiError::bad_request(format!("{change} is not a valid change id")))?;
+            state
+                .store
+                .change(ulid)
+                .await?
+                .filter(|found| reader.scope().allows(found))
+                .ok_or_else(|| ApiError::bad_request(format!("no change with id {ulid}")))?;
+            Some(ulid.to_string())
+        }
+    };
+    if cause_change.is_none() && cause.is_none() && resolution.is_none() {
+        return Err(ApiError::bad_request(
+            "give the change that caused it, the cause in words, or how it was resolved",
+        ));
+    }
+    let finding = Finding {
+        cause_change,
+        cause,
+        resolution,
+        recorded_by: reader.name().to_owned(),
+        recorded_at: OffsetDateTime::now_utc(),
+    };
+    state.store.record_finding(id, &finding).await?;
+    Ok((StatusCode::CREATED, Json(finding.into())))
 }
 
 pub(super) fn listed(StoredAlert { id, alert }: StoredAlert) -> Listed {
@@ -350,6 +527,7 @@ pub(super) fn listed(StoredAlert { id, alert }: StoredAlert) -> Listed {
         url: alert.url,
         started_at: alert.started_at,
         ended_at: alert.ended_at,
+        finding: None,
     }
 }
 
@@ -770,5 +948,260 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = send(state, get("/v1/alerts/x/causes", Some(&cookie))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A server with sign-in whose payments team sees the payments
+    /// namespace, two agents, a change in payments and one in search, and
+    /// an alert in each namespace. Returns the alert ids and change ids, in
+    /// that order.
+    async fn with_findings() -> (AppState, [i64; 2], [String; 2]) {
+        let mut state = state().await;
+        let teams: Teams = serde_norway::from_str(&format!(
+            "teams:\n  - {{name: payments, groups: [payments-eng], clusters: {{prod: [payments]}}}}\n\
+             agents:\n  - {{name: reader, token_sha256: {}, teams: [payments]}}\n\
+             \x20 - {{name: writer, token_sha256: {}, teams: [payments], record: true}}\n",
+            crate::auth::token_hash("reader-token"),
+            crate::auth::token_hash("writer-token"),
+        ))
+        .unwrap();
+        state.oidc = Some(Arc::new(offline(teams, "https://tm.example.com/")));
+        let change = |namespace: &str, raw_ref: &str| {
+            let mut change =
+                crate::store::tests::incoming(tidemark_core::Source::Kubernetes, raw_ref, None);
+            change.target.cluster = Some("prod".into());
+            change.target.namespace = Some(namespace.into());
+            change
+        };
+        state
+            .store
+            .ingest(
+                vec![change("payments", "mine"), change("search", "theirs")],
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+        let mine = incoming(
+            "firing",
+            &json!({"alertname": "Mine", "cluster": "prod", "namespace": "payments"}),
+        );
+        let mut other = incoming(
+            "firing",
+            &json!({"alertname": "Other", "cluster": "prod", "namespace": "search"}),
+        );
+        other["fingerprint"] = json!("other");
+        send(
+            state.clone(),
+            post(Some("alerts"), &json!({"alerts": [mine, other]})),
+        )
+        .await;
+        let all = |ids: Vec<(String, i64)>, first: &str| {
+            ids.iter()
+                .find(|(key, _)| key == first)
+                .map(|(_, id)| *id)
+                .unwrap()
+        };
+        let stored = state
+            .store
+            .alerts_between(
+                OffsetDateTime::UNIX_EPOCH,
+                OffsetDateTime::now_utc(),
+                &Scope::All,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<(String, i64)> = stored
+            .iter()
+            .map(|stored| (stored.alert.name.clone(), stored.id))
+            .collect();
+        let alerts = [all(ids.clone(), "Mine"), all(ids, "Other")];
+        let changes = state
+            .store
+            .changes_between(
+                OffsetDateTime::UNIX_EPOCH,
+                OffsetDateTime::now_utc() + time::Duration::minutes(1),
+                &Scope::All,
+            )
+            .await
+            .unwrap();
+        let change_id = |raw_ref: &str| {
+            changes
+                .iter()
+                .find(|change| change.raw_ref == raw_ref)
+                .map(|change| change.id.to_string())
+                .unwrap()
+        };
+        (state, alerts, [change_id("mine"), change_id("theirs")])
+    }
+
+    fn record(id: i64, auth: (&str, &str), origin: Option<&str>, body: &Value) -> Request<Body> {
+        let mut request = Request::post(format!("/v1/alerts/{id}/findings"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(auth.0, auth.1);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn people_record_what_caused_an_alert_and_the_latest_shows() {
+        let (state, [alert, _], [mine, _]) = with_findings().await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let me = (header::COOKIE.as_str(), cookie.as_str());
+        let here = Some("https://tm.example.com");
+
+        let (status, body) = send(
+            state.clone(),
+            record(
+                alert,
+                me,
+                here,
+                &json!({"cause_change": mine, "resolution": "  Rolled back  "}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["recorded_by"], "ana@example.com");
+        assert_eq!(body["resolution"], "Rolled back", "trimmed");
+        let (status, body) = send(
+            state.clone(),
+            record(
+                alert,
+                me,
+                here,
+                &json!({"cause": "The pool size in a ConfigMap"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        let (status, body) = send(
+            state.clone(),
+            get(&format!("/v1/alerts/{alert}/findings"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let causes: Vec<&Value> = body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["cause"])
+            .collect();
+        assert_eq!(
+            causes,
+            [&json!("The pool size in a ConfigMap"), &Value::Null],
+            "latest first"
+        );
+
+        let mine_listed = listed_since_epoch(state.clone(), &cookie).await;
+        assert_eq!(
+            mine_listed[0]["finding"]["cause"],
+            "The pool size in a ConfigMap"
+        );
+        let (_, body) = send(
+            state,
+            get(&format!("/v1/alerts/{alert}/causes"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(
+            body["alert"]["finding"]["cause"],
+            "The pool size in a ConfigMap"
+        );
+    }
+
+    async fn listed_since_epoch(state: AppState, cookie: &str) -> Vec<Value> {
+        let until = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        let since = until - time::Duration::days(30);
+        let format = &time::format_description::well_known::Rfc3339;
+        let path = format!(
+            "/v1/alerts?since={}&until={}",
+            since.format(format).unwrap(),
+            until.format(format).unwrap()
+        );
+        let (status, body) = send(state, get(&path, Some(cookie))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["alerts"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_finding_comes_from_tidemarks_pages_and_says_something_the_reader_may_see() {
+        let (state, [alert, theirs_alert], [_, theirs]) = with_findings().await;
+        let cookie = session_cookie(&state, "ana@example.com", &["payments-eng"]).await;
+        let me = (header::COOKIE.as_str(), cookie.as_str());
+        let here = Some("https://tm.example.com");
+        let said = json!({"resolution": "Rolled back"});
+        for (request, status) in [
+            (
+                record(alert, me, Some("https://evil.example.com"), &said),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                record(alert, me, here, &json!({"cause": "   "})),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                record(alert, me, here, &json!({"cause_change": theirs})),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                record(alert, me, here, &json!({"cause_change": "nope"})),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                record(
+                    alert,
+                    me,
+                    here,
+                    &json!({"cause": "x".repeat(MAX_FINDING_CHARS + 1)}),
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                record(alert, me, here, &json!({"owner": "me"})),
+                StatusCode::BAD_REQUEST,
+            ),
+            (record(theirs_alert, me, here, &said), StatusCode::NOT_FOUND),
+        ] {
+            let (got, body) = send(state.clone(), request).await;
+            assert_eq!(got, status, "{body}");
+        }
+        let (_, body) = send(
+            state,
+            get(&format!("/v1/alerts/{alert}/findings"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(body["findings"], json!([]), "nothing was recorded");
+    }
+
+    #[tokio::test]
+    async fn only_agents_the_teams_file_allows_record_findings() {
+        let (state, [alert, _], _) = with_findings().await;
+        let said = json!({"cause": "A security group change"});
+        let bearer = |token: &str| format!("Bearer {token}");
+        let reader = bearer("reader-token");
+        let (status, body) = send(
+            state.clone(),
+            record(
+                alert,
+                (header::AUTHORIZATION.as_str(), &reader),
+                None,
+                &said,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let writer = bearer("writer-token");
+        let (status, body) = send(
+            state,
+            record(
+                alert,
+                (header::AUTHORIZATION.as_str(), &writer),
+                None,
+                &said,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["recorded_by"], "agent:writer");
     }
 }

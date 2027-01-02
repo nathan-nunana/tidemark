@@ -346,6 +346,9 @@ describe('Changes screen', () => {
 });
 
 describe('Replay screen', () => {
+  /** Every address Replay has fetched. */
+  const asked = () => vi.mocked(fetch).mock.calls.map(([url]) => url as string);
+
   const revoke = change({
     id: 'revoke',
     source: 'cloudtrail',
@@ -370,10 +373,19 @@ describe('Replay screen', () => {
   ) {
     vi.stubGlobal(
       'fetch',
-      vi.fn((url: string) => {
+      vi.fn((url: string, init?: RequestInit) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
+        if (url.endsWith('/findings') && init?.method === 'POST') {
+          const said = JSON.parse(init.body as string) as Record<string, unknown>;
+          return Promise.resolve(
+            Response.json(
+              { ...said, recorded_by: 'ana@example.com', recorded_at: '2026-12-30T12:00:00Z' },
+              { status: 201 },
+            ),
+          );
+        }
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
         if (url === '/v1/service-links') return Promise.resolve(Response.json({ links }));
@@ -625,6 +637,168 @@ describe('Replay screen', () => {
     expect(first).toHaveAttribute('aria-pressed', 'true');
     expect(first).toHaveTextContent('Changed orders, the service that alerted +50');
     expect(first).toHaveTextContent('Arrived late');
+  });
+
+  it('replays the 2 hours around an older moment, and goes back to now', async () => {
+    const hour = 60 * 60_000;
+    const at = new Date(Math.floor((Date.now() - 3 * 24 * hour) / 60_000) * 60_000).toISOString();
+    window.history.replaceState(null, '', `/?screen=replay&t=${at}`);
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
+      change({ id: 'old', service: 'orders', summary: 'ConfigMap orders-config', occurred_at: at }),
+    ]);
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    expect(slider).toHaveValue(String(ms(at)));
+    const since = new Date(ms(at) - hour).toISOString();
+    const until = new Date(ms(at) + hour + 1).toISOString();
+    expect(asked()).toContain(
+      `/v1/changes?${new URLSearchParams({ since, until, limit: '1000' }).toString()}`,
+    );
+    expect(asked()).toContain(`/v1/alerts?${new URLSearchParams({ since, until }).toString()}`);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to now' }));
+    await waitFor(() => {
+      expect(asked()).toContain('/v1/changes?since=2h&limit=1000');
+    });
+    expect(await screen.findByRole('slider', { name: 'Time in the incident' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Back to now' })).not.toBeInTheDocument();
+  });
+
+  it('goes to a time picked on Replay', async () => {
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [
+      change({ id: 'now', service: 'orders', summary: 'ConfigMap orders-config' }),
+    ]);
+    render(<App />);
+    const picker = await screen.findByLabelText('Go to a time');
+    fireEvent.change(picker, { target: { value: '2026-12-20T09:30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    const at = new Date('2026-12-20T09:30').getTime();
+    await waitFor(() => {
+      expect(asked()).toContain(
+        `/v1/alerts?${new URLSearchParams({
+          since: new Date(at - 60 * 60_000).toISOString(),
+          until: new Date(at + 60 * 60_000 + 1).toISOString(),
+        }).toString()}`,
+      );
+    });
+    expect(window.location.search).toContain(`t=${encodeURIComponent(new Date(at).toISOString())}`);
+  });
+
+  it('records what caused an alert and how it was resolved', async () => {
+    const firedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    const pool = change({
+      id: 'c1',
+      service: 'orders',
+      summary: 'ConfigMap orders-config: pool 20 → 2',
+    });
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      [
+        {
+          id: 7,
+          source: 'alertmanager',
+          name: 'OrdersDown',
+          summary: 'Orders is failing its health check',
+          service: 'orders',
+          started_at: firedAt,
+          finding: {
+            cause: 'Not sure yet',
+            recorded_by: 'agent:claude',
+            recorded_at: firedAt,
+          },
+        },
+      ],
+      [{ change_set_id: 'set-1', score: 71, late: false, reasons: [], changes: [pool] }],
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Alerts/ }));
+    const what = await screen.findByRole('region', { name: 'Cause and resolution' });
+    expect(what).toHaveTextContent('Not sure yet');
+    expect(what).toHaveTextContent('Recorded by agent:claude');
+
+    fireEvent.click(within(what).getByRole('button', { name: 'Record what happened' }));
+    fireEvent.click(
+      await within(what).findByRole('radio', { name: 'ConfigMap orders-config: pool 20 → 2' }),
+    );
+    fireEvent.change(within(what).getByLabelText('How it was resolved'), {
+      target: { value: 'Set the pool back to 20' },
+    });
+    fireEvent.click(within(what).getByRole('button', { name: 'Save' }));
+
+    // The form closes once the finding is saved, and shows what was recorded.
+    await within(what).findByRole('button', { name: 'Record what happened' });
+    expect(what).toHaveTextContent('Set the pool back to 20');
+    expect(what).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
+    expect(what).toHaveTextContent('Recorded by ana@example.com');
+    const posted = vi
+      .mocked(fetch)
+      .mock.calls.find(([url, init]) => url === '/v1/alerts/7/findings' && init?.method === 'POST');
+    expect(JSON.parse(posted?.[1]?.body as string)).toEqual({
+      cause_change: 'c1',
+      resolution: 'Set the pool back to 20',
+    });
+  });
+
+  it('puts a month of incidents on a calendar, and prints a report of them', async () => {
+    const now = new Date();
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const at = (minutes: number) => new Date(midnight + minutes * 60_000).toISOString();
+    const pool = change({
+      id: 'c1',
+      service: 'orders',
+      summary: 'ConfigMap orders-config: pool 20 → 2',
+    });
+    const alert = (id: number, from: number, to: number) => ({
+      id,
+      source: 'alertmanager',
+      name: `Orders${String(id)}`,
+      summary: `Orders alert ${String(id)}`,
+      service: 'orders',
+      started_at: at(from),
+      ended_at: at(to),
+    });
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      [alert(7, 0, 25), alert(8, 10, 20)],
+      [{ change_set_id: 'set-1', score: 71, late: false, reasons: [], changes: [pool] }],
+    );
+    const print = vi.fn();
+    vi.stubGlobal('print', print);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Incidents/ }));
+    const calendar = await screen.findByRole('table', { name: 'Calendar' });
+    expect(asked()).toContain(
+      `/v1/alerts?${new URLSearchParams({
+        since: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(),
+        until: new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString(),
+      }).toString()}`,
+    );
+    // The two overlapping alerts make one incident.
+    fireEvent.click(within(calendar).getByRole('button', { name: /^orders/ }));
+    const incident = screen.getByRole('region', { name: 'Incident' });
+    expect(incident).toHaveTextContent('after 25 min');
+    expect(incident).toHaveTextContent('Orders alert 7');
+    expect(incident).toHaveTextContent('Orders alert 8');
+    expect(
+      await within(incident).findByText('ConfigMap orders-config: pool 20 → 2'),
+    ).toBeInTheDocument();
+    expect(
+      within(incident).getByRole('region', { name: 'Cause and resolution' }),
+    ).toBeInTheDocument();
+
+    const report = screen.getByRole('region', { name: 'Report' });
+    expect(report).toHaveTextContent('1 incident. 0 with a recorded cause');
+    expect(report).toHaveTextContent('Likely: ConfigMap orders-config: pool 20 → 2');
+    fireEvent.click(screen.getByRole('button', { name: 'Print or save as PDF' }));
+    expect(print).toHaveBeenCalled();
   });
 
   it('shows a failing workload from the health an agent reported', async () => {

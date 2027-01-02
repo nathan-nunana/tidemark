@@ -7,11 +7,25 @@ import {
   changeListSchema,
   changeSchema,
   fetchGaps,
+  formatWhen,
   groupChangeSets,
   sourceLabels,
 } from './changes.ts';
 
 const iso = z.iso.datetime();
+
+/** What someone recorded about an alert afterwards. */
+const findingSchema = z.object({
+  /** The id of the change that caused it. */
+  cause_change: z.string().optional(),
+  /** The cause in words. */
+  cause: z.string().optional(),
+  resolution: z.string().optional(),
+  recorded_by: z.string(),
+  recorded_at: iso,
+});
+
+export type Finding = z.infer<typeof findingSchema>;
 
 const mapServiceSchema = z.object({
   id: z.string(),
@@ -52,6 +66,8 @@ const replaySchema = z.object({
       title: z.string(),
       fired_at: iso,
       resolved_at: iso.optional(),
+      /** The latest finding recorded about it. */
+      finding: findingSchema.optional(),
     }),
   ),
 });
@@ -76,6 +92,7 @@ const alertListSchema = z.object({
       service: z.string().optional(),
       started_at: iso,
       ended_at: iso.optional(),
+      finding: findingSchema.optional(),
     }),
   ),
 });
@@ -406,16 +423,55 @@ export function diffLines(diff: unknown): { sign: '-' | '+'; text: string }[] {
 
 export type ReplayState =
   | { state: 'loading' }
-  | { state: 'loaded'; replay: Replay; changes: Change[]; gaps: Gap[]; health: boolean }
+  | {
+      state: 'loaded';
+      replay: Replay;
+      changes: Change[];
+      gaps: Gap[];
+      health: boolean;
+      /** The sample incident, which is the same whatever moment is asked for. */
+      demo?: boolean;
+    }
   | { state: 'unavailable'; reason: string }
   | { state: 'failed'; reason: string };
 
-/** How far back Replay looks when there is no demo to play. */
+/** How much Replay shows when there is no demo to play. */
 const WINDOW_MS = 2 * 60 * 60 * 1000;
 
+/** A stretch of time, in milliseconds since the epoch. */
+export interface Window {
+  from: number;
+  to: number;
+}
+
+/**
+ * The window Replay shows: the last 2 hours, or for a moment older than
+ * that, the 2 hours around it.
+ */
+export function windowFor(at: number | undefined, now: number): Window {
+  if (at === undefined || at > now - WINDOW_MS) return { from: now - WINDOW_MS, to: now };
+  return { from: at - WINDOW_MS / 2, to: at + WINDOW_MS / 2 };
+}
+
+/** Whether a window ends before the last 2 hours begin. */
+export const isPast = (window: Window, now: number) => window.to <= now - WINDOW_MS;
+
+/**
+ * The query for a window: `since=2h` for the last 2 hours, or its ends,
+ * with `until` one millisecond past the end because it is exclusive.
+ */
+function windowQuery(window: Window, now: number): Record<string, string> {
+  return isPast(window, now)
+    ? {
+        since: new Date(window.from).toISOString(),
+        until: new Date(window.to + 1).toISOString(),
+      }
+    : { since: '2h' };
+}
+
 /** Workload health from agents. A server that can't answer has none. */
-async function fetchHealth(init: RequestInit): Promise<HealthList> {
-  const response = await fetch('/v1/health-spans?since=2h', init);
+async function fetchHealth(query: string, init: RequestInit): Promise<HealthList> {
+  const response = await fetch(`/v1/health-spans?${query}`, init);
   if (!response.ok) return noHealth;
   return healthListSchema.parse(await response.json());
 }
@@ -448,24 +504,40 @@ export function withOwners(
   });
 }
 
-/** Alerts from Alertmanager or Grafana. A server that can't answer has none. */
-export async function fetchAlerts(init: RequestInit): Promise<RecordedAlert[]> {
-  const response = await fetch('/v1/alerts?since=2h', init);
-  if (!response.ok) return [];
+/**
+ * Alerts from Alertmanager, Grafana or PagerDuty. A server that can't answer
+ * has none, unless `strict`, when its answer is thrown.
+ */
+export async function fetchAlerts(
+  init: RequestInit,
+  query = 'since=2h',
+  strict = false,
+): Promise<RecordedAlert[]> {
+  const response = await fetch(`/v1/alerts?${query}`, init);
+  if (!response.ok) {
+    if (strict) throw new Error(`the server answered ${String(response.status)}`);
+    return [];
+  }
   return alertListSchema.parse(await response.json()).alerts;
 }
 
 /**
- * The last 2 hours as recorded: changes, workload health from agents, alerts,
- * and the links the services file names.
+ * A window as recorded: changes, workload health from agents, alerts, and
+ * the links the services file names.
  */
-async function recorded(init: RequestInit): Promise<ReplayState> {
+async function recorded(init: RequestInit, shown: Window): Promise<ReplayState> {
+  const now = Date.now();
+  const query = new URLSearchParams(windowQuery(shown, now)).toString();
+  const past = isPast(shown, now);
   const [response, gaps, health, { links, projects, resources }, alerts] = await Promise.all([
-    fetch('/v1/changes?since=2h&limit=1000', init),
-    fetchGaps('since=2h', init),
-    fetchHealth(init),
+    fetch(
+      `/v1/changes?${new URLSearchParams({ ...windowQuery(shown, now), limit: '1000' }).toString()}`,
+      init,
+    ),
+    fetchGaps(query, init),
+    fetchHealth(query, init),
     fetchLinks(init),
-    fetchAlerts(init),
+    fetchAlerts(init, query),
   ]);
   if (!response.ok) {
     return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -479,14 +551,15 @@ async function recorded(init: RequestInit): Promise<ReplayState> {
   ) {
     return {
       state: 'unavailable',
-      reason:
-        'No changes or alerts in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
+      reason: past
+        ? `nothing was recorded from ${formatWhen(new Date(shown.from).toISOString())} to ${formatWhen(new Date(shown.to).toISOString())}`
+        : 'No changes or alerts in the last 2 hours, and no agent has reported workload health; start the server with --demo to see a sample incident',
     };
   }
   return {
     state: 'loaded',
     replay: {
-      ...replayFromChanges(changes, Date.now(), health, links, alerts, projects),
+      ...replayFromChanges(changes, past ? shown.to : now, health, links, alerts, projects),
       owners: resources,
     },
     changes,
@@ -753,7 +826,7 @@ export function deploysOf(changes: readonly Change[]): [string, string][] {
 }
 
 /**
- * A replay of the last 2 hours with a node for each service that changed, or
+ * A replay of the 2 hours up to `now` with a node for each service that changed, or
  * for each target when a change names no service, and for each workload an
  * agent reported health for. Workloads are named by service, as changes are.
  * Each link the services file names joins two nodes, adding any it names
@@ -904,6 +977,7 @@ export function replayFromChanges(
         title: alert.summary,
         fired_at: alert.started_at,
         ...(alert.ended_at === undefined ? {} : { resolved_at: alert.ended_at }),
+        ...(alert.finding === undefined ? {} : { finding: alert.finding }),
       })),
   };
 }
@@ -924,6 +998,56 @@ export type Cause = z.infer<typeof causesSchema>['causes'][number];
 
 export type CausesState =
   { state: 'loading' } | { state: 'loaded'; causes: Cause[] } | { state: 'failed'; reason: string };
+
+/**
+ * The cause a finding gives, in words: the summary of the change it names,
+ * found among the causes and changes given, else the change's id, then any
+ * cause written out.
+ */
+export function findingCause(
+  finding: Finding,
+  causes: readonly Cause[],
+  changes: readonly Change[] = [],
+): string | undefined {
+  if (finding.cause_change === undefined) return finding.cause;
+  const change = [...causes.flatMap((c) => c.changes), ...changes].find(
+    (c) => c.id === finding.cause_change,
+  );
+  const named = change?.summary ?? `Change ${finding.cause_change}`;
+  return finding.cause === undefined ? named : `${named}. ${finding.cause}`;
+}
+
+/** A finding to record: the change that caused an alert, the cause in words, or how it was resolved. */
+export interface NewFinding {
+  cause_change?: string;
+  cause?: string;
+  resolution?: string;
+}
+
+/** Records a finding about a stored alert, as whoever is signed in. */
+export async function recordFinding(
+  alertId: number,
+  finding: NewFinding,
+): Promise<{ ok: true; finding: Finding } | { ok: false; reason: string }> {
+  try {
+    const response = await fetch(`/v1/alerts/${String(alertId)}/findings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(finding),
+    });
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      const error = z.object({ error: z.string() }).safeParse(body);
+      return {
+        ok: false,
+        reason: error.success ? error.data.error : `the server answered ${String(response.status)}`,
+      };
+    }
+    return { ok: true, finding: findingSchema.parse(body) };
+  } catch {
+    return { ok: false, reason: 'no response from the Tidemark server' };
+  }
+}
 
 /** The change sets most likely to have caused an alert, best first. */
 export async function fetchCauses(alertId: number, signal?: AbortSignal): Promise<CausesState> {
@@ -973,12 +1097,16 @@ export function useAllCauses(alertIds: readonly number[]): ReadonlyMap<number, C
   return all;
 }
 
-export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
+/** The demo's replay, else the recorded one for a window. */
+export async function fetchReplay(
+  signal?: AbortSignal,
+  shown: Window = windowFor(undefined, Date.now()),
+): Promise<ReplayState> {
   const init = signal ? { signal } : {};
   try {
     const response = await fetch('/v1/demo/replay', init);
     if (response.status === 404) {
-      return await recorded(init);
+      return await recorded(init, shown);
     }
     if (!response.ok) {
       return { state: 'failed', reason: `The server answered ${String(response.status)}` };
@@ -996,7 +1124,7 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
       return { state: 'failed', reason: `The server answered ${String(changesResponse.status)}` };
     }
     const { changes } = changeListSchema.parse(await changesResponse.json());
-    return { state: 'loaded', replay, changes, gaps, health: true };
+    return { state: 'loaded', replay, changes, gaps, health: true, demo: true };
   } catch (error) {
     if (error instanceof HttpError) return { state: 'failed', reason: error.message };
     if (error instanceof z.ZodError) {
@@ -1006,18 +1134,19 @@ export async function fetchReplay(signal?: AbortSignal): Promise<ReplayState> {
   }
 }
 
-export function useReplay(): ReplayState {
+/** The replay of the last 2 hours, or of the 2 hours around an older moment. */
+export function useReplay(at?: number): ReplayState {
   const [replay, setReplay] = useState<ReplayState>({ state: 'loading' });
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchReplay(controller.signal).then((result) => {
+    void fetchReplay(controller.signal, windowFor(at, Date.now())).then((result) => {
       if (!controller.signal.aborted) setReplay(result);
     });
     return () => {
       controller.abort();
     };
-  }, []);
+  }, [at]);
 
   return replay;
 }

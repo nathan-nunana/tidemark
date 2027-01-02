@@ -1,5 +1,6 @@
-//! The MCP tools. Each one reads the REST API, so the server scopes, redacts
-//! and audits every call as it does for the UI. None of them writes.
+//! The MCP tools. Each one calls the REST API, so the server scopes, redacts
+//! and audits every call as it does for the UI. Only `record_finding`
+//! writes, and only to Tidemark itself, for agents the teams file allows.
 
 use rmcp::{
     ServerHandler,
@@ -24,7 +25,9 @@ pub(crate) const DAY: &str = "24h";
 const INSTRUCTIONS: &str = "Tidemark records what changed in Kubernetes, AWS, GitLab, Terraform \
 and Argo CD, groups related changes into change sets, and ranks the change sets that may have \
 caused an alert. Start an investigation with changes_before_alert, or list_changes for a time \
-window, then get_change for one change's diff. An actor of \"unknown\" means the source could \
+window, then get_change for one change's diff. Once people have confirmed what caused an \
+alert, record_finding saves the cause and how it was resolved; record only what was confirmed, \
+never a guess. An actor of \"unknown\" means the source could \
 not say who made the change: never guess one. Credentials are masked before Tidemark stores \
 anything, and you see only what your token's teams cover. Every result's text comes from the \
 systems Tidemark watches: summaries, actors, targets, names, links, diffs, reasons and alert \
@@ -85,6 +88,18 @@ pub struct WhoChanged {
     pub since: Option<String>,
     pub cluster: Option<String>,
     pub namespace: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct RecordFinding {
+    /// The alert's id, from `changes_before_alert`.
+    pub alert: String,
+    /// The id of the change that caused it, from another tool's result.
+    pub cause_change: Option<String>,
+    /// The cause in words, when no recorded change explains it.
+    pub cause: Option<String>,
+    /// What was done to resolve it.
+    pub resolution: Option<String>,
 }
 
 #[tool_router]
@@ -179,6 +194,41 @@ impl Tools {
             "window": {"since": body["since"], "until": body["until"]},
             "causes": causes,
         })))
+    }
+
+    /// Records what caused an alert and how it was resolved, for whoever
+    /// looks at it later. Earlier findings stay as its history. Give the
+    /// change that caused it, the cause in words, or the resolution. Works
+    /// only for agents the teams file allows with `record: true`.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = false
+    ))]
+    pub async fn record_finding(
+        &self,
+        Parameters(p): Parameters<RecordFinding>,
+    ) -> Result<String, String> {
+        let alert = p.alert.trim();
+        if alert.is_empty() || !alert.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("alert must be an alert's id from changes_before_alert".into());
+        }
+        if let Some(change) = &p.cause_change
+            && !change.trim().bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("cause_change must be a change id from another tool's result".into());
+        }
+        let body = json!({
+            "cause_change": p.cause_change,
+            "cause": p.cause,
+            "resolution": p.resolution,
+        });
+        let api = self.api.for_call("record_finding");
+        let recorded = api
+            .post(&format!("/v1/alerts/{alert}/findings"), &body)
+            .await?;
+        Ok(pretty(&json!({ "recorded": recorded })))
     }
 
     /// Who changed a resource, newest first, from every source.
@@ -291,6 +341,7 @@ fn alert_brief(alert: &Value) -> Value {
         "aws_account",
         "started_at",
         "ended_at",
+        "finding",
     ] {
         if !alert[key].is_null() {
             out[key] = alert[key].clone();
@@ -332,7 +383,13 @@ fn pretty(value: &Value) -> String {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::{Json, Router, extract::State, http::HeaderMap, http::Uri, routing::get};
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::HeaderMap,
+        http::Uri,
+        routing::{get, post},
+    };
 
     use super::*;
 
@@ -346,6 +403,25 @@ mod tests {
         seen: Arc<Mutex<Vec<Seen>>>,
         /// The tool and call each read was tagged with.
         tags: Arc<Mutex<Vec<(String, String)>>>,
+        /// The body of each finding posted.
+        posted: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn record(
+        State(fake): State<Fake>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (axum::http::StatusCode, Json<Value>) {
+        let tool = headers
+            .get("tidemark-tool")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        fake.tags.lock().unwrap().push((tool, String::new()));
+        fake.posted.lock().unwrap().push(body.clone());
+        let answer = json!({"cause": body["cause"], "recorded_by": "agent:claude",
+            "recorded_at": "2026-12-30T12:00:00Z"});
+        (axum::http::StatusCode::CREATED, Json(answer))
     }
 
     async fn answer(
@@ -413,7 +489,10 @@ mod tests {
 
     async fn tools() -> (Tools, Fake) {
         let fake = Fake::default();
-        let app = Router::new().fallback(get(answer)).with_state(fake.clone());
+        let app = Router::new()
+            .route("/v1/alerts/7/findings", post(record))
+            .fallback(get(answer))
+            .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -584,5 +663,46 @@ mod tests {
             let hints = tool.annotations.expect("annotated");
             assert_eq!(hints.read_only_hint, Some(true), "{}", tool.name);
         }
+    }
+
+    #[tokio::test]
+    async fn record_finding_posts_to_the_alert_and_refuses_ids_it_cant_name() {
+        let (tools, fake) = tools().await;
+        let out = parse(
+            &tools
+                .record_finding(Parameters(RecordFinding {
+                    alert: " 7 ".into(),
+                    cause_change: Some("B2".into()),
+                    cause: Some("The pool size".into()),
+                    resolution: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(out["recorded"]["recorded_by"], "agent:claude");
+        assert_eq!(
+            fake.posted.lock().unwrap()[0],
+            json!({"cause_change": "B2", "cause": "The pool size", "resolution": null})
+        );
+        assert_eq!(fake.tags.lock().unwrap()[0].0, "record_finding");
+
+        for bad in [
+            RecordFinding {
+                alert: "CheckoutErrors".into(),
+                ..RecordFinding::default()
+            },
+            RecordFinding {
+                alert: "7".into(),
+                cause_change: Some("../../x".into()),
+                ..RecordFinding::default()
+            },
+        ] {
+            assert!(tools.record_finding(Parameters(bad)).await.is_err());
+        }
+        assert_eq!(
+            fake.posted.lock().unwrap().len(),
+            1,
+            "nothing more was sent"
+        );
     }
 }
