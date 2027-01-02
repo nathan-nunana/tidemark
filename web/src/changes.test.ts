@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { describeGap, formatClock, groupChangeSets, isLate, isOutsideCi } from './changes.ts';
+import {
+  describeGap,
+  formatClock,
+  formatWhen,
+  groupChangeSets,
+  isLate,
+  isOutsideCi,
+} from './changes.ts';
 import { change } from './test-changes.ts';
 
 describe('groupChangeSets', () => {
@@ -103,5 +110,22 @@ describe('describeGap', () => {
     expect(describeGap({ cluster: 'kind', from })).toBe(
       `The agent for kind has been offline since ${formatClock(from)}.`,
     );
+  });
+});
+
+describe('formatWhen', () => {
+  const now = new Date(2027, 0, 1, 2, 0).getTime();
+
+  it('gives only the time for today', () => {
+    const today = new Date(2027, 0, 1, 1, 30).toISOString();
+    expect(formatWhen(today, now)).toBe(formatClock(today));
+  });
+
+  it('adds the day for another day', () => {
+    const before = new Date(2026, 11, 31, 14, 56).toISOString();
+    const said = formatWhen(before, now);
+    expect(said).not.toBe(formatClock(before));
+    expect(said).toContain(formatClock(before));
+    expect(said).toContain('31');
   });
 });
