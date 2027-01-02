@@ -150,6 +150,38 @@ function areaName(area: Area, members: readonly MapService[]): string {
   return hosts.size === 1 ? [...hosts].join('') : 'Repositories';
 }
 
+/** The one value members share, else how many there are, else nothing. */
+function shared(values: readonly (string | undefined)[], many: string): string | undefined {
+  const distinct = [...new Set(values.filter((v) => v !== undefined))];
+  if (distinct.length === 0) return undefined;
+  return distinct.length === 1 ? distinct[0] : `${String(distinct.length)} ${many}`;
+}
+
+/** Where an area's nodes are: its cluster, or its AWS region and account. */
+function areaPlace(area: Area, members: readonly MapService[]): string | undefined {
+  if (area === 'cluster')
+    return shared(
+      members.map((m) => m.cluster),
+      'clusters',
+    );
+  if (area === 'code') return undefined;
+  const parts = [
+    shared(
+      members.map((m) => m.region),
+      'regions',
+    ),
+    shared(
+      members.map((m) => m.account),
+      'accounts',
+    ),
+  ].filter((p) => p !== undefined);
+  return parts.length ? parts.join(', ') : undefined;
+}
+
+/** The mark of where an area's nodes live, drawn with the cards' icons. */
+const areaIcon = (area: Area) =>
+  kindIcon(area === 'code' ? 'GitLab' : area === 'cluster' ? 'Helm' : 'AWS');
+
 /**
  * The areas of an app's box: a box around its repositories, its cluster's
  * workloads and its AWS resources, each named. Columns keep them apart, as
@@ -166,8 +198,17 @@ function areasOf(members: readonly MapService[], geometry: Geometry) {
     const right = Math.max(...inside.map(x)) + cardW + INSET;
     const top = Math.min(...inside.map(y)) - 24;
     const bottom = Math.max(...inside.map(y)) + CARD_H + 4;
+    const place = areaPlace(area, inside);
     return [
-      { area, name: areaName(area, inside), left, top, width: right - left, height: bottom - top },
+      {
+        area,
+        name: areaName(area, inside),
+        ...(place === undefined ? {} : { place }),
+        left,
+        top,
+        width: right - left,
+        height: bottom - top,
+      },
     ];
   });
   const overlap = areas.some((a, i) =>
@@ -1052,8 +1093,21 @@ export function ServiceMap({
                         height: `${String(a.height)}px`,
                       }}
                     >
-                      <span className="text-t3 absolute top-1 left-2.5 text-[11.5px] font-medium">
-                        {a.name}
+                      <span
+                        title={a.place === undefined ? a.name : `${a.name}, ${a.place}`}
+                        className="text-t3 absolute top-1 right-2.5 left-2 flex items-center gap-1.5 text-[11.5px]"
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 16 16"
+                          className="size-3.5 shrink-0 fill-none stroke-current stroke-[1.4]"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d={areaIcon(a.area)} />
+                        </svg>
+                        <span className="text-t2 shrink-0 font-semibold">{a.name}</span>
+                        {a.place !== undefined && <span className="truncate">{a.place}</span>}
                       </span>
                     </div>
                   )),

@@ -235,6 +235,46 @@ describe('replayFromChanges', () => {
     expect([replay.health, replay.alerts, replay.links]).toEqual([[], [], []]);
   });
 
+  it('says where each node lives, from its changes and the agents', () => {
+    const placed = replayFromChanges(
+      [
+        change({
+          id: 'a',
+          service: 'payments',
+          target: { name: 'payments', cluster: 'prod-eu-1', namespace: 'shop' },
+        }),
+        change({
+          id: 'b',
+          source: 'cloudtrail',
+          target: { name: 'orders-db-sg', aws_account: '111122223333', region: 'eu-west-1' },
+        }),
+      ],
+      now,
+      {
+        spans: [],
+        workloads: [
+          {
+            cluster: 'prod-us-1',
+            namespace: 'shop',
+            workload_kind: 'Deployment',
+            workload: 'search',
+            service: 'search',
+            status: 'healthy',
+            text: '2 of 2 ready',
+            since: '2026-12-30T03:00:00Z',
+          },
+        ],
+      },
+    );
+    const where = (id: string) => {
+      const s = placed.services.find((n) => n.id === id);
+      return [s?.cluster, s?.account, s?.region];
+    };
+    expect(where('payments')).toEqual(['prod-eu-1', undefined, undefined]);
+    expect(where('orders-db-sg')).toEqual([undefined, '111122223333', 'eu-west-1']);
+    expect(where('search')).toEqual(['prod-us-1', undefined, undefined]);
+  });
+
   it('draws one node per service, or per target without one', () => {
     expect(replay.services.map((s) => [s.id, s.column, s.row, s.healthy])).toEqual([
       ['payments', 2, 0, '2 changes'],

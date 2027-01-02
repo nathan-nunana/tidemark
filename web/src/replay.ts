@@ -37,6 +37,10 @@ const mapServiceSchema = z.object({
   resource: z.string().optional(),
   /** The app the node is part of. With it, the map draws a box per app. */
   project: z.string().optional(),
+  /** Where it lives: a workload's cluster, or an AWS resource's account and region. */
+  cluster: z.string().optional(),
+  account: z.string().optional(),
+  region: z.string().optional(),
   healthy: z.string(),
 });
 
@@ -856,23 +860,47 @@ export function replayFromChanges(
   const nodes = new Map<
     string,
     // No source: only the services file names it.
-    { service?: string; resource?: string; source?: Change['source'] | 'alert'; count: number }
+    {
+      service?: string;
+      resource?: string;
+      source?: Change['source'] | 'alert';
+      count: number;
+      place?: Pick<MapService, 'cluster' | 'account' | 'region'>;
+    }
   >();
+  const placeOf = (change: Change): Pick<MapService, 'cluster' | 'account' | 'region'> => {
+    const t = change.target;
+    return {
+      ...(t?.cluster === undefined ? {} : { cluster: t.cluster }),
+      ...(t?.aws_account === undefined ? {} : { account: t.aws_account }),
+      ...(t?.region === undefined ? {} : { region: t.region }),
+    };
+  };
   for (const change of [...changes].sort((a, b) => ms(a.occurred_at) - ms(b.occurred_at))) {
     const id = nodeName(change);
     if (id === undefined) continue;
     const node = nodes.get(id);
-    if (node) node.count += 1;
-    else
+    if (node) {
+      node.count += 1;
+      node.place = { ...placeOf(change), ...node.place };
+    } else
       nodes.set(id, {
         ...(change.service === undefined ? { resource: id } : { service: id }),
         source: change.source,
         count: 1,
+        place: placeOf(change),
       });
   }
   for (const workload of [...health.workloads, ...health.spans]) {
-    if (!nodes.has(workload.service))
-      nodes.set(workload.service, { service: workload.service, source: 'kubernetes', count: 0 });
+    const node = nodes.get(workload.service);
+    if (!node)
+      nodes.set(workload.service, {
+        service: workload.service,
+        source: 'kubernetes',
+        count: 0,
+        place: { cluster: workload.cluster },
+      });
+    else node.place = { cluster: workload.cluster, ...node.place };
   }
   const placed = alerts.flatMap((alert) =>
     alert.service === undefined ? [] : [{ ...alert, service: alert.service }],
@@ -950,6 +978,7 @@ export function replayFromChanges(
       ...(node.service === undefined ? {} : { service: node.service }),
       ...(node.resource === undefined ? {} : { resource: node.resource }),
       ...(project.has(id) ? { project: project.get(id) } : {}),
+      ...node.place,
       healthy:
         [
           current.get(id),

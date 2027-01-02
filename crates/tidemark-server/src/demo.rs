@@ -83,6 +83,14 @@ pub struct MapService {
     /// app of what depends on them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Where it lives: a workload's cluster, or an AWS resource's account and
+    /// region. The map names its areas by them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     /// Status text while no health span covers the time.
     pub healthy: String,
 }

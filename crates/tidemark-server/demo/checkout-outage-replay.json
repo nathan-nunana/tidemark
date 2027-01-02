@@ -3,14 +3,14 @@
   "end": "2026-12-30T02:30:00Z",
   "services": [
     { "id": "shop/payments", "name": "shop/payments", "kind": "GitLab", "column": 0, "row": 0, "resource": "shop/payments", "project": "storefront", "healthy": "Merged payments 1.43" },
-    { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "healthy": "Port 5432 open" },
-    { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "healthy": "Healthy" },
-    { "id": "reports-bucket", "name": "reports bucket", "kind": "AWS S3 bucket", "column": 0, "row": 3, "resource": "reports", "healthy": "Available" },
-    { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "project": "storefront", "healthy": "3 of 3 ready" },
-    { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "project": "storefront", "healthy": "4 of 4 ready" },
-    { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "project": "reporting", "healthy": "Next run 03:00" },
-    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "project": "storefront", "healthy": "2 of 2 ready" },
-    { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "project": "storefront", "healthy": "All pods ready" }
+    { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "account": "111122223333", "region": "eu-west-1", "healthy": "Port 5432 open" },
+    { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "account": "111122223333", "region": "eu-west-1", "healthy": "Healthy" },
+    { "id": "reports-bucket", "name": "reports bucket", "kind": "AWS S3 bucket", "column": 0, "row": 3, "resource": "reports", "account": "111122223333", "region": "eu-west-1", "healthy": "Available" },
+    { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "project": "storefront", "cluster": "prod-eu-1", "healthy": "3 of 3 ready" },
+    { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "project": "storefront", "cluster": "prod-eu-1", "healthy": "4 of 4 ready" },
+    { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "project": "reporting", "cluster": "prod-eu-1", "healthy": "Next run 03:00" },
+    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "project": "storefront", "cluster": "prod-eu-1", "healthy": "2 of 2 ready" },
+    { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "project": "storefront", "cluster": "prod-eu-1", "healthy": "All pods ready" }
   ],
   "links": [
     ["orders-db-sg", "orders-db"],
