@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.4.5 to 0.4.6
+
+Upgrade the server. The agents don't change, and there is no migration. If sign-in fails with "No matching key found" in the server's log before you upgrade, restarting the server also clears it until the provider next rotates its keys.
+
 ## From 0.4.4 to 0.4.5
 
 Upgrade the server. The agents don't change, and there is no migration. Container alerts stored before the upgrade keep the service they were stored with; only new ones take theirs from the workload labels.

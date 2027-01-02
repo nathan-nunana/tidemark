@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.6] - 2027-01-02
+
 ### Fixed
 
 - Sign-in no longer fails after the identity provider rotates its signing keys. The server read the provider's key set once at start, so after Dex's rotation, every 6 hours, each sign-in failed with "the ID token did not verify: No matching key found" until the server restarted. Each sign-in now reads the current keys.
@@ -185,7 +187,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/nathan-nunana/tidemark/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/nathan-nunana/tidemark/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/nathan-nunana/tidemark/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/nathan-nunana/tidemark/compare/v0.4.2...v0.4.3
