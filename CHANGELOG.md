@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The web UI is laid out the way Grafana lays out its pages: a top bar with the logo and a breadcrumb, the current screen marked by a bar in the sidebar, and content in titled panels. Replay's banner is an alert strip, its map and timeline are panels, a **Likely causes** panel sits beside the map on wide screens, and the timeline's lanes read as a state timeline with a dashed line under each change and alert. Alerts and Changes put their lists and details in panels.
 - The web UI uses Grafana's palette, which teams already know: a blue accent instead of teal, Grafana's reds and oranges for failing and affected, and squarer corners. The logo is now an outlined tile in the theme's colours, so it and the favicon follow light and dark.
 - Replay's app boxes show dashed areas for where things live, in the order the flow runs: the repository (GitLab or GitHub), the workloads (Kubernetes) and the AWS resources (AWS). Each has an icon and says where it is: the cluster, or the AWS region and account. A service named only in an alert or the services file joins no area.
 - Replay names the tool an alert came from, such as "Alertmanager alert fired", in its banner, the line by the clock and the alert marker's label.

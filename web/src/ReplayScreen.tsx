@@ -8,8 +8,10 @@ import {
   groupChangeSets,
   headline,
   shortActor,
+  sourceLabels,
   tickLabels,
 } from './changes.ts';
+import { Panel } from './Panel.tsx';
 import {
   type Alert,
   alertTool,
@@ -542,7 +544,7 @@ function Replayer({
   };
 
   return (
-    <div ref={frame} className="flex h-full min-h-0 flex-col max-md:h-auto">
+    <div ref={frame} className="flex h-full min-h-0 flex-col gap-2 p-2 max-md:h-auto">
       <Shortcuts onPlay={togglePlay} onStep={stepTo} />
       <Banner
         replay={replay}
@@ -556,44 +558,68 @@ function Replayer({
           node: selected,
         }).toString()}`}
       />
-      <div className="flex min-h-0 flex-1 flex-col max-md:flex-none">
-        <ServiceMap
-          replay={replay}
-          changes={changes}
-          t={t}
-          selected={selected}
-          alerted={firing?.service}
-          cause={incident ? causeNode : undefined}
-          events={events}
-          onSelect={(id, open) => {
-            // Clicking the open card again closes its details, as in the mock.
-            if (id === selected && inspecting && !open) {
-              setInspecting(false);
-              return;
+      <div className="flex min-h-0 flex-1 gap-2 max-md:flex-none max-md:flex-col">
+        <Panel
+          title="Service map"
+          level={3}
+          info={`at ${clock(t)}`}
+          className="flex-1"
+          body="flex min-h-0 flex-1 flex-col"
+        >
+          <ServiceMap
+            replay={replay}
+            changes={changes}
+            t={t}
+            selected={selected}
+            alerted={firing?.service}
+            cause={incident ? causeNode : undefined}
+            events={events}
+            onSelect={(id, open) => {
+              // Clicking the open card again closes its details, as in the mock.
+              if (id === selected && inspecting && !open) {
+                setInspecting(false);
+                return;
+              }
+              pick(id);
+              setInspecting(true);
+            }}
+            panel={
+              node && inspecting ? (
+                <Inspector
+                  replay={replay}
+                  changes={changes}
+                  node={node}
+                  t={t}
+                  health={health}
+                  focus={focus}
+                  onPick={(id, change) => {
+                    pick(id, change);
+                    setInspecting(true);
+                  }}
+                  onClose={() => {
+                    setInspecting(false);
+                  }}
+                />
+              ) : undefined
             }
-            pick(id);
-            setInspecting(true);
-          }}
-          panel={
-            node && inspecting ? (
-              <Inspector
-                replay={replay}
-                changes={changes}
-                node={node}
-                t={t}
-                health={health}
-                focus={focus}
-                onPick={(id, change) => {
-                  pick(id, change);
-                  setInspecting(true);
-                }}
-                onClose={() => {
-                  setInspecting(false);
-                }}
-              />
-            ) : undefined
-          }
-        />
+          />
+        </Panel>
+        {firing && ranked.length > 0 && (
+          <Panel
+            title="Likely causes"
+            level={3}
+            info={`of the alert at ${clock(ms(firing.fired_at))}`}
+            className="w-[340px] shrink-0 max-xl:hidden"
+            body="min-h-0 flex-1 overflow-auto"
+          >
+            <Causes
+              ranked={ranked}
+              onPick={(change) => {
+                jump(ms(change.occurred_at), nodeFor(replay, change)?.id, change.id);
+              }}
+            />
+          </Panel>
+        )}
       </div>
       <PanelHandle frame={frame} height={panelH} onResize={setPanelH} />
       <TimeSlider
@@ -703,8 +729,18 @@ function Banner({
     detail = t === ms(replay.start) ? 'Press Play or drag the slider' : `At ${clock(t)}`;
   }
 
+  // An alert strip, as dashboards draw one: an edge in the colour of what is
+  // wrong, and words that say it.
+  const tone =
+    alert !== undefined || failing
+      ? 'bg-failing-bg border-lane-failing'
+      : unhealthy.length > 0
+        ? 'bg-affected-bg border-lane-affected'
+        : 'bg-panel border-edge';
   return (
-    <div className="border-line flex min-h-[54px] items-center gap-x-4 gap-y-2 border-b px-4 py-2.5 max-md:flex-col max-md:items-start">
+    <div
+      className={`flex min-h-[54px] shrink-0 items-center gap-x-4 gap-y-2 rounded-md border-l-4 px-3 py-2 max-md:flex-col max-md:items-start ${tone}`}
+    >
       <div className="min-w-0 flex-1">
         <h2 aria-live="polite" className="text-title m-0 leading-tight font-semibold">
           {title}
@@ -725,13 +761,62 @@ function Banner({
             },
           );
         }}
-        className="bg-tile hover:bg-hover text-secondary min-h-8 shrink-0 rounded-lg px-3 font-semibold max-md:min-h-11"
+        className="bg-surface border-card-line hover:bg-hover text-secondary min-h-8 shrink-0 rounded-sm border px-3 font-semibold max-md:min-h-11"
       >
         <span aria-live="polite">
           {copied === link ? 'Link copied' : 'Copy link to this moment'}
         </span>
       </button>
     </div>
+  );
+}
+
+/** The firing alert's likely causes, best first, as a table of scores. */
+function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) => void }) {
+  const best = Math.max(1, ...ranked.map((c) => c.score));
+  return (
+    <ol aria-label="Likely causes" className="m-0 list-none p-0">
+      {ranked.map((cause, i) => {
+        const change = headline(cause.changes);
+        if (!change) return null;
+        const who = change.actor === 'unknown' ? 'who is unknown' : shortActor(change.actor);
+        return (
+          <li key={cause.change_set_id} className="border-line border-t">
+            <button
+              type="button"
+              onClick={() => {
+                onPick(change);
+              }}
+              title={cause.reasons.map((r) => `${r.text} +${String(r.points)}`).join('\n')}
+              className="hover:bg-hover grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 px-3 py-2 text-left"
+            >
+              <span
+                className={`mt-px grid h-5 min-w-5 place-items-center rounded-sm border px-1 text-[11px] font-semibold tabular-nums ${
+                  i === 0 ? 'border-accent text-accent border-dashed' : 'border-card-line text-t2'
+                }`}
+              >
+                {i + 1}
+              </span>
+              <span className="min-w-0">
+                <span className="line-clamp-2 font-medium">{change.summary}</span>
+                <span className="text-secondary text-t3 block truncate">
+                  {sourceLabels[change.source]} · {clock(ms(change.occurred_at))} · {who}
+                </span>
+                <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
+                  <span
+                    className="bg-accent block h-full rounded-sm"
+                    style={{ width: `${String((cause.score / best) * 100)}%` }}
+                  />
+                </span>
+              </span>
+              <span className="tabular-nums" aria-label={`${String(cause.score)} points`}>
+                {cause.score}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
@@ -1908,10 +1993,11 @@ function TimeSlider({
   return (
     <section
       aria-label="Time slider"
-      className="bg-side shrink-0 overflow-auto pt-2.5 pr-5 pb-2 pl-4 max-md:h-auto! max-md:pr-4 max-md:pl-3"
+      className="bg-panel border-line shrink-0 overflow-auto rounded-md border pt-2 pr-4 pb-2 pl-3 max-md:h-auto!"
       style={height === undefined ? undefined : { height: `${String(height)}px` }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <h3 className="m-0 text-[13px] font-semibold">Timeline</h3>
         <div className="flex gap-1">
           <TransportButton
             label="Previous event"
@@ -2078,6 +2164,18 @@ function TimeSlider({
             className="bg-side/60 pointer-events-none absolute top-6 right-0 bottom-5"
             style={{ left: pct(t) }}
           />
+          {/* Each marker's dashed line down through the lanes, as a graph marks an annotation. */}
+          {lanes.length > 0 &&
+            placed.map(({ set, alert, at, row }) => (
+              <div
+                key={`line${set?.id ?? alert?.fired_at ?? ''}${alert?.service ?? ''}`}
+                aria-hidden="true"
+                style={{ left: pct(at), top: `${String(47 + row * MARKER_ROW)}px` }}
+                className={`pointer-events-none absolute bottom-5 border-l border-dashed ${
+                  alert ? 'border-lane-failing/60' : 'border-accent/45'
+                }`}
+              />
+            ))}
           {placed.map(({ set, alert, at, tag, row, more }) => {
             if (alert) {
               const label = `${clock(at)} ${alertNoun(alertTool(alert.source))}: ${alert.title}`;
@@ -2267,7 +2365,7 @@ function PanelHandle({
       {...(height === undefined ? {} : { 'aria-valuenow': height })}
       tabIndex={0}
       title="Drag to resize"
-      className="group bg-side border-line focus-visible:outline-accent relative h-2 shrink-0 cursor-row-resize touch-none border-t focus-visible:outline-2 max-md:hidden"
+      className="group focus-visible:outline-accent relative -my-1.5 h-3 shrink-0 cursor-row-resize touch-none focus-visible:outline-2 max-md:hidden"
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
       }}
@@ -2367,7 +2465,7 @@ function Lane({
     .join('; ')}`;
   return (
     <div role="img" aria-label={label} title={label} className="relative h-6 overflow-hidden">
-      <div className={`absolute top-[11px] right-0 left-0 h-0.5 rounded-sm ${laneColor.healthy}`} />
+      <div className={`absolute top-1 right-0 left-0 h-4 rounded-sm ${laneColor.healthy}`} />
       {spans.map((h) => (
         <div
           key={h.from}

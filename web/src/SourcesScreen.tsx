@@ -67,13 +67,13 @@ function SourceTable({ rows }: { rows: SourceRow[] }) {
   const gaps = useGaps();
   const agents = rows.filter((row) => row.source === 'kubernetes' && row.name !== undefined);
   return (
-    <div className="max-w-[1080px] px-6 pt-6 pb-10">
+    <div className="max-w-[1080px] p-4">
       <p className="text-t2 mt-0 mb-4 max-w-[64ch]">
         Where changes come from, whether each can say who made them, and how long they are kept.
       </p>
       <table
         aria-label="Sources"
-        className="bg-surface w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
+        className="bg-panel border-line w-full border-separate border-spacing-0 overflow-hidden rounded-md border text-left"
       >
         <thead className="text-t3">
           <tr>
@@ -132,7 +132,7 @@ function SourceTable({ rows }: { rows: SourceRow[] }) {
           <h2 className="text-title mt-8 mb-3 font-semibold">Agents</h2>
           <table
             aria-label="Agents"
-            className="bg-surface w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
+            className="bg-panel border-line w-full border-separate border-spacing-0 overflow-hidden rounded-md border text-left"
           >
             <thead className="text-t3">
               <tr>

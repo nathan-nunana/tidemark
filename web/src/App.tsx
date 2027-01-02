@@ -60,12 +60,8 @@ export function App() {
   const current = screens.find((s) => s.id === screen) ?? screens[0];
 
   return (
-    <div className="grid h-dvh grid-cols-1 print:block print:h-auto grid-rows-[52px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[52px_minmax(0,1fr)]">
-      <aside className="bg-side border-line flex print:hidden min-h-0 flex-col gap-3 px-2.5 py-3 max-md:row-start-3 max-md:border-t max-md:p-1 md:row-span-2 md:border-r">
-        <div className="flex items-center gap-2.5 px-2 max-md:hidden">
-          <Logo size={24} />
-          <span className="text-title font-semibold">Tidemark</span>
-        </div>
+    <div className="grid h-dvh grid-cols-1 print:block print:h-auto grid-rows-[48px_minmax(0,1fr)_auto] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[48px_minmax(0,1fr)]">
+      <aside className="bg-side border-line flex print:hidden min-h-0 flex-col gap-3 px-2.5 py-3 max-md:row-start-3 max-md:border-t max-md:p-1 md:row-start-2 md:border-r">
         <nav aria-label="Screens" className="flex flex-col gap-px max-md:flex-row">
           {screens.map((s, i) => (
             <Fragment key={s.id}>
@@ -80,8 +76,13 @@ export function App() {
                 onClick={() => {
                   open(s.id);
                 }}
-                className="hover:bg-hover aria-[current=page]:bg-tint group flex min-h-8 items-center gap-2.5 rounded-lg px-2.5 text-left max-md:min-h-11 max-md:flex-1 max-md:justify-center max-md:px-1"
+                className="hover:bg-hover aria-[current=page]:bg-tint group relative flex min-h-8 items-center gap-2.5 rounded-sm px-2.5 text-left max-md:min-h-11 max-md:flex-1 max-md:justify-center max-md:px-1"
               >
+                {/* The current screen is marked by a bar on its left edge. */}
+                <span
+                  aria-hidden="true"
+                  className="bg-accent absolute top-1 bottom-1 left-0 hidden w-[3px] rounded-r-sm group-aria-[current=page]:block max-md:hidden"
+                />
                 <svg
                   aria-hidden="true"
                   viewBox="0 0 20 20"
@@ -99,13 +100,20 @@ export function App() {
         </nav>
         <Clusters sidebar={sidebar} health={health} />
       </aside>
-      <header className="border-line flex min-w-0 print:hidden items-center justify-between gap-3 border-b px-4">
-        <h1 className="text-title m-0 flex items-center gap-2 font-semibold">
-          <span className="md:hidden">
-            <Logo size={22} />
+      <header className="bg-side border-line flex min-w-0 items-center justify-between gap-3 border-b px-4 md:col-span-2 print:hidden">
+        <div className="flex min-w-0 items-center gap-4">
+          <span className="flex shrink-0 items-center gap-2.5 md:w-[172px]">
+            <Logo size={24} />
+            <span className="text-title font-semibold max-md:hidden">Tidemark</span>
           </span>
-          {current.label}
-        </h1>
+          <nav aria-label="Breadcrumb" className="text-t3 flex min-w-0 items-center gap-2">
+            <span className="max-md:hidden">{current.section}</span>
+            <span aria-hidden="true" className="max-md:hidden">
+              ›
+            </span>
+            <h1 className="text-t1 m-0 truncate text-[13px] font-semibold">{current.label}</h1>
+          </nav>
+        </div>
         <div className="flex items-center gap-4">
           <HealthBadge health={health} />
           <SignedIn me={me} />

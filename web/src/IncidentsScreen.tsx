@@ -134,7 +134,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
 
   return (
     <>
-      <div className="mx-auto flex max-w-[1180px] flex-col gap-4 px-6 pt-5 pb-10 print:hidden">
+      <div className="mx-auto flex max-w-[1180px] flex-col gap-4 p-4 print:hidden">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -142,7 +142,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
             onClick={() => {
               move(-1);
             }}
-            className="border-line hover:bg-hover min-h-8 rounded-lg border px-2.5"
+            className="border-line hover:bg-hover min-h-8 rounded-sm border px-2.5"
           >
             ‹
           </button>
@@ -154,7 +154,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
             onClick={() => {
               move(1);
             }}
-            className="border-line hover:bg-hover min-h-8 rounded-lg border px-2.5 disabled:opacity-40"
+            className="border-line hover:bg-hover min-h-8 rounded-sm border px-2.5 disabled:opacity-40"
           >
             ›
           </button>
@@ -166,7 +166,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
                 setPicked(undefined);
                 setOpened(undefined);
               }}
-              className="hover:bg-hover text-accent min-h-8 rounded-lg px-2.5 font-semibold"
+              className="hover:bg-hover text-accent min-h-8 rounded-sm px-2.5 font-semibold"
             >
               This month
             </button>
@@ -180,7 +180,7 @@ export function IncidentsScreen({ onOpen }: { onOpen: (start: ReplayStart) => vo
             onClick={() => {
               window.print();
             }}
-            className="border-line hover:bg-hover ml-auto min-h-8 rounded-lg border px-3 font-medium disabled:opacity-50"
+            className="border-line hover:bg-hover ml-auto min-h-8 rounded-sm border px-3 font-medium disabled:opacity-50"
           >
             Print or save as PDF
           </button>
@@ -299,7 +299,7 @@ function Detail({
   return (
     <section
       aria-label="Incident"
-      className="bg-panel border-line grid content-start gap-3 rounded-2xl border px-5 py-4"
+      className="bg-panel border-line grid content-start gap-3 rounded-md border px-3 py-2.5"
     >
       <div>
         <h3 className="text-title m-0 font-semibold">{incident.service}</h3>
@@ -347,7 +347,7 @@ function Detail({
         onClick={() => {
           onOpen({ at: iso(incident.from), node: incident.service });
         }}
-        className="border-line hover:bg-hover min-h-8 justify-self-start rounded-lg border px-3 font-medium"
+        className="border-line hover:bg-hover min-h-8 justify-self-start rounded-sm border px-3 font-medium"
       >
         Open in Replay
       </button>

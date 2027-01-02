@@ -645,6 +645,10 @@ describe('Replay screen', () => {
         'Most likely: ConfigMap orders-config: pool 20 → 2',
       );
     });
+    // The Likely causes panel beside the map scores the same cause.
+    const causes = screen.getByRole('list', { name: 'Likely causes' });
+    expect(within(causes).getByLabelText('71 points')).toBeInTheDocument();
+    expect(causes).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
     expect(screen.getByRole('region', { name: 'Time slider' })).toHaveTextContent(
       'Alertmanager alert fired: Orders is failing its health check',
     );

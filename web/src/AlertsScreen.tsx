@@ -88,25 +88,27 @@ function Alerts({
     a?.id === undefined ? undefined : all.get(a.id);
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 md:grid-cols-[300px_minmax(0,1fr)]">
+    <div className="grid h-full min-h-0 grid-cols-1 gap-2 p-2 md:grid-cols-[320px_minmax(0,1fr)]">
       <section
         aria-label="Alerts"
-        className="bg-side border-line min-h-0 overflow-auto border-r max-md:border-r-0 max-md:border-b"
+        className="bg-panel border-line min-h-0 overflow-auto rounded-md border"
       >
-        <p className="text-t3 m-0 px-4 pt-3 pb-2">Last 2 hours</p>
-        <ul className="m-0 grid list-none gap-1 px-2 pb-3">
+        <p className="m-0 flex min-h-8 items-center gap-2 px-3 font-semibold">
+          Alerts <span className="text-secondary text-t3 font-normal">Last 2 hours</span>
+        </p>
+        <ul className="m-0 grid list-none p-0">
           {alerts.map((a) => {
             const causes = causesOf(a);
             const top = causes?.state === 'loaded' ? lead(causes.causes[0]) : undefined;
             return (
-              <li key={keyOf(a)}>
+              <li key={keyOf(a)} className="border-line border-t">
                 <button
                   type="button"
                   aria-current={a === alert ? 'true' : undefined}
                   onClick={() => {
                     setPicked(keyOf(a));
                   }}
-                  className="hover:bg-hover aria-[current=true]:bg-tint grid w-full gap-1 rounded-lg px-3 py-2.5 text-left"
+                  className="hover:bg-hover aria-[current=true]:bg-tint grid w-full gap-1 px-3 py-2.5 text-left aria-[current=true]:shadow-[inset_3px_0_var(--color-accent)]"
                 >
                   <span className="flex items-baseline gap-2">
                     <b className="min-w-0 flex-1 truncate font-semibold">{a.title}</b>
@@ -184,8 +186,14 @@ function AlertDetail({
 
   return (
     <div className="min-h-0 overflow-auto">
-      <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-6 pt-5 pb-10">
-        <header className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-2 pb-2">
+        <header
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-md border-l-4 px-3 py-2.5 ${
+            alert.resolved_at === undefined
+              ? 'bg-failing-bg border-lane-failing'
+              : 'bg-panel border-edge'
+          }`}
+        >
           <div>
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="text-heading m-0 font-semibold">{alert.title}</h2>
@@ -213,7 +221,7 @@ function AlertDetail({
                   : { at: alert.fired_at, node: alert.service },
               );
             }}
-            className="border-line hover:bg-hover min-h-8 rounded-lg border px-3 font-medium"
+            className="bg-surface border-card-line hover:bg-hover min-h-8 rounded-sm border px-3 font-medium"
           >
             Open in Replay
           </button>
@@ -247,8 +255,11 @@ function AlertDetail({
         />
 
         {ranked.length > 0 && top && (
-          <section aria-labelledby="ranked-causes">
-            <h3 id="ranked-causes" className="text-title m-0 mb-2 font-semibold">
+          <section
+            aria-labelledby="ranked-causes"
+            className="bg-panel border-line rounded-md border px-3 py-2.5"
+          >
+            <h3 id="ranked-causes" className="m-0 mb-2 text-[13px] font-semibold">
               Likely causes, ranked
             </h3>
             <ol aria-labelledby="ranked-causes" className="m-0 grid list-none gap-2 p-0">
@@ -297,7 +308,7 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
       const before = minutes(ms(change.occurred_at), ms(alert.fired_at));
       body = (
         <div className="flex items-center gap-4">
-          <span className="bg-tint grid size-11 shrink-0 place-items-center rounded-xl">
+          <span className="bg-tint grid size-11 shrink-0 place-items-center rounded-sm">
             <Icon d={changeIcon(change)} className="stroke-accent size-5" />
           </span>
           <span className="flex min-w-0 flex-1 flex-col">
@@ -329,7 +340,7 @@ function Answer({ alert, causes }: { alert: Alert; causes: CausesState | undefin
   return (
     <section
       aria-label="Most likely cause"
-      className="bg-panel border-line rounded-2xl border px-5 py-4"
+      className="bg-panel border-line rounded-md border px-3 py-2.5"
     >
       {body}
     </section>
@@ -390,10 +401,10 @@ export function WhatHappened({
   return (
     <section
       aria-label="Cause and resolution"
-      className="bg-panel border-line grid gap-3 rounded-2xl border px-5 py-4"
+      className="bg-panel border-line grid gap-3 rounded-md border px-3 py-2.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-title m-0 font-semibold">Cause and resolution</h3>
+        <h3 className="m-0 text-[13px] font-semibold">Cause and resolution</h3>
         {!editing && (
           <button
             type="button"
@@ -584,8 +595,11 @@ function Spread({
   const chain = spreadOf(events, alert, cause);
   if (chain.length === 0) return null;
   return (
-    <section aria-labelledby="how-it-spread">
-      <h3 id="how-it-spread" className="text-title m-0 mb-2 font-semibold">
+    <section
+      aria-labelledby="how-it-spread"
+      className="bg-panel border-line rounded-md border px-3 py-2.5"
+    >
+      <h3 id="how-it-spread" className="m-0 mb-2 text-[13px] font-semibold">
         How it spread
       </h3>
       <ol className="m-0 flex list-none items-stretch gap-2 overflow-x-auto p-0 pb-1">
@@ -606,7 +620,7 @@ function Spread({
               </svg>
             )}
             <span
-              className={`bg-panel flex h-full w-[190px] flex-col gap-0.5 rounded-xl border px-3 py-2 ${
+              className={`bg-panel flex h-full w-[190px] flex-col gap-0.5 rounded-sm border px-3 py-2 ${
                 e.kind === 'failing' || e.kind === 'alert'
                   ? 'border-failing/50'
                   : e.kind === 'affected'
@@ -708,7 +722,7 @@ function MapPanel({
   return (
     <section
       aria-label="What happened"
-      className="bg-panel border-line flex flex-col overflow-hidden rounded-2xl border"
+      className="bg-panel border-line flex flex-col overflow-hidden rounded-md border"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
         <h3 className="m-0 font-semibold">
@@ -820,7 +834,7 @@ function CauseRow({
       type="button"
       aria-pressed={pressed}
       onClick={onPick}
-      className="bg-panel border-line hover:bg-hover aria-pressed:ring-accent grid w-full gap-2 rounded-xl border px-4 py-3 text-left aria-pressed:ring-2"
+      className="bg-panel border-line hover:bg-hover aria-pressed:ring-accent grid w-full gap-2 rounded-sm border px-4 py-3 text-left aria-pressed:ring-2"
     >
       <span className="flex min-w-0 items-center gap-2.5">
         <span className="text-accent font-semibold tabular-nums">{rank}</span>

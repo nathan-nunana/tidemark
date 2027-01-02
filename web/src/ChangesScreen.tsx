@@ -73,7 +73,7 @@ function Gaps({ gaps }: { gaps: Gap[] }) {
     <p
       key={gap.cluster + gap.from}
       role="status"
-      className="bg-affected-bg text-t1 border-affected/40 mt-3 mb-0 rounded-xl border px-4 py-2.5"
+      className="bg-affected-bg text-t1 border-lane-affected m-0 rounded-md border-l-4 px-3 py-2"
     >
       <strong className="font-semibold">{describeGap(gap)}</strong> Changes made then may be
       missing, or found late when it came back.
@@ -138,17 +138,9 @@ function ChangeList({
   );
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_400px]">
-      <div className="min-h-0 overflow-auto px-6 pt-6 pb-10">
-        <h2 className="text-heading m-0 font-semibold">
-          {plural(changes.length, 'event', 'events')} in {plural(sets.length, 'change', 'changes')},{' '}
-          {SINCE_WORDS[since]}
-        </h2>
-        <p className="text-t2 mt-1 mb-0 max-w-[64ch]">
-          Events that share a commit, image or pipeline show as one change.
-        </p>
-
-        <div className="mt-4 flex flex-wrap gap-2">
+    <div className="grid h-full min-h-0 grid-cols-1 gap-2 p-2 lg:grid-cols-[minmax(0,1fr)_400px]">
+      <div className="flex min-h-0 flex-col gap-2 overflow-auto">
+        <div className="flex flex-wrap gap-2">
           <input
             type="search"
             aria-label="Search changes"
@@ -157,7 +149,7 @@ function ChangeList({
             onChange={(e) => {
               setQuery(e.target.value);
             }}
-            className="bg-panel border-line placeholder:text-t3 min-h-8 min-w-0 flex-[1_1_260px] rounded-lg border px-3"
+            className="bg-page border-card-line placeholder:text-t3 min-h-8 min-w-0 flex-[0_1_320px] rounded-sm border px-3"
           />
           {clusters.length > 0 && (
             <select
@@ -166,7 +158,7 @@ function ChangeList({
               onChange={(e) => {
                 setCluster(e.target.value);
               }}
-              className="bg-panel border-line min-h-8 rounded-lg border px-2"
+              className="bg-page border-card-line min-h-8 rounded-sm border px-2"
             >
               <option value="">All clusters</option>
               {clusters.map((c) => (
@@ -182,14 +174,14 @@ function ChangeList({
             onChange={(e) => {
               onSince(e.target.value === '24h' ? '24h' : '2h');
             }}
-            className="bg-panel border-line min-h-8 rounded-lg border px-2"
+            className="bg-surface border-card-line ml-auto min-h-8 rounded-sm border px-2"
           >
             <option value="2h">Last 2 hours</option>
             <option value="24h">Last 24 hours</option>
           </select>
         </div>
 
-        <div role="group" aria-label="Filter by source" className="mt-3 flex flex-wrap gap-2">
+        <div role="group" aria-label="Filter by source" className="flex flex-wrap gap-1.5">
           {filters.map((f) => (
             <button
               key={f.id}
@@ -198,7 +190,7 @@ function ChangeList({
               onClick={() => {
                 setFilter(f.id);
               }}
-              className="hover:bg-hover aria-pressed:bg-tint aria-pressed:text-accent text-t2 min-h-[30px] rounded-full px-4 font-medium"
+              className="border-card-line hover:bg-hover aria-pressed:bg-tint aria-pressed:border-accent aria-pressed:text-t1 text-t2 min-h-7 rounded-sm border px-3 font-medium"
             >
               {f.label} <span className="ml-1 opacity-75">{f.count}</span>
             </button>
@@ -207,50 +199,60 @@ function ChangeList({
 
         <Gaps gaps={gaps} />
 
-        <table
-          aria-label="Changes"
-          className="bg-surface mt-4 w-full border-separate border-spacing-0 overflow-hidden rounded-2xl text-left"
-        >
-          <thead className="text-t3">
-            <tr>
-              <th scope="col" className="w-16 px-4 py-3 font-medium">
-                Time
-              </th>
-              <th scope="col" className="px-4 py-3 font-medium">
-                Change
-              </th>
-              <th scope="col" className="w-[30%] px-4 py-3 font-medium">
-                Source and place
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) =>
-              'gap' in row ? (
-                <tr key={`gap-${row.gap.cluster}-${row.gap.from}`}>
-                  <td
-                    colSpan={3}
-                    className="border-line bg-affected-bg/60 text-t2 border-t px-4 py-2"
-                  >
-                    {describeGap(row.gap)} Changes made then may be missing.
-                  </td>
-                </tr>
-              ) : (
-                <ChangeRow
-                  key={row.set.id}
-                  set={row.set}
-                  picked={row.set === picked}
-                  onPick={() => {
-                    setPicked(row.set.id);
-                  }}
-                />
-              ),
-            )}
-          </tbody>
-        </table>
-        {shown.length === 0 && (
-          <p className="text-t3 mt-4">No changes match. Clear the search or pick another source.</p>
-        )}
+        <section className="bg-panel border-line rounded-md border">
+          <header className="flex min-h-8 flex-wrap items-center gap-x-2 px-3 py-1">
+            <h2 className="m-0 text-[13px] font-semibold">
+              {plural(changes.length, 'event', 'events')} in{' '}
+              {plural(sets.length, 'change', 'changes')}, {SINCE_WORDS[since]}
+            </h2>
+            <span className="text-secondary text-t3">
+              Events that share a commit, image or pipeline show as one change.
+            </span>
+          </header>
+          <table aria-label="Changes" className="w-full border-separate border-spacing-0 text-left">
+            <thead className="text-accent">
+              <tr>
+                <th scope="col" className="w-16 px-3 py-2 font-medium">
+                  Time
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Change
+                </th>
+                <th scope="col" className="w-[30%] px-3 py-2 font-medium">
+                  Source and place
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) =>
+                'gap' in row ? (
+                  <tr key={`gap-${row.gap.cluster}-${row.gap.from}`}>
+                    <td
+                      colSpan={3}
+                      className="border-line bg-affected-bg/60 text-t2 border-t px-3 py-2"
+                    >
+                      {describeGap(row.gap)} Changes made then may be missing.
+                    </td>
+                  </tr>
+                ) : (
+                  <ChangeRow
+                    key={row.set.id}
+                    set={row.set}
+                    picked={row.set === picked}
+                    onPick={() => {
+                      setPicked(row.set.id);
+                    }}
+                  />
+                ),
+              )}
+            </tbody>
+          </table>
+          {shown.length === 0 && (
+            <p className="text-t3 m-0 px-3 py-3">
+              No changes match. Clear the search or pick another source.
+            </p>
+          )}
+        </section>
       </div>
       {picked && <Drawer set={picked} sourceRows={sourceRows} onReplay={onReplay} />}
     </div>
@@ -295,10 +297,10 @@ function ChangeRow({
       className="hover:bg-hover aria-selected:bg-tint cursor-pointer align-top"
       onClick={onPick}
     >
-      <td className="border-line text-t3 border-t px-4 py-3 tabular-nums">
+      <td className="border-line text-t3 border-t px-3 py-2 tabular-nums">
         {formatClock(set.startedAt)}
       </td>
-      <td className="border-line border-t px-4 py-3">
+      <td className="border-line border-t px-3 py-2">
         {/* The title is the row's control, so keyboards and readers reach it. */}
         <button
           type="button"
@@ -318,7 +320,7 @@ function ChangeRow({
         )}
         <span className="text-t3 block break-all">{set.actor}</span>
       </td>
-      <td className="border-line border-t px-4 py-3">
+      <td className="border-line border-t px-3 py-2">
         {set.sources.map((s) => sourceLabels[s]).join(', ')}
         {place !== '' && <span className="text-t3 block">{place}</span>}
         {set.events.length > 1 && (
@@ -376,7 +378,7 @@ function Drawer({
   return (
     <aside
       aria-label="Change detail"
-      className="bg-side border-line flex min-h-0 flex-col gap-4 overflow-auto border-l px-5 py-5 max-lg:border-t max-lg:border-l-0"
+      className="bg-panel border-line flex min-h-0 flex-col gap-4 overflow-auto rounded-md border px-4 py-3"
     >
       <div>
         <span className="text-t3">
@@ -415,7 +417,7 @@ function Drawer({
       {diff.length > 0 && (
         <section aria-label="What changed">
           <h4 className="m-0 mb-1.5 font-semibold">What changed</h4>
-          <div className="border-line bg-well overflow-hidden rounded-xl border font-mono text-xs">
+          <div className="border-line bg-well overflow-hidden rounded-sm border font-mono text-xs">
             {diff.map((row, i) => (
               <div
                 key={`${row.path}-${String(i)}`}
