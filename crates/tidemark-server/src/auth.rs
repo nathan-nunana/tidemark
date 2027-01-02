@@ -22,8 +22,8 @@ use openidconnect::{
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
     Scope as OidcScope, TokenResponse, TokenUrl, UserInfoClaims, UserInfoUrl,
     core::{
-        CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm,
-        CoreJwsSigningAlgorithm, CoreProviderMetadata,
+        CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJsonWebKeySet,
+        CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
     },
     http,
     url::{self, Url},
@@ -127,6 +127,10 @@ impl fmt::Debug for OidcSettings {
 #[derive(Debug)]
 pub struct Oidc {
     client: Client,
+    /// Kept to rebuild `client` with the provider's current keys.
+    metadata: CoreProviderMetadata,
+    client_secret: ClientSecret,
+    redirect: RedirectUrl,
     http: reqwest::Client,
     scopes: Vec<String>,
     pub teams: Teams,
@@ -230,14 +234,19 @@ impl Oidc {
             .public_url
             .join("auth/callback")
             .context("could not build the callback URL")?;
+        let client_secret = ClientSecret::new(settings.client_secret);
+        let redirect = RedirectUrl::from_url(redirect);
         let client = CoreClient::from_provider_metadata(
-            metadata,
+            metadata.clone(),
             ClientId::new(settings.client_id),
-            Some(ClientSecret::new(settings.client_secret)),
+            Some(client_secret.clone()),
         )
-        .set_redirect_uri(RedirectUrl::from_url(redirect));
+        .set_redirect_uri(redirect.clone());
         Ok(Self {
             client,
+            metadata,
+            client_secret,
+            redirect,
             http,
             scopes: settings.scopes,
             teams: settings.teams,
@@ -245,6 +254,26 @@ impl Oidc {
             origin: settings.public_url.origin().ascii_serialization(),
             public_url: settings.public_url,
         })
+    }
+
+    /// The provider's signing keys as they are now. Providers rotate them,
+    /// Dex every 6 hours, so the keys discovery read at start stop matching
+    /// new ID tokens; each sign-in reads them again.
+    async fn current_keys(&self) -> anyhow::Result<CoreJsonWebKeySet> {
+        CoreJsonWebKeySet::fetch_async(self.metadata.jwks_uri(), &http_client(&self.http))
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .context("could not read the identity provider's keys")
+    }
+
+    /// The client, verifying ID tokens with `keys`.
+    fn client_with(&self, keys: CoreJsonWebKeySet) -> Client {
+        CoreClient::from_provider_metadata(
+            self.metadata.clone().set_jwks(keys),
+            self.client.client_id().clone(),
+            Some(self.client_secret.clone()),
+        )
+        .set_redirect_uri(self.redirect.clone())
     }
 
     /// Holds a sign-in while the identity provider answers, so only the
@@ -457,8 +486,8 @@ async fn callback(
 /// Swaps the code for tokens, checks the ID token, and reads who signed in.
 async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Session> {
     let http = http_client(&oidc.http);
-    let tokens = oidc
-        .client
+    let client = oidc.client_with(oidc.current_keys().await?);
+    let tokens = client
         .exchange_code(AuthorizationCode::new(code))?
         .set_pkce_verifier(PkceCodeVerifier::new(login.pkce_verifier))
         .request_async(&http)
@@ -470,7 +499,7 @@ async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Sessi
         .context("the identity provider sent no ID token")?
         .to_string();
     let id_token: GroupsIdToken = raw.parse().context("the ID token is malformed")?;
-    let verifier = oidc.client.id_token_verifier();
+    let verifier = client.id_token_verifier();
     let claims = id_token
         .claims(&verifier, &Nonce::new(login.nonce))
         .context("the ID token did not verify")?;
@@ -489,8 +518,7 @@ async fn finish(oidc: &Oidc, code: String, login: Login) -> anyhow::Result<Sessi
     let groups = if let Some(groups) = &claims.additional_claims().groups {
         groups.clone()
     } else {
-        let info: UserInfoClaims<Groups, CoreGenderClaim> = oidc
-            .client
+        let info: UserInfoClaims<Groups, CoreGenderClaim> = client
             .user_info(
                 tokens.access_token().clone(),
                 Some(claims.subject().clone()),
@@ -962,6 +990,49 @@ pub(crate) mod tests {
             teams,
         };
         Oidc::new(metadata, settings, reqwest::Client::new()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_sign_in_reads_the_providers_current_keys() {
+        use openidconnect::JsonWebKey as _;
+
+        // The provider serves one key, then another, as Dex does when it
+        // rotates its keys every 6 hours.
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        let keys = axum::Router::new().route(
+            "/keys",
+            get(move || {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    axum::Json(serde_json::json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256",
+                        "kid": format!("key-{n}"), "e": "AQAB",
+                        "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, keys).await.unwrap() });
+        let oidc = Oidc::new(
+            provider(
+                &format!("{base}/auth"),
+                &format!("{base}/keys"),
+                &format!("{base}/token"),
+            ),
+            settings_for(&base),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let key_ids = |keys: CoreJsonWebKeySet| -> Vec<String> {
+            keys.keys()
+                .iter()
+                .filter_map(|key| key.key_id().map(|id| id.as_str().to_owned()))
+                .collect()
+        };
+        assert_eq!(key_ids(oidc.current_keys().await.unwrap()), ["key-0"]);
+        assert_eq!(key_ids(oidc.current_keys().await.unwrap()), ["key-1"]);
     }
 
     /// Signs a user in by writing their session straight to the store, and

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Sign-in no longer fails after the identity provider rotates its signing keys. The server read the provider's key set once at start, so after Dex's rotation, every 6 hours, each sign-in failed with "the ID token did not verify: No matching key found" until the server restarted. Each sign-in now reads the current keys.
+
 ## [0.4.5] - 2027-01-01
 
 ### Fixed
