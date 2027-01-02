@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-02
+
 ### Changed
 
 - The Incidents calendar takes less room: each incident is one line, and a day with more than three shows two and a **more** button for the rest, so a busy day no longer stretches its week.
@@ -212,7 +214,8 @@ Explaining alerts and reading by agents: ranked causes, service links, alert web
 - The agent checks at startup whether it can write to what it watches or read Secrets. It logs a warning, and the cluster's row on the Sources screen lists what it can also do.
 - An install guide for EKS in `docs/install.md`.
 
-[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/nathan-nunana/tidemark/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/nathan-nunana/tidemark/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/nathan-nunana/tidemark/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/nathan-nunana/tidemark/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/nathan-nunana/tidemark/compare/v0.4.6...v0.4.7

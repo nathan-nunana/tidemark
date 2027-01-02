@@ -2,6 +2,10 @@
 
 Check the [changelog](https://github.com/nathan-nunana/tidemark/blob/main/CHANGELOG.md) for what each release changes before you upgrade.
 
+## From 0.5.0 to 0.5.1
+
+Upgrade the server, which serves the web UI. The agents don't change, and there is no migration.
+
 ## From 0.4.8 to 0.5.0
 
 Upgrade the server. The cluster agents don't change. The server runs a migration when it starts, which adds the table for the causes and resolutions people record. Agents stay read-only: to let one record causes through `tm mcp`, add `record: true` to its entry in the teams file, and install the new `tm` where it runs.
