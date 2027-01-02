@@ -24,10 +24,10 @@ Terraform, Argo CD, Flux and Helm appear once they have sent a change. GitLab an
 
 ## A cluster's status
 
-- "No agent heartbeat, so changes may be missing", in orange: the server has changes from this cluster but no heartbeat on record from its agent, so it can't tell whether anything is still watching.
+- "No agent heartbeat, so changes may be missing", in yellow: the server has changes from this cluster but no heartbeat on record from its agent, so it can't tell whether anything is still watching.
 - "Offline since 14:02", in red: no heartbeat for more than 2 minutes. Changes made while it is offline may be missing, or found late when it comes back. See [Troubleshooting](../troubleshooting.md).
-- "Online, after being offline 13:34 to 13:46", in orange: it is back, and changes from that gap may have been found late.
+- "Online, after being offline 13:34 to 13:46", in yellow: it is back, and changes from that gap may have been found late.
 
 ## Agents
 
-A second table lists each cluster's agent: where it reads who made changes from, what it can do beyond reading, and when it was last heard from. "Nothing" is what you want beyond reading. Otherwise it reads, in orange, such as "Agent can also write deployments in shop. It only needs to read; remove these from its service account.": the agent asked the API server what it may do at startup and found more than reading. You see a namespace only if your teams cover it.
+A second table lists each cluster's agent: where it reads who made changes from, what it can do beyond reading, and when it was last heard from. "Nothing" is what you want beyond reading. Otherwise it reads, in yellow, such as "Agent can also write deployments in shop. It only needs to read; remove these from its service account.": the agent asked the API server what it may do at startup and found more than reading. You see a namespace only if your teams cover it.

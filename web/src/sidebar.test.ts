@@ -16,11 +16,12 @@ describe('clusterLines', () => {
         [gap],
       ),
     ).toEqual([
-      { name: 'prod-eu-1', status: 'Connected', offline: false },
+      { name: 'prod-eu-1', status: 'Connected', offline: false, gap: false },
       {
         name: 'prod-us-1',
         status: `Gap ${formatClock(gap.from)} to ${formatClock(gap.to)}`,
         offline: false,
+        gap: true,
       },
     ]);
   });
@@ -36,8 +37,8 @@ describe('clusterLines', () => {
         [],
       ),
     ).toEqual([
-      { name: 'a', status: `Offline since ${formatClock(heard)}`, offline: true },
-      { name: 'b', status: 'No heartbeat', offline: true },
+      { name: 'a', status: `Offline since ${formatClock(heard)}`, offline: true, gap: false },
+      { name: 'b', status: 'No heartbeat', offline: true, gap: false },
     ]);
   });
 });

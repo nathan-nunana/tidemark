@@ -860,7 +860,7 @@ function Causes({ ranked, onPick }: { ranked: Cause[]; onPick: (change: Change) 
                   </span>
                   <span aria-hidden="true" className="bg-tile mt-1.5 block h-1.5 rounded-sm">
                     <span
-                      className="bg-accent block h-full rounded-sm"
+                      className={`block h-full rounded-sm ${i === 0 ? 'bg-accent' : 'bg-edge'}`}
                       style={{ width: `${String((cause.score / best) * 100)}%` }}
                     />
                   </span>
@@ -2207,7 +2207,7 @@ function TimeSlider({
               key={`band${String(from)}`}
               aria-hidden="true"
               style={{ left: pct(from), width: pct(begin + to - from) }}
-              className="bg-failing-bg border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
+              className="bg-lane-failing/8 border-failing/40 pointer-events-none absolute top-6 bottom-5 rounded-sm border-x"
             />
           ))}
           {gaps.map((gap) => {

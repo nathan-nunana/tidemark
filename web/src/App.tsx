@@ -307,13 +307,24 @@ function Clusters({ sidebar, health }: { sidebar: Sidebar; health: ServerHealth 
           <h2 className="text-t3 m-0 pb-0.5 text-[11px] font-semibold">Clusters</h2>
           <ul className="m-0 grid list-none gap-1 p-0">
             {sidebar.clusters.map((c) => (
-              <li key={c.name} className="flex min-w-0 items-center gap-2">
+              <li
+                key={c.name}
+                className="grid min-w-0 grid-cols-[7px_minmax(0,1fr)] items-center gap-x-2"
+              >
                 <span
                   aria-hidden="true"
-                  className={`size-[7px] shrink-0 rounded-full ${c.offline ? 'bg-failing' : 'bg-healthy'}`}
+                  className={`size-[7px] rounded-full ${
+                    c.offline ? 'bg-failing' : c.gap ? 'bg-affected' : 'bg-healthy'
+                  }`}
                 />
-                <span className="truncate">{c.name}</span>
-                <span className={`ml-auto shrink-0 ${c.offline ? 'text-failing' : 'text-healthy'}`}>
+                <span className="text-t1 truncate" title={c.name}>
+                  {c.name}
+                </span>
+                <span
+                  className={`col-start-2 truncate text-[11.5px] ${
+                    c.offline ? 'text-failing' : c.gap ? 'text-affected' : 'text-healthy'
+                  }`}
+                >
                   {c.status}
                 </span>
               </li>
