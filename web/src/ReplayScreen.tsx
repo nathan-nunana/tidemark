@@ -33,6 +33,8 @@ import {
   incidentAt,
   isPast,
   ms,
+  type Marker,
+  placeMarkers,
   nodeFor,
   nodeForSet,
   statusAt,
@@ -1913,7 +1915,8 @@ const SOURCE_TAG: Record<Change['source'], string> = {
 };
 
 /** Marker rows on the changes lane, so markers close in time don't overlap.
- * Two at most, so the lane stays short; past that, markers fold together. */
+ * Two, so the lane stays short; past that, changes fold together, and an
+ * alert or likely cause that can't fold opens another row. */
 const MARKER_ROW = 24;
 const MARKER_ROWS = 2;
 
@@ -1983,50 +1986,55 @@ function TimeSlider({
   const ticks = [0, 1, 2, 3].map((i) => begin + ((end - begin) * i) / 3);
   const rank = new Map(ranked.map((cause, i) => [cause.change_set_id, i + 1]));
 
-  // Oldest first, each marker takes the first row where it clears the last
-  // one by its width. Positions are in pixels of the track. With both rows
-  // taken, a change folds into the change marker it would cover, which counts
-  // it. An alert or a likely cause never folds: it takes a third row if it
-  // must, so markers don't cover each other.
-  interface Item {
+  // A marker's width follows its words: 11px semibold runs about 7px a
+  // character, with 14px of padding and border, and a likely cause's rank
+  // adds its number and a gap.
+  interface Item extends Marker {
     at: number;
-    width: number;
     tag: string;
     set?: ChangeSet;
     alert?: Replay['alerts'][number];
   }
-  const items: Item[] = [
+  const markers: Item[] = [
     ...sets.map((set): Item => {
       const tag = set.sources.map((source) => SOURCE_TAG[source]).join('+');
-      const width = 22 + tag.length * 6 + (rank.has(set.id) ? 12 : 0);
-      return { set, tag, at: ms(set.startedAt), width };
+      const ranked = rank.has(set.id);
+      return {
+        set,
+        tag,
+        at: ms(set.startedAt),
+        x: share(ms(set.startedAt)) * track,
+        width: 14 + tag.length * 7 + (ranked ? 11 : 0),
+        folds: !ranked,
+        hosts: true,
+        kind: 'change',
+      };
     }),
     ...replay.alerts
       .filter((alert) => inView(ms(alert.fired_at)))
-      .map((alert): Item => ({ alert, tag: 'Alert', at: ms(alert.fired_at), width: 44 })),
-  ].sort((a, b) => a.at - b.at);
-  const lastInRow: number[] = [];
-  const lastSet: (number | undefined)[] = [];
-  const placed: (Item & { row: number; more: ChangeSet[] })[] = [];
-  for (const item of items) {
-    const x = share(item.at) * track;
-    let row = track === 0 ? 0 : lastInRow.findIndex((right) => x - item.width / 2 > right + 2);
-    if (row === -1 && lastInRow.length < MARKER_ROWS) row = lastInRow.length;
-    if (row === -1) {
-      // The row that frees up first holds the marker this one would cover.
-      const freest = lastInRow.indexOf(Math.min(...lastInRow));
-      const host = placed[lastSet[freest] ?? lastSet.findLast((i) => i !== undefined) ?? -1];
-      if (host && item.set && !rank.has(item.set.id)) {
-        host.more.push(item.set);
-        continue;
-      }
-      row = lastInRow.length <= MARKER_ROWS ? lastInRow.length : freest;
-    }
-    lastInRow[row] = x + item.width / 2 + 14;
-    if (item.set) lastSet[row] = placed.length;
-    placed.push({ ...item, row, more: [] });
-  }
-  const lane = Math.max(1, lastInRow.length) * MARKER_ROW + 4;
+      .map((alert): Item => ({
+        alert,
+        tag: 'Alert',
+        at: ms(alert.fired_at),
+        x: share(ms(alert.fired_at)) * track,
+        width: 46,
+        folds: true,
+        hosts: true,
+        kind: 'alert',
+      })),
+  ];
+  // Before the track is measured, as in tests, every marker sits in one row.
+  const placed = (
+    track === 0
+      ? markers.map((m) => ({ ...m, row: 0, more: [] as Item[] }))
+      : placeMarkers(markers, MARKER_ROWS)
+  ).map((m) => ({
+    ...m,
+    more: m.more.flatMap((f) => (f.set ? [f.set] : [])),
+    alsoFired: m.more.flatMap((f) => (f.alert ? [f.alert] : [])),
+  }));
+  const rowCount = Math.max(0, ...placed.map((m) => m.row + 1));
+  const lane = Math.max(1, rowCount) * MARKER_ROW + 4;
 
   return (
     <section
@@ -2225,9 +2233,13 @@ function TimeSlider({
                 }`}
               />
             ))}
-          {placed.map(({ set, alert, at, tag, row, more }) => {
+          {placed.map(({ set, alert, at, tag, row, more, alsoFired }) => {
             if (alert) {
-              const label = `${clock(at)} ${alertNoun(alertTool(alert.source))}: ${alert.title}`;
+              const label = [alert, ...alsoFired]
+                .map(
+                  (a) => `${clock(ms(a.fired_at))} ${alertNoun(alertTool(a.source))}: ${a.title}`,
+                )
+                .join(', and ');
               return (
                 <button
                   key={alert.fired_at + alert.service}
@@ -2241,6 +2253,11 @@ function TimeSlider({
                   className="bg-failing-bg text-failing absolute flex h-5 -translate-x-1/2 items-center rounded-sm px-1.5 text-[11px] leading-none font-semibold whitespace-nowrap"
                 >
                   Alert
+                  {alsoFired.length > 0 && (
+                    <span className="ml-1 tabular-nums opacity-80">
+                      +{String(alsoFired.length)}
+                    </span>
+                  )}
                 </button>
               );
             }

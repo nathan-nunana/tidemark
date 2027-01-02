@@ -1230,3 +1230,57 @@ export function useReplay(at?: number): ReplayState {
 
   return replay;
 }
+
+/** A marker on the timeline's changes lane, before it is given a row. */
+export interface Marker {
+  /** Its centre, in pixels from the start of the track. */
+  x: number;
+  /** Its width in pixels, without a count of folded markers. */
+  width: number;
+  /** Whether it may fold into a marker of its kind it would cover. */
+  folds: boolean;
+  /** Whether other markers of its kind may fold into it. */
+  hosts: boolean;
+  /** Markers fold only into their own kind, so an alert never hides a change. */
+  kind: string;
+}
+
+/** The width a `+N` count of folded markers adds to its host. */
+export const foldedWidth = (n: number) => (n === 0 ? 0 : 10 + String(n).length * 7);
+
+/**
+ * Gives each marker a row so none covers another. Oldest first, a marker
+ * takes the first row where it clears the last one there; with `rows`
+ * taken, a marker that folds joins the nearest host of its kind that ends
+ * a row, which grows by its count, and anything else opens a row of its own.
+ */
+export function placeMarkers<T extends Marker>(
+  markers: readonly T[],
+  rows: number,
+): (T & { row: number; more: T[] })[] {
+  const GAP = 16;
+  const placed: (T & { row: number; more: T[] })[] = [];
+  /** The placed marker that ends each row. */
+  const last: number[] = [];
+  const right = (i: number) => {
+    const p = placed[i];
+    return p ? p.x + (p.width + foldedWidth(p.more.length)) / 2 : -Infinity;
+  };
+  for (const marker of [...markers].sort((a, b) => a.x - b.x)) {
+    const left = marker.x - marker.width / 2;
+    let row = last.findIndex((i) => left >= right(i) + GAP);
+    if (row === -1 && last.length < rows) row = last.length;
+    if (row === -1 && marker.folds) {
+      const hosts = last.filter((i) => placed[i]?.hosts === true && placed[i].kind === marker.kind);
+      const host = placed[Math.max(-1, ...hosts)];
+      if (host) {
+        host.more.push(marker);
+        continue;
+      }
+    }
+    if (row === -1) row = last.length;
+    last[row] = placed.length;
+    placed.push({ ...marker, row, more: [] });
+  }
+  return placed;
+}

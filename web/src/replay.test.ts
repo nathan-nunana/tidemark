@@ -8,6 +8,7 @@ import {
   eventsOf,
   failureOrder,
   fitWindow,
+  foldedWidth,
   groupedByProject,
   incidentAt,
   layOut,
@@ -16,6 +17,7 @@ import {
   nodeName,
   nodeFor,
   nodeForSet,
+  placeMarkers,
   replayFromChanges,
   statusAt,
   upstreamOf,
@@ -842,5 +844,63 @@ describe('areasOf', () => {
       geometry,
     );
     expect(areas).toEqual([]);
+  });
+});
+
+describe('placeMarkers', () => {
+  const change = (x: number, width = 40, folds = true) => ({
+    x,
+    width,
+    folds,
+    hosts: true,
+    kind: 'change',
+  });
+  const alert = (x: number) => ({ x, width: 46, folds: true, hosts: true, kind: 'alert' });
+  // No two markers in a row may cover each other, counts included.
+  const apart = (placed: ReturnType<typeof placeMarkers>) => {
+    for (const a of placed) {
+      for (const b of placed) {
+        if (a === b || a.row !== b.row) continue;
+        const [l, r] = a.x < b.x ? [a, b] : [b, a];
+        const half = (m: typeof a) => (m.width + foldedWidth(m.more.length)) / 2;
+        expect(l.x + half(l)).toBeLessThan(r.x - half(r));
+      }
+    }
+  };
+
+  it('puts markers that clear each other in one row', () => {
+    const placed = placeMarkers([change(0), change(100), alert(200)], 2);
+    expect(placed.map((m) => m.row)).toEqual([0, 0, 0]);
+  });
+
+  it('folds crowded changes into the marker they would cover, counting them', () => {
+    const placed = placeMarkers([change(0), change(10), change(20), change(30)], 2);
+    expect(placed).toHaveLength(2);
+    expect(placed[1]?.more).toHaveLength(2);
+    apart(placed);
+  });
+
+  it('opens a row for a likely cause rather than cover another', () => {
+    const placed = placeMarkers([change(0), change(10), change(20, 50, false)], 2);
+    expect(placed.map((m) => m.row)).toEqual([0, 1, 2]);
+    apart(placed);
+  });
+
+  it('folds an alert only into another alert', () => {
+    const placed = placeMarkers([change(0), change(10), alert(20), alert(30)], 2);
+    expect(placed.map((m) => [m.kind, m.row, m.more.length])).toEqual([
+      ['change', 0, 0],
+      ['change', 1, 0],
+      ['alert', 2, 1],
+    ]);
+    apart(placed);
+  });
+
+  it('keeps a grown host clear of the next marker in its row', () => {
+    // Many changes fold into the first, whose count makes it wider; a later
+    // marker that would touch it goes to another row.
+    const crowd = [0, 2, 4, 6, 8, 10].map((x) => change(x));
+    const placed = placeMarkers([...crowd, change(70), change(90)], 2);
+    apart(placed);
   });
 });

@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- Replay's timeline markers no longer cover each other: alerts take part in the placement, and an alert or likely cause that can't fit takes a third row. Health bars too short for their words drop them instead of showing clipped fragments, and lane names have more room.
+- Replay's timeline markers no longer cover each other: alerts take part in the placement, markers are sized by their words and counts, alerts close together fold into one (`Alert +1`), and a likely cause that can't fit takes another row, so narrow windows no longer stack markers on top of each other. Health bars too short for their words drop them instead of showing clipped fragments, and lane names have more room.
 - A repository that deployed nothing sits in the first column with the other repositories, instead of alone at the far end of its box. Calls between apps are drawn fainter, since they cross both boxes.
 - Replay opens at the present when no alert fired, as documented. On a cluster with an agent it opened at the start of the window, so a workload that failed and recovered earlier, such as a single pod restarting during an upgrade, looked like a current problem.
 
