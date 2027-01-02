@@ -5,13 +5,13 @@ This page runs the demo incident in Docker, then has Tidemark watch a throwaway 
 The images are built from the repository, so start with a checkout of the release:
 
 ```bash
-git clone --branch v0.4.8 https://github.com/nathan-nunana/tidemark.git
+git clone --branch v0.5.0 https://github.com/nathan-nunana/tidemark.git
 cd tidemark
 docker build --target server -t tidemark:local .
 docker build --target agent -t tidemark-agent:local .
 ```
 
-On an amd64 machine you can pull the public `ghcr.io/nathan-nunana/tidemark:0.4.8` and `ghcr.io/nathan-nunana/tidemark-agent:0.4.8` instead of building.
+On an amd64 machine you can pull the public `ghcr.io/nathan-nunana/tidemark:0.5.0` and `ghcr.io/nathan-nunana/tidemark-agent:0.5.0` instead of building.
 
 ## See the demo
 

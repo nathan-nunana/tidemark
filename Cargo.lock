@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "tidemark-agent"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "tidemark-cli"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "tidemark-core"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "regex",
  "serde",
@@ -4238,7 +4238,7 @@ dependencies = [
 
 [[package]]
 name = "tidemark-server"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "aws-config",
