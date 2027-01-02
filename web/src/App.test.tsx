@@ -465,6 +465,8 @@ describe('Replay screen', () => {
     let picked = screen.getByRole('region', { name: 'Picked' });
     expect(picked).toHaveTextContent('Change');
     expect(picked).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');
+    // Someone changed it by hand, with no pipeline behind it, and the card says so.
+    expect(picked).toHaveTextContent('Made outside CI');
 
     // A stretch of health says what happened and which changes came just before.
     fireEvent.click(
@@ -487,6 +489,12 @@ describe('Replay screen', () => {
     expect(line).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(line);
     expect(screen.queryByRole('region', { name: 'Picked' })).not.toBeInTheDocument();
+
+    // The risky filter keeps only changes worth a second look.
+    fireEvent.click(within(log).getByRole('button', { name: 'risky' }));
+    expect(log).toHaveTextContent('RevokeSecurityGroupIngress on orders-db-sg');
+    expect(log).toHaveTextContent('Made outside CI');
+    expect(log).not.toHaveTextContent('fired: Checkout is failing');
   });
 
   it('draws a box per app that says in words when something in it fails', async () => {

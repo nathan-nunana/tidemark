@@ -1,7 +1,15 @@
 import { type ReactNode, type Ref, useRef, useState } from 'react';
-import { type Change, type Gap, groupChangeSets, headline, sourceLabels } from './changes.ts';
+import {
+  type Change,
+  type Gap,
+  groupChangeSets,
+  headline,
+  sourceLabels,
+  tagsOf,
+} from './changes.ts';
 import { PageTools, Variable } from './page-tools.tsx';
 import { Panel, WarningIcon } from './Panel.tsx';
+import { Tags } from './Tags.tsx';
 import {
   type Alert,
   type Cause,
@@ -457,7 +465,7 @@ function Rail({
             })}
           </div>
 
-          <div className="relative" style={{ height }}>
+          <div className="@container relative" style={{ height }}>
             {rows.map((r, i) => (
               <button
                 key={r.id}
@@ -487,6 +495,14 @@ function Rail({
                 <span className="min-w-0 truncate" title={`${r.title} · ${r.actor}`}>
                   {r.title} <span className="text-t3 font-mono text-[12px]">{r.actor}</span>
                 </span>
+                {r.tags.length > 0 && (
+                  <span
+                    title={r.tags.map((t) => t.text).join(', ')}
+                    className="hidden shrink-0 text-[11px] @min-[420px]:inline [&>span]:mr-0 [&>span]:ml-1"
+                  >
+                    <Tags tags={r.tags} />
+                  </span>
+                )}
                 <span
                   title={r.sources}
                   className="border-card-line text-t2 max-w-[40%] shrink-0 truncate rounded-sm border px-1.5 font-mono text-[11px]"
@@ -712,7 +728,9 @@ function ChangeDetail({
 }) {
   const rank = causes.findIndex((c) => c.change_set_id === id);
   const cause = causes[rank];
-  const events = groupChangeSets(changes).find((s) => s.id === id)?.events ?? cause?.changes ?? [];
+  const set = groupChangeSets(changes).find((s) => s.id === id);
+  const events = set?.events ?? cause?.changes ?? [];
+  const tags = set === undefined ? [] : tagsOf(set);
   const head = headline(events);
   if (head === undefined) return null;
   const at = ms(head.occurred_at);
@@ -738,6 +756,11 @@ function ChangeDetail({
         </span>
       </div>
       <p className="m-0 mt-1">{head.summary}</p>
+      {tags.length > 0 && (
+        <div className="mt-1">
+          <Tags tags={tags} />
+        </div>
+      )}
       <p className="text-t3 m-0 text-[12px]">
         {sourceLabels[head.source]} · {clock.format(at)} ({offset(at, t0)}) · {head.actor}
         {after !== undefined &&
@@ -862,6 +885,8 @@ const FILTERS = {
   changes: (k: LogKind) => k === 'change',
   health: (k: LogKind) => k === 'failing' || k === 'affected' || k === 'recovered',
   alerts: (k: LogKind) => k === 'alert' || k === 'resolved',
+  // Changes worth a second look: made outside CI, by someone unknown, late.
+  risky: (k: LogKind, tags?: readonly unknown[]) => k === 'change' && (tags?.length ?? 0) > 0,
 } as const;
 
 type Filter = keyof typeof FILTERS;
@@ -888,7 +913,7 @@ function Log({
   onPick: (pick: Pick) => void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const lines = logOf(replay, changes, gaps, span).filter((l) => FILTERS[filter](l.kind));
+  const lines = logOf(replay, changes, gaps, span).filter((l) => FILTERS[filter](l.kind, l.tags));
   return (
     <Panel
       title="Event log"
@@ -924,6 +949,11 @@ function Log({
               <span>
                 {l.text}
                 {l.actor !== undefined && <span className="text-t3"> · {l.actor}</span>}
+                {l.tags !== undefined && l.tags.length > 0 && (
+                  <span className="ml-2 font-sans">
+                    <Tags tags={l.tags} />
+                  </span>
+                )}
               </span>
             </>
           );

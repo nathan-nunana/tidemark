@@ -19,6 +19,7 @@ Replay opens on the timeline of one alert, read top to bottom like a log, and so
 - **Look here first** gives the top cause's points, why it scored them and what it changed. The **Event log** below lists every change, health change, alert and agent return in order, with the time and the offset from the alert; the buttons show only changes, health or alerts.
 - Click a change, on the left, in the causes above or in the event log, to see it in that card instead: every event in it, its diff, and its points if it was ranked. The up and down arrow keys move to the change before or after.
 - Click a stretch of a service's health to see what it said, how long it lasted and which changes came in the 10 minutes before it. Click one of those to jump to it.
+- Changes carry the same labels as on the [Changes](changes.md#labels) screen, such as **Made outside CI**, **Who is unknown** and **Arrived 6 min late**, on the left where there is room, in the card and in the log. The log's **risky** button shows only the changes that have one.
 - What you picked is marked on the timeline and in the log. Click it again, or **Back to #1**, to return to the top cause.
 
 Switch to **Map** to see the same alert on the map. The address keeps the view, so a link you share from the map opens on the map.

@@ -77,6 +77,8 @@ describe('rowsOf', () => {
       ['late', undefined],
     ]);
     expect(rows[0]).toMatchObject({ title: 'Revoke tcp 5432 on orders-db-sg', sources: 'AWS' });
+    // A named person with no pipeline behind the change made it outside CI.
+    expect(rows[0]?.tags.map((t) => t.text)).toEqual(['Made outside CI']);
   });
 
   it('counts the change sets folded away before the span', () => {
@@ -153,6 +155,7 @@ describe('logOf', () => {
       text: 'Revoke tcp 5432 on orders-db-sg',
       actor: 'platform-admin',
       pick: { kind: 'change', id: 'sg' },
+      tags: [{ text: 'Made outside CI', tone: 'plain' }],
     });
     // A health line picks the stretch it starts, and a recovery the healthy one after.
     expect(lines[2]?.pick).toEqual({

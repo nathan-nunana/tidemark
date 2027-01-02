@@ -1,4 +1,12 @@
-import { type Change, type Gap, groupChangeSets, headline, sourceLabels } from './changes.ts';
+import {
+  type Change,
+  type Gap,
+  type Tag,
+  groupChangeSets,
+  headline,
+  sourceLabels,
+  tagsOf,
+} from './changes.ts';
 import { type Alert, type Cause, type Replay, alertTool, ms } from './replay.ts';
 
 /** How far before the alert the timeline starts, unless a ranked cause came earlier. */
@@ -59,6 +67,8 @@ export interface Row {
   title: string;
   actor: string;
   sources: string;
+  /** What is worth flagging about it: made outside CI, who is unknown, late. */
+  tags: Tag[];
   /** 1 to 3 when it is one of the alert's top causes. */
   rank?: number;
 }
@@ -78,6 +88,7 @@ export function rowsOf(changes: readonly Change[], causes: readonly Cause[], spa
         title: set.title,
         actor: set.actor,
         sources: set.sources.map((s) => sourceLabels[s]).join(', '),
+        tags: tagsOf(set),
         ...(rank === undefined ? {} : { rank }),
       };
     });
@@ -223,6 +234,8 @@ export interface LogLine {
   actor?: string;
   /** What picking the line shows: its change set, or the health stretch it starts. */
   pick?: Pick;
+  /** For a change, what is worth flagging about its change set. */
+  tags?: Tag[];
 }
 
 /** Every event inside the span, oldest first, as the event log lists them. */
@@ -235,6 +248,7 @@ export function logOf(
   const inside = (t: number) => t >= span.from && t <= span.to;
   const name = (id: string) => replay.services.find((s) => s.id === id)?.name ?? id;
   const lines: LogLine[] = [];
+  const tags = new Map(groupChangeSets(changes).map((set) => [set.id, tagsOf(set)]));
   for (const c of changes) {
     const at = ms(c.occurred_at);
     if (!inside(at)) continue;
@@ -247,6 +261,7 @@ export function logOf(
       text: c.summary,
       actor: c.actor,
       pick: { kind: 'change', id: c.change_set_id },
+      tags: tags.get(c.change_set_id) ?? [],
     });
   }
   for (const h of replay.health) {

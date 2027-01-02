@@ -7,11 +7,12 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - Replay opens on a **Timeline**, with a switch to the **Map**. Timeline follows one alert down a vertical time rail: the changes made on the left, each service's health in a column of its own on the right, in words such as "Port 5432 closed", and a faint line from each change across the columns so it lines up with what broke after it. Every minute is labelled with its time and its offset from the alert, such as T−4m. The alert and any other that fired cross the rail, an agent's offline time is hatched on it, and earlier changes fold into one line. **Look here first** shows the top cause's points, reasons and diff, and an **Event log** lists every change, health change, alert and agent return in order, with filters. Each service column names what it depends on. Click a change or a stretch of health to see it in full. Pick another alert in the toolbar, and the map follows it when you switch. Alerts and Incidents open Replay on the timeline; Changes opens the map.
+- Changes on the timeline carry the Changes screen's labels, such as **Made outside CI** and **Arrived 6 min late**, in the rail, the card and the event log, whose new **risky** filter keeps only labelled changes. A change whose source can't say who made it is labelled **Who is unknown**, on the Changes screen too.
 
 ### Changed
 
 - Replay's map draws only what went wrong in the window, its neighbours and the repositories that deployed to it, with the rest hidden and counted; **Show all** draws every service. Cards no longer pulse.
-- The map's timeline drops its health lanes, leaving one row of change and alert markers over the slider, since the cards and the timeline view already say each service's health.
+- The panel under the map, now called **Time**, drops its health lanes, leaving one row of change and alert markers over the slider, since the cards and the timeline view already say each service's health.
 - The Likely causes panel beside Replay's map is gone, so the map gets the width. The banner still names the most likely cause, the timeline ranks them, and so does the Alerts screen.
 
 ## [0.6.0] - 2027-01-02

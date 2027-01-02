@@ -268,6 +268,7 @@ export function tagsOf(set: ChangeSet): Tag[] {
   if (set.events.some((e) => /fail/i.test(e.action) || /\bfailed\b/i.test(e.summary)))
     tags.push({ text: 'Failed', tone: 'failing' });
   if (set.outsideCi) tags.push({ text: 'Made outside CI', tone: 'plain' });
+  if (set.actor === 'unknown') tags.push({ text: 'Who is unknown', tone: 'plain' });
   if (set.foundLate) tags.push({ text: 'Found late', tone: 'late' });
   else {
     const late = Math.max(
