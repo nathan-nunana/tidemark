@@ -22,6 +22,7 @@ import {
   windowFor,
   withOwners,
 } from './replay.ts';
+import { areaOf } from './ReplayScreen.tsx';
 import { change } from './test-changes.ts';
 import { testReplay } from './test-replay.ts';
 
@@ -747,5 +748,19 @@ describe('windowFor', () => {
   it('centres 2 hours on an older moment', () => {
     const at = Date.parse('2026-12-28T09:30:00Z');
     expect(windowFor(at, now)).toEqual({ from: at - hours(1), to: at + hours(1) });
+  });
+});
+
+describe('areaOf', () => {
+  it('puts AWS and Terraform in the cloud, repositories with the code, the rest in the cluster', () => {
+    expect(areaOf('AWS RDS database')).toBe('cloud');
+    expect(areaOf('AWS')).toBe('cloud');
+    expect(areaOf('Terraform')).toBe('cloud');
+    expect(areaOf('GitLab')).toBe('code');
+    expect(areaOf('GitHub')).toBe('code');
+    expect(areaOf('Deployment in shop')).toBe('cluster');
+    expect(areaOf('Helm')).toBe('cluster');
+    // A word that merely contains the letters is not AWS.
+    expect(areaOf('Deployment in laws')).toBe('cluster');
   });
 });

@@ -14,7 +14,7 @@ Teal marks what you selected and what changed. Red and amber mark trouble, and t
 
 The node's text gives the counts and the first Warning Event that explains them, such as `0 of 1 ready: Failed to pull image …`.
 
-When your services name the app they belong to, each app gets a box, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do.
+When your services name the app they belong to, each app gets a box, and apps that link to each other sit together, those with trouble first. A box's heading says **Failing** or **Affected** while something in it is. An app comes from the [services file](../alerts/service-links.md)'s `project`, a workload's `app.kubernetes.io/part-of` label, or its namespace; an AWS resource sits with what depends on it, or in **Shared** when several apps do. Inside a box, dashed areas show where things live, in the order the flow runs: the repository on GitLab or GitHub, the workloads in Kubernetes, and the resources in AWS.
 
 The bar above the map has a chip per app: choose one to fade the rest and scroll to it. The pills beside them count what is failing and affected at the slider's time; click them for the list, with the latest three events, and pick a service there to select its node. The key on the right says what the map's marks mean.
 

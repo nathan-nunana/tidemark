@@ -67,8 +67,8 @@ const PAD = 24;
 /** Room above the first row. */
 const TOP = 16;
 /** An app's box: room for its name above its nodes, and the space between boxes. */
-const GROUP_HEAD = 46;
-const GROUP_FOOT = 6;
+const GROUP_HEAD = 62;
+const GROUP_FOOT = 12;
 const GROUP_GAP = 14;
 
 const n = (v: number) => String(Math.round(v));
@@ -126,11 +126,61 @@ function deployPath(
   const ax = x(repo) + cardW / 2 + R;
   const bx = x(to) + cardW / 2 - R - 4;
   const level = y(repo) + R;
-  const top = y(repo) - 12;
+  // Above the areas' labels, below the app's name.
+  const top = y(repo) - 30;
   const r = 18;
   return {
     d: `M ${n(ax)} ${n(level)} C ${n(ax + r)} ${n(level)} ${n(ax + r)} ${n(top)} ${n(ax + 2 * r)} ${n(top)} L ${n(bx - 2 * r)} ${n(top)} C ${n(bx - r)} ${n(top)} ${n(bx - r)} ${n(level)} ${n(bx)} ${n(level)}`,
   };
+}
+
+/** Where a node lives, from its kind: where the code is, the cluster, or AWS. */
+export type Area = 'code' | 'cluster' | 'cloud';
+export function areaOf(kind: string): Area {
+  if (/\baws\b|terraform/i.test(kind)) return 'cloud';
+  if (/git(hub|lab)/i.test(kind)) return 'code';
+  return 'cluster';
+}
+
+/** An area's name, from what its nodes are. */
+function areaName(area: Area, members: readonly MapService[]): string {
+  if (area === 'cluster') return 'Kubernetes';
+  if (area === 'cloud') return members.every((m) => /\baws\b/i.test(m.kind)) ? 'AWS' : 'Cloud';
+  const hosts = new Set(members.map((m) => (/github/i.test(m.kind) ? 'GitHub' : 'GitLab')));
+  return hosts.size === 1 ? [...hosts].join('') : 'Repositories';
+}
+
+/**
+ * The areas of an app's box: a box around its repositories, its cluster's
+ * workloads and its AWS resources, each named. Columns keep them apart, as
+ * the flow runs from the code through the cluster to AWS; where they would
+ * overlap, the app draws none rather than mislead.
+ */
+function areasOf(members: readonly MapService[], geometry: Geometry) {
+  const { cardW, x, y } = geometry;
+  const INSET = 5;
+  const areas = (['code', 'cluster', 'cloud'] as const).flatMap((area) => {
+    const inside = members.filter((m) => areaOf(m.kind) === area);
+    if (inside.length === 0) return [];
+    const left = Math.min(...inside.map(x)) - INSET;
+    const right = Math.max(...inside.map(x)) + cardW + INSET;
+    const top = Math.min(...inside.map(y)) - 24;
+    const bottom = Math.max(...inside.map(y)) + CARD_H + 4;
+    return [
+      { area, name: areaName(area, inside), left, top, width: right - left, height: bottom - top },
+    ];
+  });
+  const overlap = areas.some((a, i) =>
+    areas.some(
+      (b, j) =>
+        i < j &&
+        a.left < b.left + b.width &&
+        b.left < a.left + a.width &&
+        a.top < b.top + b.height &&
+        b.top < a.top + a.height,
+    ),
+  );
+  return overlap || areas.length < 2 ? [] : areas;
 }
 
 /** Follows an element's width, so the map can fit the panel it's in. */
@@ -984,6 +1034,30 @@ export function ServiceMap({
                     </section>
                   );
                 })}
+              {grouped &&
+                bands.flatMap((band) =>
+                  areasOf(band.members, geometry).map((a) => (
+                    <div
+                      key={`${band.name ?? ''}-${a.area}`}
+                      role="group"
+                      aria-label={`${a.name} in ${band.name ?? ''}`}
+                      data-area={a.area}
+                      className={`border-card-line bg-t1/[0.02] pointer-events-none absolute rounded-lg border border-dashed transition-opacity ${
+                        focusApp !== undefined && band.name !== focusApp ? 'opacity-40' : ''
+                      }`}
+                      style={{
+                        left: `${String(a.left)}px`,
+                        top: `${String(a.top)}px`,
+                        width: `${String(a.width)}px`,
+                        height: `${String(a.height)}px`,
+                      }}
+                    >
+                      <span className="text-t3 absolute top-1 left-2.5 text-[11.5px] font-medium">
+                        {a.name}
+                      </span>
+                    </div>
+                  )),
+                )}
               <svg
                 aria-hidden="true"
                 width={width}

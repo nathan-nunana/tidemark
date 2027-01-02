@@ -417,6 +417,19 @@ describe('Replay screen', () => {
     expect(app).toHaveTextContent('Failing');
   });
 
+  it('names the areas of an app: its cluster and its AWS resources', async () => {
+    stubReplay(
+      Response.json({
+        ...testReplay,
+        services: testReplay.services.map((s) => ({ ...s, project: 'store' })),
+      }),
+    );
+    render(<App />);
+    await screen.findByRole('region', { name: 'App store' });
+    expect(screen.getByRole('group', { name: 'Kubernetes in store' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'AWS in store' })).toBeInTheDocument();
+  });
+
   it('draws every link from what calls toward what it calls, never back', async () => {
     stubReplay(
       Response.json({
