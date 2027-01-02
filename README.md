@@ -96,6 +96,10 @@ The watch API doesn't say who made a change, so the actor is `unknown` unless th
 
 Every endpoint, with its parameters and answers, is in the [API reference](docs/guide/reference/api.md). Errors are JSON: `{"error": "..."}`.
 
+## Sponsor
+
+Tidemark is free and open source. If your team uses it, you can [sponsor its development](https://github.com/sponsors/nathan-nunana).
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
