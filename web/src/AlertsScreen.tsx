@@ -198,7 +198,7 @@ function StateTag({ alert }: { alert: Alert }) {
       Firing
     </span>
   ) : (
-    <span className="bg-tile text-t2 rounded-sm px-1.5 text-[12px] leading-5 font-medium">
+    <span className="bg-healthy-bg text-healthy rounded-sm px-1.5 text-[12px] leading-5 font-medium">
       Resolved
     </span>
   );
@@ -247,7 +247,7 @@ function AlertDetail({
           className={`flex flex-wrap items-start justify-between gap-3 rounded-md border-l-4 px-3 py-2.5 ${
             alert.resolved_at === undefined
               ? 'bg-failing-bg border-lane-failing'
-              : 'bg-panel border-edge'
+              : 'bg-panel border-healthy'
           }`}
         >
           {alert.resolved_at === undefined && <WarningIcon className="text-failing" />}

@@ -1,8 +1,8 @@
 @import 'tailwindcss';
 
 /* Colors from the design doc, in the palette of the dashboards teams already
-   know. Blue is the only accent; red and orange are reserved for failing and
-   affected things and always come with text. */
+   know. Blue is the accent; green marks what is healthy, and red and orange
+   what is failing and affected, always with words. */
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
   --text-body: 13px;
@@ -31,7 +31,8 @@
   --color-dot: #dcdde1;
   --color-failing-bg: #fbe3ec;
   --color-affected-bg: #ffecd9;
-  --color-lane-ok: #c7c8ce;
+  --color-lane-ok: #56a64b;
+  --color-healthy-bg: #e1f3e3;
   --color-lane-affected: #ff9830;
   --color-lane-failing: #e0226e;
   --color-line: rgb(36 41 46 / 0.12);
@@ -66,7 +67,8 @@
     --color-dot: #1f2128;
     --color-failing-bg: rgb(242 73 92 / 0.15);
     --color-affected-bg: rgb(255 152 48 / 0.14);
-    --color-lane-ok: #34373f;
+    --color-lane-ok: #37872d;
+    --color-healthy-bg: rgb(115 191 105 / 0.15);
     --color-lane-affected: #ff9830;
     --color-lane-failing: #f2495c;
     --color-line: rgb(204 204 220 / 0.12);

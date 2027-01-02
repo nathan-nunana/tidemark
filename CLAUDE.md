@@ -7,5 +7,5 @@ The design doc in `docs/design.md` defines scope. Read the relevant section befo
 - Never read Kubernetes Secret values, and never store tokens or credentials. Collectors redact before anything reaches storage. The one exception is the opt-in Helm collector, which decodes only Helm release Secrets in chosen namespaces and sends values only as the paths that changed.
 - No write access to watched systems. Tidemark only reads.
 - Actor is `unknown` when a source can't say who made a change. Never guess.
-- UI: the palette follows Grafana's, which teams already know. Blue is the only accent. Red and orange mark failing and affected things only, and always come with words.
+- UI: the palette follows Grafana's, which teams already know. Blue is the only accent. Green marks healthy things, and red and orange mark failing and affected things; these status colours always come with words.
 - Commits use Conventional Commits with a scope: `core`, `server`, `web`, `docs`, `ci`.

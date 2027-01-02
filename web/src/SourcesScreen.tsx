@@ -1,3 +1,4 @@
+import { Panel } from './Panel.tsx';
 import { type ReactNode, useEffect, useState } from 'react';
 import { type Gap, fetchGaps, formatClock } from './changes.ts';
 import {
@@ -60,81 +61,81 @@ function useGaps(): Gap[] {
   return gaps;
 }
 
-const th = 'px-4 py-3 font-medium';
-const td = 'border-line border-t px-4 py-3';
+const th = 'px-3 py-2 font-medium';
+const td = 'border-line border-t px-3 py-2.5';
 
 function SourceTable({ rows }: { rows: SourceRow[] }) {
   const gaps = useGaps();
   const agents = rows.filter((row) => row.source === 'kubernetes' && row.name !== undefined);
   return (
-    <div className="max-w-[1080px] p-4">
-      <p className="text-t2 mt-0 mb-4 max-w-[64ch]">
-        Where changes come from, whether each can say who made them, and how long they are kept.
-      </p>
-      <table
-        aria-label="Sources"
-        className="bg-panel border-line w-full border-separate border-spacing-0 overflow-hidden rounded-md border text-left"
+    <div className="flex flex-col gap-2 px-3 pb-3">
+      <Panel
+        title="Sources"
+        info="Where changes come from, whether each can say who made them, and how long they are kept"
+        body="min-h-0 overflow-x-auto"
       >
-        <thead className="text-t3">
-          <tr>
-            <th scope="col" className={th}>
-              Source
-            </th>
-            <th scope="col" className={th}>
-              Says who made a change
-            </th>
-            <th scope="col" className={th}>
-              Status
-            </th>
-            <th scope="col" className={`${th} text-right whitespace-nowrap`}>
-              Last change
-            </th>
-            <th scope="col" className={`${th} text-right whitespace-nowrap`}>
-              Kept for
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => {
-            const says = describeNamesWho(row);
-            return (
-              <tr key={row.source + (row.name ?? '')} className="align-top">
-                <td className={`${td} font-semibold`}>{sourceTitle(row)}</td>
-                <td className={td}>
-                  <span
-                    className={`font-semibold ${says === 'No' || says === 'Not reported' ? 'text-t3' : ''}`}
-                  >
-                    {says}
-                  </span>
-                  <span className="text-t3 block">{row.how}</span>
-                </td>
-                <td className={td}>
-                  <Status row={row} gaps={gaps} />
-                </td>
-                <td className={`${td} text-right whitespace-nowrap tabular-nums`}>
-                  {row.last_event === null ? (
-                    <span className="text-t3">None yet</span>
-                  ) : (
-                    formatWhen(row.last_event)
-                  )}
-                </td>
-                <td className={`${td} text-right whitespace-nowrap`}>
-                  {String(row.retention_days)} {row.retention_days === 1 ? 'day' : 'days'}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+        <table aria-label="Sources" className="w-full border-separate border-spacing-0 text-left">
+          <thead className="text-accent">
+            <tr>
+              <th scope="col" className={th}>
+                Source
+              </th>
+              <th scope="col" className={th}>
+                Says who made a change
+              </th>
+              <th scope="col" className={th}>
+                Status
+              </th>
+              <th scope="col" className={`${th} text-right whitespace-nowrap`}>
+                Last change
+              </th>
+              <th scope="col" className={`${th} text-right whitespace-nowrap`}>
+                Kept for
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => {
+              const says = describeNamesWho(row);
+              return (
+                <tr key={row.source + (row.name ?? '')} className="align-top">
+                  <td className={`${td} font-semibold`}>{sourceTitle(row)}</td>
+                  <td className={td}>
+                    <span
+                      className={`font-semibold ${says === 'No' || says === 'Not reported' ? 'text-t3' : ''}`}
+                    >
+                      {says}
+                    </span>
+                    <span className="text-t3 block">{row.how}</span>
+                  </td>
+                  <td className={td}>
+                    <Status row={row} gaps={gaps} />
+                  </td>
+                  <td className={`${td} text-right whitespace-nowrap tabular-nums`}>
+                    {row.last_event === null ? (
+                      <span className="text-t3">None yet</span>
+                    ) : (
+                      formatWhen(row.last_event)
+                    )}
+                  </td>
+                  <td className={`${td} text-right whitespace-nowrap`}>
+                    {String(row.retention_days)} {row.retention_days === 1 ? 'day' : 'days'}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </Panel>
 
       {agents.length > 0 && (
-        <>
-          <h2 className="text-title mt-8 mb-3 font-semibold">Agents</h2>
-          <table
-            aria-label="Agents"
-            className="bg-panel border-line w-full border-separate border-spacing-0 overflow-hidden rounded-md border text-left"
-          >
-            <thead className="text-t3">
+        <Panel
+          title="Agents"
+          info="What each cluster's agent reads, and when it was last heard"
+          body="min-h-0 overflow-x-auto"
+        >
+          <table aria-label="Agents" className="w-full border-separate border-spacing-0 text-left">
+            <thead className="text-accent">
               <tr>
                 <th scope="col" className={th}>
                   Cluster
@@ -182,7 +183,7 @@ function SourceTable({ rows }: { rows: SourceRow[] }) {
               })}
             </tbody>
           </table>
-        </>
+        </Panel>
       )}
     </div>
   );
@@ -197,7 +198,7 @@ function Status({ row, gaps }: { row: SourceRow; gaps: Gap[] }) {
     return row.last_event === null ? (
       <span className="text-t3">Nothing received yet</span>
     ) : (
-      <span className="text-t3">Receiving</span>
+      <span className="text-healthy">Receiving</span>
     );
   }
   if (row.last_heard === undefined) {
@@ -212,6 +213,6 @@ function Status({ row, gaps }: { row: SourceRow; gaps: Gap[] }) {
       Online, after being offline {formatClock(gap.from)} to {formatClock(gap.to)}
     </span>
   ) : (
-    <span className="text-t3">Online</span>
+    <span className="text-healthy">Online</span>
   );
 }

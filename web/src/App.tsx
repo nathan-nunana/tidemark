@@ -310,10 +310,10 @@ function Clusters({ sidebar, health }: { sidebar: Sidebar; health: ServerHealth 
               <li key={c.name} className="flex min-w-0 items-center gap-2">
                 <span
                   aria-hidden="true"
-                  className={`size-[7px] shrink-0 rounded-full ${c.offline ? 'bg-failing' : 'bg-accent'}`}
+                  className={`size-[7px] shrink-0 rounded-full ${c.offline ? 'bg-failing' : 'bg-healthy'}`}
                 />
                 <span className="truncate">{c.name}</span>
-                <span className={`ml-auto shrink-0 ${c.offline ? 'text-failing' : 'text-t3'}`}>
+                <span className={`ml-auto shrink-0 ${c.offline ? 'text-failing' : 'text-healthy'}`}>
                   {c.status}
                 </span>
               </li>

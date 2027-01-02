@@ -745,7 +745,9 @@ function Banner({
       ? 'bg-failing-bg border-lane-failing'
       : unhealthy.length > 0
         ? 'bg-affected-bg border-lane-affected'
-        : 'bg-panel border-edge';
+        : health
+          ? 'bg-panel border-healthy'
+          : 'bg-panel border-edge';
   const bad = alert !== undefined || unhealthy.length > 0;
   return (
     <div
@@ -1015,6 +1017,8 @@ export function ServiceMap({
   const scroller = useRef<HTMLDivElement | null>(null);
   const faded = (s: MapService | undefined) =>
     focusApp !== undefined && s !== undefined && s.project !== focusApp;
+  /** Services whose health is recorded, so healthy can be said of them. */
+  const watched = new Set(replay.health.map((h) => h.service));
   const worstOf = (members: readonly MapService[]) =>
     members
       .map((m) => status(m).status)
@@ -1224,6 +1228,12 @@ export function ServiceMap({
                     >
                       <h3 className="absolute inset-x-4 top-2.5 flex items-center justify-between gap-2 text-[14.5px] font-semibold">
                         {band.name}
+                        {worst === 'healthy' && band.members.some((m) => watched.has(m.id)) && (
+                          <span className="text-healthy flex items-center gap-1.5 text-[12.5px]">
+                            <span aria-hidden="true" className="bg-healthy size-2 rounded-full" />
+                            Healthy
+                          </span>
+                        )}
                         {worst !== 'healthy' && (
                           <span
                             className={`flex items-center gap-1.5 text-[12.5px] ${statusText[worst]}`}
@@ -1437,7 +1447,9 @@ export function ServiceMap({
                         fresh
                           ? 'text-accent'
                           : now.status === 'healthy'
-                            ? 'text-t3'
+                            ? watched.has(s.id)
+                              ? 'text-healthy'
+                              : 'text-t3'
                             : `font-semibold ${statusText[now.status]}`
                       }`}
                     >
@@ -1582,7 +1594,7 @@ function MapBar({
             ))}
         </button>
       ) : (
-        <span className="bg-tile text-t3 ml-auto flex h-6 items-center rounded-sm px-2 text-[12px] font-medium">
+        <span className="bg-healthy-bg text-healthy ml-auto flex h-6 items-center rounded-sm px-2 text-[12px] font-medium">
           Everything healthy
         </span>
       )}
@@ -2490,6 +2502,10 @@ function Legend({ causes, gaps, lanes }: { causes: boolean; gaps: boolean; lanes
       )}
       {lanes && (
         <>
+          <li className={item}>
+            <span className="bg-lane-ok h-2.5 w-4 rounded-sm" />
+            Healthy
+          </li>
           <li className={item}>
             <span className="bg-lane-failing h-2.5 w-4 rounded-sm" />
             Failing
