@@ -4,6 +4,20 @@ Replay shows the last 2 hours: a map of your services, a timeline of changes and
 
 To look further back, pick a date and time beside the timeline's controls and choose **Go**: Replay shows the 2 hours around it, from whatever the server still keeps (changes stay 90 days by default, see `--retention-days`). **Back to now** returns to the last 2 hours. The demo always plays its sample incident, so it has no time to pick.
 
+## Timeline
+
+The **Map | Timeline** switch beside the title turns Replay into a timeline of one alert, read top to bottom like a log. The **Alert** picker chooses which; it opens on the latest, or on the one at the moment a link names.
+
+- The rail in the middle labels each minute with its time and how long before or after the alert it was: T−4m, T0, T+2m.
+- On the left, each change set sits at the minute it started, with who made it and its sources. The alert's three likeliest causes are marked #1 to #3.
+- On the right, each service that was unhealthy gets a column, in the order it went unhealthy. Its health is written in the column for as long as it lasted, such as "Port 5432 closed", in red while failing, orange while affected and green while healthy.
+- A faint blue line runs from each change across the columns, so you can see what broke just after it. Ranked causes have a stronger line.
+- The alert crosses the rail as a solid red line marked T0, and other alerts that fired as dashed ones. A hatched stretch on the rail is a time an agent was offline, when changes may have arrived late.
+- The timeline starts 15 minutes before the alert, or at an earlier top cause. **Unfold** shows the whole window.
+- **Look here first** gives the top cause's points, why it scored them and what it changed. The **Event log** below lists every change, health change, alert and agent return in order, with the time and the offset from the alert; the buttons show only changes, health or alerts.
+
+Switch back to **Map** to see the same alert on the map. The address keeps the view, so a link you share opens on the timeline.
+
 ## Colours
 
 Blue marks what you selected and what changed. Red and orange mark trouble, green what is healthy, and the words beside them always say which:

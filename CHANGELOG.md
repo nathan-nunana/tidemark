@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Replay has a **Map | Timeline** switch. Timeline follows one alert down a vertical time rail: the changes made on the left, each service's health in a column of its own on the right, in words such as "Port 5432 closed", and a faint line from each change across the columns so it lines up with what broke after it. Every minute is labelled with its time and its offset from the alert, such as T−4m. The alert and any other that fired cross the rail, an agent's offline time is hatched on it, and earlier changes fold into one line. **Look here first** shows the top cause's points, reasons and diff, and an **Event log** lists every change, health change, alert and agent return in order, with filters. Pick another alert in the toolbar, and the map follows it when you switch back. The address keeps the view, so a shared link opens on the timeline.
+
 ## [0.6.0] - 2027-01-02
 
 ### Changed

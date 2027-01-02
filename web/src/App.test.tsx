@@ -407,6 +407,35 @@ describe('Replay screen', () => {
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Checkout is failing');
   });
 
+  it('switches to the timeline of the alert and back to the map', async () => {
+    stubReplay(Response.json(testReplay));
+    render(<App />);
+    await screen.findByRole('button', { name: /^orders-db-sg/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'What we changed, what it did' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Timeline', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Alert' })).toHaveDisplayValue(
+      /Checkout is failing/,
+    );
+    expect(screen.getByText('RevokeSecurityGroupIngress on orders-db-sg')).toBeInTheDocument();
+    const sg = screen.getByRole('list', { name: 'orders-db-sg health' });
+    expect(
+      within(sg)
+        .getAllByRole('listitem')
+        .map((i) => i.textContent),
+    ).toContainEqual(expect.stringContaining('Port 5432 closed'));
+    const log = screen.getByRole('region', { name: 'Event log' });
+    expect(log).toHaveTextContent('fired: Checkout is failing');
+    expect(window.location.search).toContain('view=timeline');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Map' }));
+    expect(await screen.findByRole('button', { name: /^orders-db-sg/ })).toBeInTheDocument();
+    expect(window.location.search).not.toContain('view=timeline');
+  });
+
   it('draws a box per app that says in words when something in it fails', async () => {
     stubReplay(
       Response.json({

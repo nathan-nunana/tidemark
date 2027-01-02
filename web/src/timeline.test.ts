@@ -1,0 +1,158 @@
+import { describe, expect, it } from 'vitest';
+import type { Cause } from './replay.ts';
+import { change } from './test-changes.ts';
+import { testReplay } from './test-replay.ts';
+import {
+  alertLines,
+  columnsOf,
+  foldedCount,
+  gapsIn,
+  logOf,
+  offset,
+  rowsOf,
+  stack,
+  timelineSpan,
+  troubleAfter,
+} from './timeline.ts';
+
+const at = (hhmm: string) => Date.parse(`2026-12-30T${hhmm}Z`);
+const [alert] = testReplay.alerts;
+if (alert === undefined) throw new Error('the test replay has an alert');
+
+const sg = change({
+  id: 'sg',
+  source: 'cloudtrail',
+  occurred_at: '2026-12-30T02:10:30Z',
+  summary: 'Revoke tcp 5432 on orders-db-sg',
+  service: 'orders-db-sg',
+  actor: 'platform-admin',
+});
+const early = change({ id: 'early', occurred_at: '2026-12-30T01:50:00Z' });
+
+function cause(id: string, occurred: string, score: number): Cause {
+  return {
+    change_set_id: id,
+    score,
+    late: false,
+    reasons: [],
+    changes: [change({ id, occurred_at: occurred, service: 'orders-db-sg' })],
+  };
+}
+
+describe('timelineSpan', () => {
+  it('starts 15 minutes before the alert and ends 5 minutes after it resolved', () => {
+    const span = timelineSpan(testReplay, alert, []);
+    expect(span).toEqual({ from: at('02:01:00'), to: at('02:30:00') });
+  });
+
+  it('starts at an earlier top cause, but never before the replay', () => {
+    expect(timelineSpan(testReplay, alert, [cause('sg', '2026-12-30T01:58:00Z', 50)]).from).toBe(
+      at('02:00:00'),
+    );
+    expect(timelineSpan(testReplay, alert, [cause('sg', '2026-12-30T02:00:30Z', 50)]).from).toBe(
+      at('02:00:00'),
+    );
+  });
+});
+
+describe('offset', () => {
+  it('counts from the alert', () => {
+    expect(offset(at('02:16:00'), at('02:16:00'))).toBe('T0');
+    expect(offset(at('02:12:12'), at('02:16:00'))).toBe('T−3m48s');
+    expect(offset(at('02:18:00'), at('02:16:00'))).toBe('T+2m');
+    expect(offset(at('02:15:20'), at('02:16:00'))).toBe('T−40s');
+  });
+});
+
+describe('rowsOf', () => {
+  it('lists change sets in the span oldest first, ranking the top causes', () => {
+    const late = change({ id: 'late', occurred_at: '2026-12-30T02:14:00Z' });
+    const rows = rowsOf([late, sg, early], [cause('sg', sg.occurred_at, 60)], {
+      from: at('02:01:00'),
+      to: at('02:30:00'),
+    });
+    expect(rows.map((r) => [r.id, r.rank])).toEqual([
+      ['sg', 1],
+      ['late', undefined],
+    ]);
+    expect(rows[0]).toMatchObject({ title: 'Revoke tcp 5432 on orders-db-sg', sources: 'AWS' });
+  });
+
+  it('counts the change sets folded away before the span', () => {
+    expect(foldedCount([sg, early], { from: at('02:01:00'), to: at('02:30:00') })).toBe(1);
+  });
+});
+
+describe('stack', () => {
+  it('keeps rows at their time unless they would overlap the one before', () => {
+    expect(stack([10, 20, 100, 105], 24)).toEqual([10, 34, 100, 124]);
+  });
+});
+
+describe('columnsOf', () => {
+  it('gives each unhealthy service a column in the order it failed, with healthy stretches between', () => {
+    const columns = columnsOf(testReplay, { from: at('02:01:00'), to: at('02:30:00') });
+    expect(columns.map((c) => c.name)).toEqual(['orders-db-sg', 'checkout']);
+    expect(columns[1]?.segments).toEqual([
+      { from: at('02:01:00'), to: at('02:15:00'), status: 'healthy', text: '4 of 4 ready' },
+      { from: at('02:15:00'), to: at('02:25:00'), status: 'failing', text: '1 of 4 ready' },
+      { from: at('02:25:00'), to: at('02:30:00'), status: 'healthy', text: '4 of 4 ready' },
+    ]);
+  });
+
+  it('leaves out services healthy the whole span', () => {
+    expect(columnsOf(testReplay, { from: at('02:26:00'), to: at('02:30:00') })).toEqual([]);
+  });
+});
+
+describe('alertLines and gaps', () => {
+  it('marks the alert the timeline is for', () => {
+    expect(alertLines(testReplay, alert, { from: at('02:01:00'), to: at('02:30:00') })).toEqual([
+      { at: at('02:16:00'), label: 'Checkout is failing', current: true },
+    ]);
+  });
+
+  it('clips agent gaps to the span and ends an open one now', () => {
+    const gaps = gapsIn(
+      [
+        { cluster: 'prod', from: '2026-12-30T01:55:00Z', to: '2026-12-30T02:05:00Z' },
+        { cluster: 'dev', from: '2026-12-30T02:20:00Z' },
+      ],
+      { from: at('02:01:00'), to: at('02:30:00') },
+      at('02:22:00'),
+    );
+    expect(gaps).toEqual([
+      { cluster: 'prod', from: at('02:01:00'), to: at('02:05:00') },
+      { cluster: 'dev', from: at('02:20:00'), to: at('02:22:00') },
+    ]);
+  });
+});
+
+describe('logOf', () => {
+  it('merges changes, health, alerts and agent returns in time order', () => {
+    const lines = logOf(
+      testReplay,
+      [sg, early],
+      [{ cluster: 'prod', from: '2026-12-30T02:02:00Z', to: '2026-12-30T02:05:00Z' }],
+      { from: at('02:01:00'), to: at('02:30:00') },
+    );
+    expect(lines.map((l) => [l.kind, l.object])).toEqual([
+      ['agent', 'prod'],
+      ['change', 'orders-db-sg'],
+      ['failing', 'orders-db-sg'],
+      ['failing', 'checkout'],
+      ['alert', 'checkout'],
+      ['recovered', 'orders-db-sg'],
+      ['recovered', 'checkout'],
+      ['resolved', 'checkout'],
+    ]);
+    expect(lines[1]?.text).toBe('Revoke tcp 5432 on orders-db-sg · platform-admin');
+  });
+});
+
+describe('troubleAfter', () => {
+  it('says how soon the cause’s service went unhealthy', () => {
+    expect(troubleAfter(cause('sg', '2026-12-30T02:10:30Z', 60), testReplay)).toBe(30_000);
+    expect(troubleAfter(cause('sg', '2026-12-30T02:12:00Z', 60), testReplay)).toBeUndefined();
+  });
+});
