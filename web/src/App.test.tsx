@@ -373,10 +373,19 @@ describe('Replay screen', () => {
   ) {
     vi.stubGlobal(
       'fetch',
-      vi.fn((url: string) => {
+      vi.fn((url: string, init?: RequestInit) => {
         if (url === '/healthz')
           return Promise.resolve(Response.json({ status: 'ok', version: '0.0.0', demo: true }));
         if (url === '/v1/demo/replay') return Promise.resolve(replay.clone());
+        if (url.endsWith('/findings') && init?.method === 'POST') {
+          const said = JSON.parse(init.body as string) as Record<string, unknown>;
+          return Promise.resolve(
+            Response.json(
+              { ...said, recorded_by: 'ana@example.com', recorded_at: '2026-12-30T12:00:00Z' },
+              { status: 201 },
+            ),
+          );
+        }
         if (url.startsWith('/v1/gaps')) return Promise.resolve(Response.json({ gaps }));
         if (url.startsWith('/v1/health-spans')) return Promise.resolve(Response.json(health));
         if (url === '/v1/service-links') return Promise.resolve(Response.json({ links }));
@@ -673,6 +682,65 @@ describe('Replay screen', () => {
       );
     });
     expect(window.location.search).toContain(`t=${encodeURIComponent(new Date(at).toISOString())}`);
+  });
+
+  it('records what caused an alert and how it was resolved', async () => {
+    const firedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    const pool = change({
+      id: 'c1',
+      service: 'orders',
+      summary: 'ConfigMap orders-config: pool 20 → 2',
+    });
+    stubReplay(
+      Response.json({ error: 'not found' }, { status: 404 }),
+      [],
+      [],
+      { spans: [], workloads: [] },
+      [],
+      [
+        {
+          id: 7,
+          source: 'alertmanager',
+          name: 'OrdersDown',
+          summary: 'Orders is failing its health check',
+          service: 'orders',
+          started_at: firedAt,
+          finding: {
+            cause: 'Not sure yet',
+            recorded_by: 'agent:claude',
+            recorded_at: firedAt,
+          },
+        },
+      ],
+      [{ change_set_id: 'set-1', score: 71, late: false, reasons: [], changes: [pool] }],
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Alerts/ }));
+    const what = await screen.findByRole('region', { name: 'Cause and resolution' });
+    expect(what).toHaveTextContent('Not sure yet');
+    expect(what).toHaveTextContent('Recorded by agent:claude');
+
+    fireEvent.click(within(what).getByRole('button', { name: 'Record what happened' }));
+    fireEvent.click(
+      await within(what).findByRole('radio', { name: 'ConfigMap orders-config: pool 20 → 2' }),
+    );
+    fireEvent.change(within(what).getByLabelText('How it was resolved'), {
+      target: { value: 'Set the pool back to 20' },
+    });
+    fireEvent.click(within(what).getByRole('button', { name: 'Save' }));
+
+    // The form closes once the finding is saved, and shows what was recorded.
+    await within(what).findByRole('button', { name: 'Record what happened' });
+    expect(what).toHaveTextContent('Set the pool back to 20');
+    expect(what).toHaveTextContent('ConfigMap orders-config: pool 20 → 2');
+    expect(what).toHaveTextContent('Recorded by ana@example.com');
+    const posted = vi
+      .mocked(fetch)
+      .mock.calls.find(([url, init]) => url === '/v1/alerts/7/findings' && init?.method === 'POST');
+    expect(JSON.parse(posted?.[1]?.body as string)).toEqual({
+      cause_change: 'c1',
+      resolution: 'Set the pool back to 20',
+    });
   });
 
   it('shows a failing workload from the health an agent reported', async () => {

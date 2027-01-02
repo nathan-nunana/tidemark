@@ -72,7 +72,17 @@ impl Api {
     /// `GET <path>` with `query`, as JSON. An error says what the server
     /// answered, in words an agent can act on.
     pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, String> {
-        let mut request = self.http.get(format!("{}{path}", self.base)).query(query);
+        self.send(self.http.get(format!("{}{path}", self.base)).query(query))
+            .await
+    }
+
+    /// `POST <path>` with a JSON body, answered as `get` is.
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.send(self.http.post(format!("{}{path}", self.base)).json(body))
+            .await
+    }
+
+    async fn send(&self, mut request: reqwest::RequestBuilder) -> Result<Value, String> {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }

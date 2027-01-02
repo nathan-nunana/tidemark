@@ -33,4 +33,4 @@ What changed in a window, newest first, in UTC. For example, `tm changes --ns pa
 
 ## tm mcp
 
-Serves read-only MCP tools on stdin and stdout: `list_changes`, `get_change`, `changes_before_alert` and `who_changed`. See [AI agents and tm](../agents.md) for the agent's settings.
+Serves MCP tools on stdin and stdout: the read-only `list_changes`, `get_change`, `changes_before_alert` and `who_changed`, and `record_finding`, which saves what caused an alert in Tidemark for agents whose teams file entry says `record: true`. See [AI agents and tm](../agents.md) for the agent's settings.

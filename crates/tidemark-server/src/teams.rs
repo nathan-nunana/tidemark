@@ -33,6 +33,10 @@ struct Agent {
     /// The teams whose clusters, namespaces and accounts it reads. An agent
     /// is never an admin.
     teams: Vec<String>,
+    /// Whether it may record what caused an alert it can see and how it was
+    /// resolved. Off unless the teams file says so.
+    #[serde(default)]
+    record: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +65,9 @@ pub struct Access {
     /// Names of the teams the user's groups matched.
     pub teams: Vec<String>,
     pub scope: Scope,
+    /// Whether they may record what caused an alert and how it was resolved:
+    /// every signed-in person, and agents the teams file allows.
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +173,7 @@ impl Teams {
                 admin: false,
                 teams: teams.iter().map(|team| team.name.clone()).collect(),
                 scope: Scope::Limited(grants),
+                record: agent.record,
             },
         ))
     }
@@ -187,6 +195,7 @@ impl Teams {
             admin,
             teams: teams.iter().map(|team| team.name.clone()).collect(),
             scope,
+            record: true,
         }
     }
 }
@@ -406,15 +415,23 @@ teams:
     #[test]
     fn an_agent_reads_as_its_teams_and_never_as_an_admin() {
         let file = format!(
-            "{FILE}agents:\n  - name: holmes\n    token_sha256: EB47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99\n    teams: [search]\n"
+            "{FILE}agents:\n  - name: holmes\n    token_sha256: EB47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99\n    teams: [search]\n\
+             \x20 - name: scribe\n    token_sha256: {}\n    teams: [search]\n    record: true\n",
+            "1".repeat(64)
         );
         let teams = Teams::parse(&file).unwrap();
         let (name, access) = teams
             .agent("eb47b9ce4840a5b3ea138b8691253b78035b9289d9014409067e9844c272ef99")
             .unwrap();
         assert_eq!(name, "agent:holmes");
-        assert_eq!(access, teams.access(&groups(&["search-eng"])));
+        let person = teams.access(&groups(&["search-eng"]));
+        assert_eq!(access.scope, person.scope);
+        assert_eq!(access.teams, person.teams);
         assert!(!access.admin);
+        assert!(person.record, "people may record findings");
+        assert!(!access.record, "an agent may not, unless the file says so");
+        let (_, scribe) = teams.agent(&"1".repeat(64)).unwrap();
+        assert!(scribe.record);
         assert!(teams.agent(&"0".repeat(64)).is_none());
     }
 

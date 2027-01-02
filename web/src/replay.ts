@@ -14,6 +14,19 @@ import {
 
 const iso = z.iso.datetime();
 
+/** What someone recorded about an alert afterwards. */
+const findingSchema = z.object({
+  /** The id of the change that caused it. */
+  cause_change: z.string().optional(),
+  /** The cause in words. */
+  cause: z.string().optional(),
+  resolution: z.string().optional(),
+  recorded_by: z.string(),
+  recorded_at: iso,
+});
+
+export type Finding = z.infer<typeof findingSchema>;
+
 const mapServiceSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -53,6 +66,8 @@ const replaySchema = z.object({
       title: z.string(),
       fired_at: iso,
       resolved_at: iso.optional(),
+      /** The latest finding recorded about it. */
+      finding: findingSchema.optional(),
     }),
   ),
 });
@@ -77,6 +92,7 @@ const alertListSchema = z.object({
       service: z.string().optional(),
       started_at: iso,
       ended_at: iso.optional(),
+      finding: findingSchema.optional(),
     }),
   ),
 });
@@ -943,6 +959,7 @@ export function replayFromChanges(
         title: alert.summary,
         fired_at: alert.started_at,
         ...(alert.ended_at === undefined ? {} : { resolved_at: alert.ended_at }),
+        ...(alert.finding === undefined ? {} : { finding: alert.finding }),
       })),
   };
 }
@@ -963,6 +980,38 @@ export type Cause = z.infer<typeof causesSchema>['causes'][number];
 
 export type CausesState =
   { state: 'loading' } | { state: 'loaded'; causes: Cause[] } | { state: 'failed'; reason: string };
+
+/** A finding to record: the change that caused an alert, the cause in words, or how it was resolved. */
+export interface NewFinding {
+  cause_change?: string;
+  cause?: string;
+  resolution?: string;
+}
+
+/** Records a finding about a stored alert, as whoever is signed in. */
+export async function recordFinding(
+  alertId: number,
+  finding: NewFinding,
+): Promise<{ ok: true; finding: Finding } | { ok: false; reason: string }> {
+  try {
+    const response = await fetch(`/v1/alerts/${String(alertId)}/findings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(finding),
+    });
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      const error = z.object({ error: z.string() }).safeParse(body);
+      return {
+        ok: false,
+        reason: error.success ? error.data.error : `the server answered ${String(response.status)}`,
+      };
+    }
+    return { ok: true, finding: findingSchema.parse(body) };
+  } catch {
+    return { ok: false, reason: 'no response from the Tidemark server' };
+  }
+}
 
 /** The change sets most likely to have caused an alert, best first. */
 export async function fetchCauses(alertId: number, signal?: AbortSignal): Promise<CausesState> {

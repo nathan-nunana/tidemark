@@ -3,7 +3,7 @@
 //! reads, plain types, and numbers bound as `i64`. Each database has its own
 //! migrations, because their column types differ.
 
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr};
 
 use anyhow::Context;
 use serde::Serialize;
@@ -215,6 +215,21 @@ pub struct Notification {
     pub posted: bool,
 }
 
+/// What someone recorded about an alert afterwards. At least one of the
+/// cause, the change that caused it, and the resolution is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The id of the change event that caused the alert.
+    pub cause_change: Option<String>,
+    /// The cause in words, for one that no recorded change explains.
+    pub cause: Option<String>,
+    /// What was done to resolve it.
+    pub resolution: Option<String>,
+    /// The person or `agent:<name>` who recorded it.
+    pub recorded_by: String,
+    pub recorded_at: OffsetDateTime,
+}
+
 /// A fixed query for alerts: the columns [`stored_alert`] reads, then `$rest`.
 /// The most alerts one read returns. A read fetches one more, so its caller
 /// can tell the window held more and ask for a shorter one.
@@ -230,6 +245,16 @@ macro_rules! select_alerts {
             $rest
         )
     };
+}
+
+fn finding(row: &AnyRow) -> anyhow::Result<Finding> {
+    Ok(Finding {
+        cause_change: row.try_get("cause_change")?,
+        cause: row.try_get("cause")?,
+        resolution: row.try_get("resolution")?,
+        recorded_by: row.try_get("recorded_by")?,
+        recorded_at: from_unix_millis(row.try_get("recorded_at")?)?,
+    })
 }
 
 fn stored_alert(row: &AnyRow) -> anyhow::Result<StoredAlert> {
@@ -583,6 +608,9 @@ impl Store {
         sqlx::query("DELETE FROM notifications WHERE alert_id NOT IN (SELECT id FROM alerts)")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM alert_findings WHERE alert_id NOT IN (SELECT id FROM alerts)")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM read_audit WHERE at < $1")
             .bind(unix_millis(cutoffs.default))
             .execute(&mut *tx)
@@ -807,6 +835,57 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Adds a finding to an alert. Earlier ones stay, as its history.
+    pub async fn record_finding(&self, alert_id: i64, finding: &Finding) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO alert_findings \
+             (alert_id, cause_change, cause, resolution, recorded_by, recorded_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(alert_id)
+        .bind(finding.cause_change.as_deref())
+        .bind(finding.cause.as_deref())
+        .bind(finding.resolution.as_deref())
+        .bind(&finding.recorded_by)
+        .bind(unix_millis(finding.recorded_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every finding recorded for an alert, latest first.
+    pub async fn findings(&self, alert_id: i64) -> anyhow::Result<Vec<Finding>> {
+        let rows = sqlx::query(
+            "SELECT cause_change, cause, resolution, recorded_by, recorded_at \
+             FROM alert_findings WHERE alert_id = $1 ORDER BY recorded_at DESC, id DESC",
+        )
+        .bind(alert_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(finding).collect()
+    }
+
+    /// The latest finding of each of these alerts that has one.
+    pub async fn latest_findings(
+        &self,
+        alert_ids: &[i64],
+    ) -> anyhow::Result<HashMap<i64, Finding>> {
+        if alert_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut sql = Sql::new(
+            "SELECT alert_id, cause_change, cause, resolution, recorded_by, recorded_at \
+             FROM alert_findings WHERE alert_id IN ",
+        );
+        sql.bind_list(alert_ids.iter().copied());
+        sql.push(" ORDER BY recorded_at, id");
+        let mut latest = HashMap::new();
+        for row in sql.query().fetch_all(&self.pool).await? {
+            latest.insert(row.try_get("alert_id")?, finding(&row)?);
+        }
+        Ok(latest)
     }
 
     /// Records one check of a channel. A second record of the same check
