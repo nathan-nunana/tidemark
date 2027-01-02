@@ -834,6 +834,35 @@ describe('Replay screen', () => {
     expect(within(calendar).getAllByRole('button', { name: /^svc-/ })).toHaveLength(2);
   });
 
+  it('opens at the present when nothing alerted, even after an earlier failure', async () => {
+    const now = new Date();
+    const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
+    const server = {
+      cluster: 'prod',
+      namespace: 'ops',
+      workload_kind: 'StatefulSet',
+      workload: 'tidemark',
+      service: 'tidemark',
+    };
+    // A restart during an upgrade, 40 minutes ago, that has since recovered.
+    stubReplay(Response.json({ error: 'not found' }, { status: 404 }), [], [], {
+      spans: [
+        {
+          ...server,
+          status: 'failing',
+          text: '0 of 1 ready',
+          from: minutesAgo(40),
+          to: minutesAgo(39),
+        },
+      ],
+      workloads: [{ ...server, status: 'healthy', text: '1 of 1 ready', since: minutesAgo(39) }],
+    });
+    render(<App />);
+    const slider = await screen.findByRole('slider', { name: 'Time in the incident' });
+    expect(Number((slider as HTMLInputElement).value)).toBe(Number(slider.getAttribute('max')));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('All services are healthy');
+  });
+
   it('shows a failing workload from the health an agent reported', async () => {
     const now = new Date();
     const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
