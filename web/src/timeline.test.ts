@@ -146,7 +146,10 @@ describe('logOf', () => {
       ['recovered', 'checkout'],
       ['resolved', 'checkout'],
     ]);
-    expect(lines[1]?.text).toBe('Revoke tcp 5432 on orders-db-sg · platform-admin');
+    expect(lines[1]).toMatchObject({
+      text: 'Revoke tcp 5432 on orders-db-sg',
+      actor: 'platform-admin',
+    });
   });
 });
 

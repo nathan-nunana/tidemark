@@ -158,6 +158,7 @@ function Loaded({
         </Variable>
       </PageTools>
       <Strip alert={alert} causes={causes} />
+      {causes[0] && <LookHere cause={causes[0]} next={causes[1]?.score} replay={replay} />}
       <Rail
         key={keyOf(alert)}
         replay={replay}
@@ -209,7 +210,7 @@ function Strip({ alert, causes }: { alert: Alert; causes: readonly Cause[] }) {
 }
 
 const SEGMENT: Record<Segment['status'], string> = {
-  healthy: 'bg-healthy-bg border-healthy text-healthy',
+  healthy: 'bg-healthy-bg/50 border-healthy text-healthy',
   affected: 'bg-affected-bg border-lane-affected text-affected',
   failing: 'bg-failing-bg border-lane-failing text-failing',
 };
@@ -250,10 +251,6 @@ function Rail({
   for (let k = Math.ceil((span.from - t0) / 60_000); t0 + k * 60_000 <= span.to; k++) {
     minutes.push(t0 + k * 60_000);
   }
-  const top = causes[0];
-  // The evidence card sits under T0 when the rail has room for it there.
-  const cardTop = y(t0) + 30;
-  const cardFits = height - cardTop > 230 && !rows.some((r) => r.at > t0);
 
   return (
     <>
@@ -281,9 +278,10 @@ function Rail({
         )}
         <div className="overflow-x-auto">
           <div
-            className="relative grid min-w-[900px] px-3"
+            className="relative grid min-w-[640px] px-3"
             style={{
-              gridTemplateColumns: `minmax(320px,1fr) 104px ${String(Math.max(1, columns.length) * 104)}px`,
+              // Services share what the changes leave, between 80 and 112 px each.
+              gridTemplateColumns: `minmax(220px,1fr) 96px minmax(${String(Math.max(1, columns.length) * 80)}px,${String(Math.max(1, columns.length) * 112)}px)`,
             }}
           >
             <div className="text-t3 flex h-9 items-center justify-end text-right font-mono text-[12px]">
@@ -312,10 +310,13 @@ function Rail({
                   className="absolute right-2.5 left-0 flex items-center justify-end gap-2 whitespace-nowrap"
                   style={{ top: tops[i], height: ROW }}
                 >
-                  <span className="min-w-0 truncate">
+                  <span className="min-w-0 truncate" title={`${r.title} · ${r.actor}`}>
                     {r.title} <span className="text-t3 font-mono text-[12px]">{r.actor}</span>
                   </span>
-                  <span className="border-card-line text-t2 rounded-sm border px-1.5 font-mono text-[11px]">
+                  <span
+                    title={r.sources}
+                    className="border-card-line text-t2 max-w-[40%] shrink-0 truncate rounded-sm border px-1.5 font-mono text-[11px]"
+                  >
                     {r.sources}
                   </span>
                   <span className="text-accent w-6 text-right font-mono text-[12px]">
@@ -334,11 +335,6 @@ function Rail({
                   from then may have arrived late.
                 </div>
               ))}
-              {top && cardFits && (
-                <div className="absolute right-2.5 w-[min(100%,440px)]" style={{ top: cardTop }}>
-                  <LookHere cause={top} next={causes[1]?.score} replay={replay} />
-                </div>
-              )}
             </div>
 
             <div className="border-card-line relative border-x" style={{ height }}>
@@ -420,7 +416,7 @@ function Rail({
                   <div
                     className={`border-lane-failing border-t ${l.current ? 'border-t-2' : 'border-dashed'}`}
                   />
-                  <span className="text-failing absolute left-0 text-[12px] font-semibold">
+                  <span className="text-failing bg-panel absolute left-0 max-w-full truncate rounded-sm pr-1.5 text-[12px] font-semibold">
                     {l.current ? `T0 ${l.label}` : l.label}
                   </span>
                 </div>
@@ -444,7 +440,6 @@ function Rail({
           </p>
         )}
       </Panel>
-      {top && !cardFits && <LookHere cause={top} next={causes[1]?.score} replay={replay} />}
       <Log replay={replay} changes={changes} gaps={gaps} span={span} t0={t0} />
     </>
   );
@@ -571,7 +566,10 @@ function Log({
             <span className="text-t3">{offset(l.at, t0)}</span>
             <span>{l.source}</span>
             <span className="truncate">{l.object}</span>
-            <span>{l.text}</span>
+            <span>
+              {l.text}
+              {l.actor !== undefined && <span className="text-t3"> · {l.actor}</span>}
+            </span>
           </li>
         ))}
         {lines.length === 0 && <li className="text-t3">Nothing of this kind in the stretch.</li>}

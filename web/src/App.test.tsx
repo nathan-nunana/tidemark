@@ -420,7 +420,10 @@ describe('Replay screen', () => {
     expect(screen.getByRole('combobox', { name: 'Alert' })).toHaveDisplayValue(
       /Checkout is failing/,
     );
-    expect(screen.getByText('RevokeSecurityGroupIngress on orders-db-sg')).toBeInTheDocument();
+    const rail = screen.getByRole('region', { name: 'What we changed, what it did' });
+    expect(
+      within(rail).getByText('RevokeSecurityGroupIngress on orders-db-sg'),
+    ).toBeInTheDocument();
     const sg = screen.getByRole('list', { name: 'orders-db-sg health' });
     expect(
       within(sg)

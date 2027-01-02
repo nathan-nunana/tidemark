@@ -204,6 +204,8 @@ export interface LogLine {
   source: string;
   object: string;
   text: string;
+  /** Who made it, for a change. */
+  actor?: string;
 }
 
 /** Every event inside the span, oldest first, as the event log lists them. */
@@ -225,7 +227,8 @@ export function logOf(
       kind: 'change',
       source: sourceLabels[c.source],
       object: object === '' ? c.kind : object,
-      text: `${c.summary} · ${c.actor}`,
+      text: c.summary,
+      actor: c.actor,
     });
   }
   for (const h of replay.health) {
