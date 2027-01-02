@@ -8,6 +8,47 @@ Tidemark is in early development. The plan, scope and trade-offs are in the [des
 
 "Tidemark" is a working name.
 
+## What it looks like
+
+These are from the demo, which you can run yourself in a minute with the [Quickstart](docs/guide/quickstart.md).
+
+![Replay: the service map at the moment an alert fired, the likely causes beside it, and the timeline of changes and health below](docs/assets/screens/replay.png)
+
+## How it works
+
+Tidemark only reads. It never changes the systems it watches and never stores Secret values or tokens.
+
+1. **Sources send changes in.** An agent in each cluster watches workloads, ConfigMaps, Services, HPAs, Nodes, Argo CD and Flux, and sends each spec change and each health change to the server. AWS CloudTrail, GitLab, GitHub and Terraform send webhooks or events. Each change records who made it when the source can say, and `unknown` when it can't.
+2. **Related events become one change.** Events that share a commit, an image or a pipeline are grouped, so a merge, its CI pipeline and the rollout it caused show as one change instead of three.
+3. **Alerts arrive from your alerting tools.** Alertmanager, Grafana and PagerDuty send alerts to Tidemark. For each alert it looks at the changes before it and scores them by simple rules you can read: did it change the service that alerted or something it depends on, was it in the same namespace, how close was it to the alert, was it made by a person rather than automation. The best few are the likely causes, each shown with its points and the reason for each.
+4. **You replay what happened.** Replay puts the service map and every change on one time slider, so you can watch services go unhealthy in order and see which change came just before.
+
+### The screens
+
+**Replay** shows the services and how they call each other, at any moment you choose. Press Play or drag the slider: services turn red while failing and orange while affected by something they depend on. The banner names the alert and its most likely cause. [More on Replay](docs/guide/use/replay.md).
+
+**Alerts** lists recent alerts. Pick one to see its most likely cause and score, how the failure spread from service to service, and a place to record what actually caused it, so the next person starts from that. [More on Alerts](docs/guide/use/alerts.md) and [how causes are ranked](docs/guide/use/causes.md).
+
+![Alerts: an alert with its most likely cause, its score and how it spread](docs/assets/screens/alerts.png)
+
+**Changes** lists every change, newest first, across clusters and sources, with who made it and what changed. It warns when an agent was offline, since changes from then may be missing or late. **Replay from here** opens Replay at that change. [More on Changes](docs/guide/use/changes.md).
+
+![Changes: changes from AWS, Helm, Kubernetes, Terraform and GitLab, with one opened](docs/assets/screens/changes.png)
+
+**Ask an agent** shows what people's AI agents asked Tidemark through `tm mcp`, what it read to answer, and what it sent back. Agents see only their person's teams' changes. [More on Ask an agent](docs/guide/use/ask-an-agent.md) and [connecting an agent](docs/guide/agents.md).
+
+![Ask an agent: a question an agent asked and the ranked changes it got back](docs/assets/screens/agent.png)
+
+**Sources** shows each source and cluster, whether it is receiving, whether it can say who made a change, and how long changes are kept. [More on Sources](docs/guide/use/sources.md).
+
+![Sources: each source with its status and whether it can say who made a change](docs/assets/screens/sources.png)
+
+### Getting help
+
+- New to Tidemark: run the demo in the [Quickstart](docs/guide/quickstart.md), then [install it on EKS](docs/guide/install/eks.md) or [on another cluster](docs/guide/install/another-cluster.md).
+- Something not working: see [Troubleshooting](docs/guide/troubleshooting.md).
+- Found a bug or have a question: [open an issue](https://github.com/nathan-nunana/tidemark/issues).
+
 ## Layout
 
 | Path | What it is |
@@ -95,6 +136,10 @@ The watch API doesn't say who made a change, so the actor is `unknown` unless th
 ## API
 
 Every endpoint, with its parameters and answers, is in the [API reference](docs/guide/reference/api.md). Errors are JSON: `{"error": "..."}`.
+
+## Sponsor
+
+Tidemark is free and open source. If your team uses it, you can [sponsor its development](https://github.com/sponsors/nathan-nunana).
 
 ## License
 
