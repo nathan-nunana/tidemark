@@ -1,5 +1,6 @@
 //! The built-in demo: a 30-minute checkout outage, the same one the product
-//! mock replays, and the two hours around it in a second cluster, with
+//! mock replays, and the two hours around it in a second cluster, all on
+//! one replay of the last two hours, with
 //! three more alerts, an agent outage and what people's agents asked. A new
 //! install has no history, so `--demo` loads it.
 
@@ -238,6 +239,7 @@ pub async fn load(
     let mut replay = replay(now)?;
     record_alert(&state.store, &mut replay).await?;
     load_alerts(&state.store, now).await?;
+    link_alerts(&state.store, &mut replay).await?;
     load_agents(&state.store, now).await?;
     if own_services {
         state.services = std::sync::Arc::new(services(&replay));
@@ -279,6 +281,26 @@ pub async fn load_changes(
 
 fn fixture_changes(text: &str) -> anyhow::Result<Vec<DemoChange>> {
     serde_json::from_str(text).context("a demo fixture is not valid")
+}
+
+/// Notes the stored id of each alert the replay shows beyond the first, so
+/// its causes can be ranked. They are stored from the alerts fixture.
+async fn link_alerts(store: &Store, replay: &mut Replay) -> anyhow::Result<()> {
+    let stored = store
+        .alerts_between(replay.start, replay.end, &crate::teams::Scope::All)
+        .await?;
+    for alert in replay.alerts.iter_mut().filter(|a| a.id.is_none()) {
+        let found = stored
+            .iter()
+            .find(|s| {
+                s.alert.service.as_deref() == Some(alert.service.as_str())
+                    // The store keeps less precision than the replay.
+                    && (s.alert.started_at - alert.fired_at).abs() < Duration::seconds(1)
+            })
+            .with_context(|| format!("the demo alert on {} was not stored", alert.service))?;
+        alert.id = Some(found.id);
+    }
+    Ok(())
 }
 
 /// Stores the alerts around the outage, from Alertmanager, Grafana and
@@ -374,7 +396,7 @@ struct AgentStep {
 /// What two people's agents asked during the outages, each answered by the
 /// API as it answers now and recorded at the time it was asked.
 async fn load_agent_calls(state: &AppState, replay: &Replay) -> anyhow::Result<()> {
-    let shift = replay.start - FIXTURE_START;
+    let shift = shift(replay.end);
     let store = &state.store;
     let checkout = replay
         .alerts
@@ -604,7 +626,7 @@ mod tests {
         let (_, changes) = loaded().await;
         let replay = replay(NOW).unwrap();
         assert_eq!(replay.end, NOW);
-        assert_eq!(replay.start, NOW - LENGTH);
+        assert_eq!(replay.start, NOW - Duration::hours(2));
         let outage: HashSet<_> = fixture_changes(FIXTURE)
             .unwrap()
             .into_iter()
@@ -687,6 +709,30 @@ mod tests {
         }
         top.sort();
         top
+    }
+
+    #[tokio::test]
+    async fn every_alert_on_the_replay_is_stored_and_in_its_window() {
+        let mut state = AppState::new(memory_store().await, None);
+        // A real clock has fractions of a second, which the store rounds.
+        load(&mut state, true, NOW + Duration::nanoseconds(123_456_789))
+            .await
+            .unwrap();
+        let replay = state.demo.as_ref().unwrap();
+        assert_eq!(replay.alerts.len(), 4);
+        let sources: HashSet<_> = replay
+            .alerts
+            .iter()
+            .filter_map(|a| a.source.as_deref())
+            .collect();
+        assert_eq!(
+            sources,
+            HashSet::from(["alertmanager", "grafana", "pagerduty"])
+        );
+        for alert in &replay.alerts {
+            assert!(alert.id.is_some(), "{} has no stored id", alert.title);
+            assert!((replay.start..replay.end).contains(&alert.fired_at));
+        }
     }
 
     #[tokio::test]

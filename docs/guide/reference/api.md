@@ -38,7 +38,7 @@ Agents, webhooks and CI send these, each with its own token or signature.
 | `GET /v1/me` | Who is reading: `{"signed_in", "name", "admin", "teams"}` |
 | `GET /v1/audit` | Admins only. The read audit log, newest first, between `since` and `until` (as for changes): `{"reads": [{"at", "reader", "subject", "path", "status"}]}`. `limit` 1 to 1000, default 200 |
 | `GET /v1/agent-calls` | Admins only. What agents asked through `tm mcp`, newest first, between `since` and `until`: `{"calls": [{"at", "agent", "tool", "reads"}], "truncated"}`. Each read has its path, status and the answer it got, when 128 KiB or less. `limit` 1 to 200 calls, default 50 |
-| `GET /v1/demo/replay` | The demo incident's service map, health spans and alert, for the Replay screen. Only with `--demo`; otherwise 404 |
+| `GET /v1/demo/replay` | The demo incident's service map, health spans and alerts, for the Replay screen. Only with `--demo`; otherwise 404 |
 | `GET /healthz` | `{"status": "ok", "version": "...", "demo": false}`. On the intake listener only `{"status": "ok"}`, since it may face the internet |
 
 ## Sign-in

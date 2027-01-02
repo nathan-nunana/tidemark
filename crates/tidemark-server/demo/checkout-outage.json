@@ -141,7 +141,7 @@
       "kind": "config",
       "action": "update",
       "actor": "dev@example.com",
-      "target": { "cluster": "prod-eu-1", "namespace": "shop", "resource_type": "ConfigMap", "name": "search-config" },
+      "target": { "cluster": "prod-us-1", "namespace": "shop", "resource_type": "ConfigMap", "name": "search-config" },
       "service": "search",
       "summary": "ConfigMap search-config: cache_ttl 60s → 120s",
       "diff": [

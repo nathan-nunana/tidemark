@@ -1,7 +1,12 @@
 {
-  "start": "2026-12-30T02:00:00Z",
+  "start": "2026-12-30T00:30:00Z",
   "end": "2026-12-30T02:30:00Z",
   "services": [
+    { "id": "shop/search", "name": "shop/search", "kind": "GitHub", "column": 0, "row": 0, "resource": "shop/search", "project": "discovery", "healthy": "Reverted #311" },
+    { "id": "shop/notifier", "name": "shop/notifier", "kind": "GitHub", "column": 0, "row": 0, "resource": "shop/notifier", "healthy": "Pushed 1 commit" },
+    { "id": "reports-exporter", "name": "reports-exporter", "kind": "AWS IAM role", "column": 0, "row": 0, "resource": "reports-exporter", "project": "reporting", "account": "111122223333", "region": "us-east-1", "healthy": "Assumed by reports" },
+    { "id": "ingress-nginx", "name": "ingress-nginx", "kind": "Helm release in ingress", "column": 2, "row": 1, "resource": "ingress-nginx", "project": "discovery", "cluster": "prod-us-1", "healthy": "Revision 7" },
+    { "id": "recommendations", "name": "recommendations", "kind": "Deployment in shop", "column": 1, "row": 1, "service": "recommendations", "project": "discovery", "cluster": "prod-us-1", "healthy": "3 of 3 ready" },
     { "id": "shop/payments", "name": "shop/payments", "kind": "GitLab", "column": 0, "row": 0, "resource": "shop/payments", "project": "storefront", "healthy": "Merged payments 1.43" },
     { "id": "orders-db-sg", "name": "orders-db-sg", "kind": "AWS security group", "column": 0, "row": 1, "resource": "orders-db-sg", "account": "111122223333", "region": "eu-west-1", "healthy": "Port 5432 open" },
     { "id": "orders-db", "name": "orders-db", "kind": "AWS RDS database", "column": 0, "row": 2, "service": "orders-db", "account": "111122223333", "region": "eu-west-1", "healthy": "Healthy" },
@@ -9,7 +14,7 @@
     { "id": "payments", "name": "payments", "kind": "Deployment in shop", "column": 1, "row": 0, "service": "payments", "project": "storefront", "cluster": "prod-eu-1", "healthy": "3 of 3 ready" },
     { "id": "checkout", "name": "checkout", "kind": "Deployment in shop", "column": 1, "row": 2, "service": "checkout", "project": "storefront", "cluster": "prod-eu-1", "healthy": "4 of 4 ready" },
     { "id": "reports", "name": "reports", "kind": "CronJob in shop", "column": 1, "row": 3, "service": "reports", "project": "reporting", "cluster": "prod-eu-1", "healthy": "Next run 03:00" },
-    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "project": "storefront", "cluster": "prod-eu-1", "healthy": "2 of 2 ready" },
+    { "id": "search", "name": "search", "kind": "Deployment in shop", "column": 2, "row": 0, "service": "search", "project": "discovery", "cluster": "prod-us-1", "healthy": "2 of 2 ready" },
     { "id": "web", "name": "web", "kind": "Deployment in shop", "column": 2, "row": 2, "service": "web", "project": "storefront", "cluster": "prod-eu-1", "healthy": "All pods ready" }
   ],
   "links": [
@@ -18,9 +23,11 @@
     ["payments", "checkout"],
     ["checkout", "web"],
     ["search", "web"],
-    ["reports-bucket", "reports"]
+    ["reports-bucket", "reports"],
+    ["reports-exporter", "reports"],
+    ["recommendations", "ingress-nginx"]
   ],
-  "deploys": [["shop/payments", "payments"]],
+  "deploys": [["shop/payments", "payments"], ["shop/search", "search"]],
   "health": [
     { "service": "orders-db-sg", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "failing", "text": "Port 5432 closed" },
     { "service": "orders-db", "from": "2026-12-30T02:11:00Z", "to": "2026-12-30T02:24:00Z", "status": "affected", "text": "Unreachable from the cluster" },
@@ -28,9 +35,15 @@
     { "service": "checkout", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:15:00Z", "status": "affected", "text": "2 of 4 ready" },
     { "service": "checkout", "from": "2026-12-30T02:15:00Z", "to": "2026-12-30T02:25:00Z", "status": "failing", "text": "1 of 4 ready" },
     { "service": "checkout", "from": "2026-12-30T02:25:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "3 of 4 ready" },
-    { "service": "web", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "Calls to checkout failing" }
+    { "service": "web", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:26:00Z", "status": "affected", "text": "Calls to checkout failing" },
+    { "service": "search", "from": "2026-12-30T00:55:00Z", "to": "2026-12-30T01:16:00Z", "status": "affected", "text": "p95 latency 1.4 s" },
+    { "service": "ingress-nginx", "from": "2026-12-30T01:25:00Z", "to": "2026-12-30T01:38:00Z", "status": "affected", "text": "2.6% of requests return 5xx" },
+    { "service": "recommendations", "from": "2026-12-30T02:14:00Z", "to": "2026-12-30T02:22:00Z", "status": "failing", "text": "0 of 3 ready: CrashLoopBackOff" }
   ],
   "alerts": [
-    { "source": "alertmanager", "service": "checkout", "title": "Checkout is failing", "fired_at": "2026-12-30T02:16:00Z", "resolved_at": "2026-12-30T02:27:00Z" }
+    { "source": "alertmanager", "service": "checkout", "title": "Checkout is failing", "fired_at": "2026-12-30T02:16:00Z", "resolved_at": "2026-12-30T02:27:00Z" },
+    { "source": "pagerduty", "service": "search", "title": "p95 latency for search in prod-us-1 is 1.4 s", "fired_at": "2026-12-30T01:02:00Z", "resolved_at": "2026-12-30T01:19:00Z" },
+    { "source": "grafana", "service": "ingress-nginx", "title": "2.6% of requests through ingress-nginx in prod-us-1 return 5xx", "fired_at": "2026-12-30T01:31:00Z", "resolved_at": "2026-12-30T01:38:00Z" },
+    { "source": "alertmanager", "service": "recommendations", "title": "No ready recommendations pods in prod-us-1", "fired_at": "2026-12-30T02:17:00Z", "resolved_at": "2026-12-30T02:25:00Z" }
   ]
 }
